@@ -1,39 +1,202 @@
 # Crawl workers
 
-Other machines can share the crawling with the main server: each runs
-`magnetar-server worker` from its own internet line, takes a share of the **seed checks**
-and runs its own **DHT crawler** (nodes, peer lookups, BEP 9 metadata fetches). The main
-server stays the single source of truth: Postgres, the search index and the API live only
-there; a worker has no database and talks to the server over its HTTPS API with a worker
-token. Decisions: ARCHITECTURE.md D96–D100.
+A crawl worker is a second machine that helps the main server. It runs
+`magnetar-server worker` on its own internet line and does two jobs:
+
+- **seed checks**: it takes a share of the torrents whose seeders are due for a check;
+- **DHT crawling** (optional): it finds new torrents in the BitTorrent DHT and fetches their
+  metadata from peers.
+
+The worker has no database. It sends its results to the main server over HTTPS with its own
+token. Postgres, the search index and the API stay on the main server. Design decisions:
+ARCHITECTURE.md D96–D100.
+
+**A worker with the shipped default rates can take down a home network.** Read
+["Before you start"](#before-you-start-protect-the-router) first. Then:
+
+1. create a token on the server (§2);
+2. write the worker's settings, starting from the cautious ones below;
+3. start the worker with Docker (§4) or with the static binary (§5);
+4. watch the router, and raise one rate at a time.
+
+§1 explains how workers operate; you do not need it to set one up.
 
 ```
-   phone ──API token──▶ ┌─────────────── main server ───────────────┐
-                        │ Postgres · search index · API             │
-                        │ own Nostr crawler, seed checks, (DHT)     │
-                        │ /api/v1/worker/* (worker tokens)          │
-                        └──────▲──────────────────────▲─────────────┘
-              lease / results  │  triage / uploads    │  (HTTPS, e.g. Tailscale)
-                     ┌─────────┴────────┐   ┌─────────┴────────┐
-                     │ worker "eee"      │   │ worker "rpi"      │
-                     │ seed checks + DHT │   │ seed checks + DHT │
-                     │ own line, own IDs │   │ own line, own IDs │
-                     └───────────────────┘   └───────────────────┘
+   app, web ─API token─▶ ┌─────────────── main server ───────────────┐
+                         │ Postgres · search index · API             │
+                         │ own Nostr crawler, seed checks, (DHT)     │
+                         │ /api/v1/worker/* (worker tokens)          │
+                         └──────▲──────────────────────▲─────────────┘
+               lease / results  │  triage / uploads    │  (HTTPS, e.g. Tailscale)
+                      ┌─────────┴─────────┐  ┌─────────┴─────────┐
+                      │ worker "pc"       │  │ worker "pi"       │
+                      │ seed checks + DHT │  │ seed checks + DHT │
+                      │ own line, own IDs │  │ own line, own IDs │
+                      └───────────────────┘  └───────────────────┘
 ```
 
-What a worker does **not** do: Nostr relay crawling (the relay crawler keeps its cursors
-and relay state in Postgres and one crawler already covers the ~30 relays; D99), downloads,
-search. Header probes (D117) and their backfill (D118) run on workers only, when switched on.
+A worker does **not** crawl Nostr relays (the relay crawler keeps its state in Postgres, D99),
+download torrents or answer searches. Header probes (D117) and their backfill (D118) run on
+workers only, and only when switched on (docs/PROBES.md).
+
+## Before you start: protect the router
+
+A home router remembers every address its network talks to, in a NAT table and sometimes in a
+route cache. Each entry stays for minutes. A crawler contacts new addresses all the time, so it
+can fill these tables while the line itself is almost idle. When they are full, the whole
+network loses its connection, not only the worker.
+
+Measured on one consumer router with 128 MB of memory, 16,384 NAT entries and a route cache of
+4,096 entries kept for 300 s (D109, README "Network load"):
+
+| Load | Result |
+|---|---|
+| 75 DHT queries/s, UPnP on | whole network down in about 20 s |
+| 12 DHT queries/s | route cache full in 15 min, while a watchdog that looks at packet loss saw nothing |
+| about 5 DHT queries/s | estimated limit for that router, **UNVERIFIED** |
+
+### The shipped defaults are too high for a router like that
+
+| Settings | DHT queries/s | New TCP connections/s | Peer lookups at once | Open TCP connections |
+|---|---:|---:|---:|---:|
+| `docker/compose.worker.yml` as shipped (`aggressive`) | 1000 | 300 | 400 | 350 |
+| `packaging/worker.env.example` as shipped (`aggressive`) | 400 | 150 | 160 | 300 |
+| binary, only `MAGNETAR_DHT=aggressive` set | 200 | 100 | 80 | 350 |
+| binary, only `MAGNETAR_DHT=polite` set | 50 | 25 | 8 | 350 |
+| binary, `MAGNETAR_DHT=off` (seed checks only) | 20 | 0 | 0 | 0 |
+| **cautious start (below)** | **2** | **1** | **1** | **16** |
+
+**Every row except the last is unsafe behind a small consumer router**: each is above the 12
+queries/s that filled the route cache in the table above, `polite` and seed checks alone included.
+The first two rows were chosen on two specific lines whose routers took much more (§3). Do not start
+from them on a router you have not measured.
+
+### What sends traffic
+
+The query rate is not the whole load. These are all the senders of a worker:
+
+| Sender | Limited by | Counted in `MAGNETAR_DHT_QPS`? | What the router sees |
+|---|---|---|---|
+| DHT queries: sampling, peer lookups, upkeep | `MAGNETAR_DHT_QPS` | yes | up to one new address per query |
+| Metadata fetches (TCP) | `MAGNETAR_DHT_TCP_RATE` (default: half the query rate, at least 5/s), `MAGNETAR_DHT_TCP_MAX` | **no** | one new address per attempt; an attempt nobody answers can hold a NAT entry for 120 s |
+| Header probes (TCP, off by default) | the same two TCP limits, `MAGNETAR_PROBE_*` | **no** | more connection attempts, and longer connections |
+| DHT walks of the seed checks | `MAGNETAR_DHT_QPS` with the DHT crawler on, else `MAGNETAR_LIVENESS_DHT_QPS` (20) | yes, with the crawler on | about 40 queries per walk, from a new local port each time, so known addresses add NAT entries too |
+| Tracker scrapes of the seed checks | same pace: one turn per tracker and batch | the first contact only | one address per tracker; name lookups, redirects and further requests to the same tracker are not counted |
+| Answers to other DHT nodes (`aggressive` only) | fixed: 300/s, 5/s per address | **no** | with UPnP or a port forward, every stranger who asks adds an entry |
+| Router health probe | fixed: one connection to each `MAGNETAR_DHT_PROBE` target every 2 s | **no** | two addresses, always the same |
+| Main server API, crawl map database download | none | **no** | a few fixed addresses |
+
+The limits are per process. If the main server is behind the same router, add its traffic:
+its own seed checks (20/s by default, DHT walks included), Nostr relays, and the download
+engine, which runs its own DHT without any pace. In the server's `.env`, set:
+
+```sh
+MAGNETAR_DHT=off
+MAGNETAR_LIVENESS_DHT=false
+MAGNETAR_LIVENESS_DHT_QPS=1
+MAGNETAR_DOWNLOADS=false
+```
+
+`MAGNETAR_LIVENESS_DHT_QPS` also paces the server's tracker scrapes.
+
+### Cautious start
+
+**UNVERIFIED:** these values are an estimate for a small router, calculated from the
+measurements above. They have not been tested on one. If your router is already short of
+entries, even they can be too much.
+
+**Stage 1: seed checks through trackers only.** No DHT traffic.
+
+```sh
+MAGNETAR_DHT=off
+MAGNETAR_DHT_UPNP=false
+MAGNETAR_LIVENESS_DHT=false
+MAGNETAR_LIVENESS_DHT_QPS=1
+MAGNETAR_WORKER_LIVENESS_BATCH=100
+MAGNETAR_PROBE=false
+```
+
+Here `MAGNETAR_LIVENESS_DHT_QPS` paces the tracker contacts: at most 1 per second. Torrents
+that no tracker knows stay "unknown".
+
+**Stage 2: add a slow DHT crawl**, after at least a day without trouble. Replace the first line
+and add the others:
+
+```sh
+MAGNETAR_DHT=polite
+MAGNETAR_DHT_QPS=2
+MAGNETAR_DHT_TCP_RATE=1
+MAGNETAR_DHT_TCP_MAX=16
+MAGNETAR_DHT_PEER_LOOKUPS=1
+MAGNETAR_DHT_FETCH_CONCURRENCY=2
+```
+
+The reasoning:
+
+- 2 queries and 1 TCP attempt per second reach at most about 3 new addresses per second. Over
+  300 s that is about 900 entries, under a quarter of the 4,096-entry route cache. The rest of
+  the network needs the other three quarters.
+- In the NAT table, 2 UDP entries per second kept for 180 s and 1 TCP attempt per second kept
+  for 120 s make about 500 entries.
+- `polite` does not answer other nodes and needs no open port, so strangers add nothing.
+- `MAGNETAR_DHT_TCP_RATE` must be set by hand. Left out of the binary's settings it is at least
+  5/s, more than the whole query budget here. Left out of `docker/worker.env` it is 300/s.
+- One lookup at a time costs about 2.35 queries/s (D114), so more lookups would only queue.
+- `MAGNETAR_LIVENESS_DHT=false` keeps seed-check walks from competing for the same 2 queries/s.
+
+Editing the file changes nothing until the worker restarts. Apply it with one of these:
+
+```sh
+docker compose -f docker/compose.worker.yml --env-file docker/worker.env up -d    # Docker (§4)
+sudo systemctl restart magnetar-worker                                            # systemd (§5 B)
+```
+
+With Compose, `polite` runs 4 DHT nodes instead of 1, because the file fixes that number. They share
+the one query rate, so the load does not multiply.
+
+Expect few new torrents at this rate. The goal of this stage is to learn what the router takes.
+
+Also remove any port forward for UDP 6891-6894 on the router, and leave UPnP off.
+
+### What to watch, and when to stop
+
+| Watch | Stop the worker when |
+|---|---|
+| Web pages and calls on **another** device of the network | they become slow or fail |
+| Latency from another device to the router and to a public address, compared with before the start | it stays clearly higher |
+| The router's own page, if it shows NAT sessions or active connections | it passes half of the maximum, or keeps growing after 10 min |
+| The worker's log | it says `router looks saturated` |
+| `workers[].dht.brake_active` and `health_brakes` in `GET /api/v1/stats` (DHT crawler on) | a brake was active |
+
+To stop it: `docker compose -f docker/compose.worker.yml --env-file docker/worker.env stop`, or
+`sudo systemctl stop magnetar-worker`. Entries expire within minutes. If the network does not
+come back, restart the router.
+
+The worker has a built-in brake: when connections to the `MAGNETAR_DHT_PROBE` targets slow down
+or fail, it cuts its query and TCP rates to 1/2, 1/4, then 1/8. Leave it on, but do not count on
+it: it reacts only when the router already suffers. The memory governor (§1) also checks
+connection tracking, but on the worker's own machine, never on the router.
+
+### Raising the rates
+
+1. Change one setting, by a small step.
+2. Wait several hours, at a time when the network is in use. A short test proves nothing: at
+   12 queries/s the measured router took 15 minutes to fail.
+3. Keep the sum of `MAGNETAR_DHT_QPS` and `MAGNETAR_DHT_TCP_RATE` at 5 per second or less unless
+   you know your router's table sizes. Count every worker and server behind that router.
+4. At the first sign of trouble, go back to the last good value and stay there.
 
 ## 1. How it works
 
+Background: you do not need this section to set up a worker.
+
 ### Tokens (D96)
 
-The server reads `MAGNETAR_WORKER_TOKENS=name:token,name:token` — one token per worker, each
+The server reads `MAGNETAR_WORKER_TOKENS=name:token,name:token`: one token per worker, each
 with a name (1–32 of `a-z 0-9 - _`), at least 24 characters, all distinct and different from
 `MAGNETAR_API_TOKEN` (the server refuses to start otherwise). The two kinds never overlap:
 
-| | API token (phone, `MAGNETAR_API_TOKEN`) | worker token |
+| | API token (app, `MAGNETAR_API_TOKEN`) | worker token |
 |---|---|---|
 | search, detail, stats, settings, saved searches, relays, `/relay`, events batch, downloads | yes | **401** |
 | `/api/v1/worker/*` | **401** | yes |
@@ -113,7 +276,7 @@ apply to it), from its own line: trackers see another IP, so the per-tracker rat
 3. The worker collects peers and fetches the info dict, keeps the **raw bytes**, classifies
    it and runs the hard blocklist (D53) on every name/path variant **before anything leaves
    the machine**: a blocked torrent is reported as `blocked` with its hash (and a hybrid's
-   SHA-1) only — no name, no file, no dict. The server records the sighted hash in
+   SHA-1) only: no name, no file, no dict. The server records the sighted hash in
    `blocked_infohashes` (origin `worker`), only when this worker holds it (see 6). The claimed
    hybrid SHA-1 is not used (D113): the server never saw the dict, and the claim let a worker
    block any hash; a hybrid sighted under its v1 is fetched and screened on its own.
@@ -126,7 +289,7 @@ apply to it), from its own line: trackers see another IP, so the per-tracker rat
    a verdict on a dict: nothing a worker says about content is trusted.
 5. Statuses (`no_peers`, other failures with the 1 h / 6 h / 24 h backoff, private, v2-only,
    invalid) are applied only to hashes the worker holds (see 6). `oversize` is final only from
-   a worker whose limit is at least the server's; a smaller worker (the Pi's 4 MiB) leaves the
+   a worker whose limit is at least the server's; a worker with a smaller limit (4 MiB, say) leaves the
    torrent to someone with room (normal backoff). A worker without a hello on record (a
    restarted server, D146) has an unknown limit and counts as smaller.
 6. **Holders (D113).** Triage records the worker it queued a hash for in `dht_seen.holder`
@@ -198,7 +361,7 @@ with the ffi crate (D79), and two small files need no database.
 
 ### Bounded memory (D100)
 
-| | default (worker) | RPi profile |
+| | binary default (worker) | `packaging/worker.env.example` |
 |---|---|---|
 | crawl pool `MAGNETAR_DHT_POOL` | 200 000 (~20 MB; server default 1 M) | 100 000 |
 | fetch queue | 20 000 | same |
@@ -210,11 +373,11 @@ with the ffi crate (D79), and two small files need no database.
 
 The **governor** reads `MemAvailable`, the worker's RSS and `nf_conntrack_count/max` every
 5 s. Below `MAGNETAR_WORKER_MIN_FREE_MB` (default 250) or above `MAGNETAR_WORKER_RSS_MAX_MB`
-(default off; 200 on the Pi) it pauses DHT sampling and new seed-check leases and halves the
+(default off) it pauses DHT sampling and new seed-check leases and halves the
 KRPC and TCP rates (released 50 MB above the floor / under 90 % of the ceiling). Connection
-tracking above 90 % (the Pi's table holds 7680 entries) halves the rates until it is under
-80 %. On top of that the router **health probe** of D66 (`MAGNETAR_DHT_PROBE`) brakes as on the
-server. Measured RSS: §6.
+tracking on the worker's own machine above 90 % halves the rates until it is under
+80 %; the router's table is not visible to it. On top of that the router **health probe** of
+D66 (`MAGNETAR_DHT_PROBE`) brakes as on the server. Measured RSS: §6.
 
 ### Crawl map (D105)
 
@@ -239,273 +402,381 @@ lease_errors`), plus `backfill_leased_total, backfill_probed_total, backfill_unp
 counted by the server. The queue itself is `probe_backfill {waiting, leased, retrying,
 remaining, closed [[outcome, n]], probed, filling, filled_at, at}` at the top level of the
 stats (recomputed at most once a minute). Rates are counted by the server from what it accepted
-(10-minute window); memory and DHT come from the last heartbeat. The app is unchanged: the
-field has a default, older apps ignore it.
+(10-minute window); memory and DHT come from the last heartbeat. Older apps ignore the field.
 
 ## 2. Server setup
 
-Add to the server's environment (`.env` with compose, `server.env` natively):
+1. Make one token per worker: run `openssl rand -hex 32` once for each.
+2. Add one line to the server's environment (`.env` with Docker Compose, the env file of the
+   native binary otherwise). Each entry is a name of your choice, a colon and the token:
 
-```sh
-# one line, one token per worker
-MAGNETAR_WORKER_TOKENS=eee:$(openssl rand -hex 32),rpi:$(openssl rand -hex 32)
-# optional
-MAGNETAR_WORKER_LEASE_SECS=900
-```
+   ```sh
+   MAGNETAR_WORKER_TOKENS=pc:<token 1>,pi:<token 2>
+   ```
 
-With compose, add the variable to `compose.override.yml` (compose.yml passes only listed
-variables, D37a):
+   Write the tokens out: `$(openssl ...)` is not run inside an env file.
+3. If the server is behind the same small router as a worker, or behind one of its own, apply
+   the server settings of ["Before you start"](#before-you-start-protect-the-router).
+4. Restart the server (`docker compose up -d` with Compose). It logs
+   `crawl workers: 2 token(s) configured`, and `GET /health` lists the feature `workers`.
+5. Make the server reachable from the worker's machine. By default it listens on `127.0.0.1:8787`,
+   so no other machine can connect. The choices are Tailscale, a reverse proxy or the LAN:
+   [DOCKER.md](DOCKER.md#exposure) for Compose, [LINUX.md](LINUX.md#reaching-it-from-the-phone) for
+   the native binary. With Tailscale, install it on the worker's machine too, in the same tailnet.
+6. On the worker's machine, test the address:
 
-```yaml
-services:
-  magnetar:
-    environment:
-      MAGNETAR_WORKER_TOKENS: ${MAGNETAR_WORKER_TOKENS:-}
-```
+   ```sh
+   curl https://<server>.<tailnet>.ts.net:8443/health
+   ```
 
-Restart the server. It logs `crawl workers: 2 token(s) configured`, and `GET /health` lists
-`workers`. The server's own crawler, seed checks and DHT keep running; the workers add to
-them. Workers reach the server the way the phone does (Tailscale serve, reverse proxy, LAN).
+   It must answer, and `features` must contain `workers`. Use exactly this address, port included, as
+   `MAGNETAR_WORKER_SERVER`. Leave the port out only if the server is published on 443, as the
+   Tailscale sidecar of `compose.yml` does.
+
+`compose.yml` passes `MAGNETAR_WORKER_TOKENS`, `MAGNETAR_WORKER_LEASE_SECS` (default 900) and
+`MAGNETAR_WORKER_TRIAGE_NEW_PER_HOUR` (default 100000) to the server.
+
+The server keeps doing its own work; the workers add to it.
 
 ## 3. Worker configuration
 
-| Variable | Default | |
+The defaults below are the binary's. `docker/compose.worker.yml` replaces several of them with
+higher ones: see "Compose default".
+
+| Variable | Binary default | Compose default | Meaning |
+|---|---|---|---|
+| `MAGNETAR_WORKER_SERVER` | required | required | the server's base URL with its port, e.g. `https://<server>.<tailnet>.ts.net:8443` (§2, step 6) |
+| `MAGNETAR_WORKER_TOKEN` | required | required | this worker's token, without its name |
+| `MAGNETAR_WORKER_STATE_DIR` | `<state dir>/worker` | in the `/data` volume | identity and contacts (§1) |
+| `MAGNETAR_WORKER_LIVENESS` | `true` | same | take seed-check leases |
+| `MAGNETAR_WORKER_LIVENESS_BATCH` | `500` | `1000` | torrents per lease (at most the server's `MAGNETAR_LIVENESS_BATCH`) |
+| `MAGNETAR_WORKER_MIN_FREE_MB` | `250` | same | slow down below this much available memory, 0 = off |
+| `MAGNETAR_WORKER_RSS_MAX_MB` | `0` (off) | same | slow down above this much memory used by the worker |
+| `MAGNETAR_WORKER_UPLOAD_BUFFER_MB` | `16` | same | results waiting for upload |
+| `MAGNETAR_DHT` | `off` | **`aggressive`** | `off` = seed checks only; `polite` = sampling only, answers nobody; `aggressive` = also listens on open UDP ports |
+| `MAGNETAR_DHT_QPS` | `200` aggressive, `50` polite | **`1000`** | DHT queries per second |
+| `MAGNETAR_DHT_TCP_RATE` | half of the query rate, 5 to 150 | **`300`** | new TCP connections per second for metadata |
+| `MAGNETAR_DHT_TCP_MAX` | `350` | same | TCP connections open at once |
+| `MAGNETAR_DHT_PEER_LOOKUPS` | 0.4 × the query rate (8 to 4096) aggressive, `8` polite | not set | peer lookups at once |
+| `MAGNETAR_DHT_FETCH_CONCURRENCY` | `64` aggressive, `16` polite | `128` | metadata fetches at once |
+| `MAGNETAR_DHT_POOL` | `200000` | `1000000` | DHT nodes kept in memory |
+| `MAGNETAR_DHT_UPNP` | **off** on workers | `false` | `true` opens the UDP ports on the router. Ask the owner of the router first |
+| `MAGNETAR_DHT_PORT`, `MAGNETAR_DHT_NODES` | `6891`; `4` aggressive, `1` polite | fixed: `6891`, `4` | first UDP port and number of DHT nodes |
+| `MAGNETAR_DHT_PROBE` | `1.1.1.1:443,9.9.9.9:443` | same | targets of the router health probe; `off` also removes the brake |
+| `MAGNETAR_DHT_DISCOVER` | `true` | same | `false` = no new torrents, only lookups for the probe backfill (D118) |
+| `MAGNETAR_LIVENESS_DHT` | `true` | not set | DHT walks for torrents no tracker answered |
+| `MAGNETAR_LIVENESS_DHT_QPS` | `20` | same | pace of the seed checks while `MAGNETAR_DHT=off`. **No effect with the DHT crawler on**: they then share `MAGNETAR_DHT_QPS` (D109) |
+| `MAGNETAR_LIVENESS_DHT_CONCURRENCY` | `32` | same | walks at once; the pace allows fewer (5 at 20 queries/s) |
+| `MAGNETAR_BLOCKLIST_FILE` | unset | not set | extra blocklist terms; the server screens again anyway |
+| `MAGNETAR_GEOIP` | `on` | same | crawl map (docs/CRAWLMAP.md): the country and network database is downloaded into `<state dir>/geoip`. `on` takes about 18 MB of memory, `country` about 8 MB. Only codes are sent, never an address |
+
+The other `MAGNETAR_DHT_*` and `MAGNETAR_LIVENESS_*` settings work as on the server
+(docs/CONFIG.md). Header probes: docs/PROBES.md. `DATABASE_URL` and `MAGNETAR_API_TOKEN` are not
+used.
+
+`magnetar-server worker --seconds N` runs for N seconds. When a worker stops, it prints a JSON
+report: seed checks, DHT counters, the server's answers, memory and CPU.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | stopped normally |
+| 1 | an error, e.g. a UDP port already in use |
+| 2 | refused by the server (token, version, workers not enabled) |
+
+### Profiles (for routers you have measured)
+
+Start with the [cautious settings](#cautious-start). The numbers in this section come from two
+home lines whose consumer routers take far more than the one described above. **They are not a
+recommendation for another router.**
+
+Each step ran for only 5 minutes, and the harness stopped at the first router fault
+(docs/benchmarks/2026-10-31-worker-collectors). The kept settings are about two thirds of the
+last step without a fault:
+
+| | x86_64 PC, 4 cores | Raspberry Pi 3B, 905 MB |
 |---|---|---|
-| `MAGNETAR_WORKER_SERVER` | required | the server's base URL, e.g. `https://<host>.<tailnet>.ts.net` |
-| `MAGNETAR_WORKER_TOKEN` | required | this worker's entry of `MAGNETAR_WORKER_TOKENS` (the token only) |
-| `MAGNETAR_WORKER_STATE_DIR` | `<state dir>/worker` | identity and contacts (§1) |
-| `MAGNETAR_WORKER_LIVENESS` | `true` | take seed-check leases |
-| `MAGNETAR_WORKER_LIVENESS_BATCH` | `500` | infohashes per lease (capped by the server's `MAGNETAR_LIVENESS_BATCH`) |
-| `MAGNETAR_WORKER_MIN_FREE_MB` | `250` | governor floor, 0 = off |
-| `MAGNETAR_WORKER_RSS_MAX_MB` | `0` (off) | governor ceiling for the worker's own RSS |
-| `MAGNETAR_WORKER_UPLOAD_BUFFER_MB` | `16` | results waiting for upload |
-| `MAGNETAR_DHT` | `off` | `aggressive` (4 nodes on open UDP ports, passive capture) or `polite`; off = seed checks only |
-| `MAGNETAR_DHT_PORT`, `_NODES`, `_QPS`, `_TCP_RATE`, `_TCP_MAX`, `_PROBE`, `_POOL`, `_FETCH_CONCURRENCY`, `_METADATA_MAX`, `_PEER_LOOKUPS`, `_LOOKUP_TIMEOUT_MS`, `_PEERS_PER_HASH`, `_SAMPLE_PRIORITY` | as the server (docs/CONFIG.md), except pool 200 000 and fetches 64 | |
-| `MAGNETAR_DHT_UPNP` | **off** for workers | `true` maps the UDP ports on the router (it is somebody else's router: ask first) |
-| `MAGNETAR_LIVENESS_TRACKER_RPS`, `_TRACKER_CONCURRENCY`, `_DHT`, `_DHT_CONCURRENCY`, `_DHT_QPS` | as the server | the worker's seed checker (its walks share the worker's DHT pace, D109) |
-| `MAGNETAR_BLOCKLIST_FILE` | unset | extra blocklist terms, as on the server (the server screens again anyway) |
-| `MAGNETAR_GEOIP` | `on` | crawl map (docs/CRAWLMAP.md, D105): resolve DHT nodes to country / AS number here (database downloaded into `<state dir>/geoip`, ~18 MB in memory; `country` ~8 MB; `off` = items carry no codes). Only codes are sent, never an address |
+| Last step without a fault | 384 lookups, TCP 300/s: 837 queries/s | 256 lookups, TCP 200/s: 591 queries/s |
+| Fault at | 512 lookups, after 75 s: outside addresses unreachable | 384 lookups, after 47 s: the router stopped answering |
+| `MAGNETAR_DHT_PEER_LOOKUPS` kept | 256 | 128 |
+| `MAGNETAR_DHT_QPS` | 700 | 450 |
+| `MAGNETAR_DHT_TCP_RATE` | 200 | 150 |
+| `MAGNETAR_DHT_FETCH_CONCURRENCY` | 192 | 64 |
+| `MAGNETAR_DHT_TCP_MAX` | 450 | 350 |
+| Torrents stored per minute | about 420 | about 240 |
 
-`DATABASE_URL` and `MAGNETAR_API_TOKEN` are not used. `magnetar-server worker --seconds N`
-runs for N seconds; either way it prints a JSON report (seed checks, DHT counters, what the
-server answered, RSS, CPU) when it stops. Exit status 2 = refused by the server (token,
-version), 1 = other error (e.g. UDP port taken), 0 = stopped.
+- **The number of peer lookups sets the real load**, not only the query rate: each lookup costs
+  about 2.35 queries/s (D114). When `MAGNETAR_DHT_PEER_LOOKUPS` is not set, it is 0.4 × the query
+  rate.
+- **The shipped files are older than this measurement.** They were written when lookups were fixed
+  at 64, which held the real rate near 180 queries/s. The compose file's 1000 queries/s now means
+  400 lookups: more than the last step without a fault on the very line it was made for.
+- On the PC, 256 lookups used up to 422 MB of memory over 8 h. With the systemd unit of §5, raise
+  its limits (`MemoryHigh=900M`, `MemoryMax=1200M`, with `systemctl edit magnetar-worker`).
+- On the Pi, an earlier benchmark (2026-10-26) first hit its own connection-tracking table (7,680
+  entries). `sysctl net.netfilter.nf_conntrack_max=32768` (root) raises it. That changes the Pi,
+  not the router.
 
-### Profiles (router benchmarks of 2026-10-26, collectors of 2026-10-31)
-
-Both lines were measured with the stage-1 router benchmark (KRPC, new TCP attempts, held
-connections; ~30 % margin under the knees).
-
-**What limits a worker is `MAGNETAR_DHT_PEER_LOOKUPS`, not `MAGNETAR_DHT_QPS`** (D114). Each
-peer collection waits ~8.6 s for its walk, so the old fixed default of 64 kept the profiles
-below at ~160–180 real q/s, whatever their `QPS`. Since D114 the default is 0.4 per q/s; the
-settings measured with the real worker on 2026-10-31 (docs/benchmarks/2026-10-31-worker-
-collectors, stop at the first router fault, production at about two thirds of the last clean
-step):
-
-| | last clean step | fault at | production setting | stored / min |
-|---|---|---|---|---:|
-| EEE | 384 lookups, TCP 300/s, 256 fetches, 500 open: 837 q/s, 2 734 / 5 min | 512 (WAN loss) | `PEER_LOOKUPS=256 QPS=700 TCP_RATE=200 FETCH_CONCURRENCY=192 TCP_MAX=450` | ~420 |
-| RPI | 256 lookups, TCP 200/s, 128 fetches, 450 open: 591 q/s, 1 931 / 5 min, CPU 67 % | 384 (gateway stops answering) | `PEER_LOOKUPS=128 QPS=450 TCP_RATE=150 FETCH_CONCURRENCY=64 TCP_MAX=350` | ~240 |
-
-EEE's worker also needs more memory than the unit's 300 MB cap at 256 collectors (peak 422 MB over 8 h): a drop-in
-with `MemoryHigh=900M`, `MemoryMax=1200M` (`systemctl edit magnetar-worker`).
-
-**EEE** (x86_64, 4 cores, 7.7 GB, Docker; router: no knee up to 1600 KRPC q/s, TCP attempts
-clean to 400/s, 480 held):
+Memory settings for a machine with about 1 GB, whatever the rates (`packaging/worker.env.example`
+has all but the last):
 
 ```sh
-MAGNETAR_DHT=aggressive
-MAGNETAR_DHT_QPS=1000
-MAGNETAR_DHT_TCP_RATE=300
-MAGNETAR_DHT_TCP_MAX=350
-MAGNETAR_DHT_POOL=1000000
-MAGNETAR_DHT_FETCH_CONCURRENCY=128
-MAGNETAR_WORKER_LIVENESS_BATCH=1000
-```
-
-**RPI** (Raspberry Pi 3B, aarch64, 905 MB; the limit is its own conntrack table, 7680
-entries: KRPC clean to 800 q/s, TCP attempts to 300/s, ~400 held):
-
-```sh
-MAGNETAR_DHT=aggressive
-MAGNETAR_DHT_QPS=400
-MAGNETAR_DHT_TCP_RATE=150
-MAGNETAR_DHT_TCP_MAX=300
 MAGNETAR_DHT_POOL=100000
-MAGNETAR_DHT_FETCH_CONCURRENCY=32
 MAGNETAR_DHT_METADATA_MAX=4194304
 MAGNETAR_WORKER_RSS_MAX_MB=200
 MAGNETAR_WORKER_MIN_FREE_MB=250
 MAGNETAR_WORKER_UPLOAD_BUFFER_MB=8
-MAGNETAR_WORKER_LIVENESS_BATCH=300
-MAGNETAR_LIVENESS_DHT_CONCURRENCY=16
 MAGNETAR_GEOIP=country
 ```
 
-`MAGNETAR_GEOIP=country` keeps the crawl map's database at ~8 MB on the Pi (no networks from
-it); `off` saves that too. Not measured on the Pi.
+**Header probes** (D117) are off by default. When switched on, they use the same TCP limits as the
+metadata fetches and add load:
 
-**Header probes** (D117, docs/PROBES.md; off by default on both, production lines in
-docs/PROBES.md §8). Profile values, all **UNVERIFIED** until the eee trial measures them:
+| | `MAGNETAR_PROBE_PER_MIN` | `MAGNETAR_PROBE_PARALLEL` |
+|---|---:|---:|
+| Binary default | 30 | 8 |
+| `docker/compose.worker.yml` | 120 | 32 |
+| `packaging/worker.env.example` | 12 | 4 |
 
-| | `MAGNETAR_PROBE_PER_MIN` | `MAGNETAR_PROBE_PARALLEL` | why |
-|---|---:|---:|---|
-| EEE | 120 | 32 | ~2 probes/s × 1.23 MiB ≈ 2.5 MB/s in, well inside its line |
-| RPI | 12 | 4 | packets/s is its limit (~3 000 out at the router knee, the crawl already uses ~⅔); 0.2 probe/s ≈ 260 packets/s; memory 4 × 8 MiB |
+The load of these values on a line and its router is **UNVERIFIED**. Do not turn probes on while
+you are still raising the crawl rates. Read README "Legal" first: probes download parts of files.
 
-Optional on the Pi (root): `sysctl net.netfilter.nf_conntrack_max=32768` removes the
-conntrack limit (the governor then rarely brakes).
+## 4. Deploy with Docker
 
-## 4. Deploy on EEE (Docker)
+`docker/compose.worker.yml` runs only the worker. It has no database, publishes only its DHT UDP
+ports and keeps its state in a volume.
 
-`docker/compose.worker.yml` runs only the worker (no database), publishes only its DHT UDP
-ports and keeps its state in a volume. On EEE, from a checkout of the same version as the
-server:
+1. Get a checkout of the same version as the server:
+
+   ```sh
+   git clone --branch v0.3.2-redeploy1 https://github.com/awake-devel/magnetar
+   cd magnetar
+   ```
+
+2. Write the settings file. **Do not skip the rates: without them the compose file uses 1000
+   queries/s and 300 TCP connections/s.** This is stage 1 of the
+   [cautious start](#cautious-start):
+
+   ```sh
+   cat > docker/worker.env <<'END'
+   MAGNETAR_WORKER_SERVER=https://<server>.<tailnet>.ts.net:8443
+   MAGNETAR_WORKER_TOKEN=<this worker's token>
+   MAGNETAR_VERSION=0.3.2-redeploy1
+   MAGNETAR_DHT=off
+   MAGNETAR_DHT_UPNP=false
+   MAGNETAR_LIVENESS_DHT=false
+   MAGNETAR_LIVENESS_DHT_QPS=1
+   MAGNETAR_WORKER_LIVENESS_BATCH=100
+   MAGNETAR_PROBE=false
+   END
+   chmod 600 docker/worker.env
+   ```
+
+   `MAGNETAR_VERSION` is the image tag. Without it Compose takes `latest`, which never points to a
+   pre-release and so may be older than your server.
+3. Check what the container will get:
+
+   ```sh
+   docker compose -f docker/compose.worker.yml --env-file docker/worker.env config
+   ```
+
+   This prints the token too: do not paste the output anywhere.
+4. Start it and read the log:
+
+   ```sh
+   docker compose -f docker/compose.worker.yml --env-file docker/worker.env pull    # or: build
+   docker compose -f docker/compose.worker.yml --env-file docker/worker.env up -d
+   docker compose -f docker/compose.worker.yml --env-file docker/worker.env logs -f worker
+   ```
+
+Notes:
+
+- **Pass `--env-file docker/worker.env` to every command**, `logs` and `stop` included. The settings
+  the compose file lists are read only from there, and Compose refuses to run without the server URL
+  and token.
+- Settings the compose file does not list (`MAGNETAR_LIVENESS_DHT`, `MAGNETAR_DHT_PEER_LOOKUPS`,
+  `MAGNETAR_DHT_METADATA_MAX`, ...) also reach the container, through its `env_file:` (D113).
+- `docker/worker.env` holds the token. It is gitignored; keep it at mode 600.
+- `MAGNETAR_DHT_PORT` and `MAGNETAR_DHT_NODES` are fixed, because they must match the `ports:`
+  mapping. UDP ports 6891-6894 must be free on the host; `MAGNETAR_DHT_PUBLISH` changes the host side.
+- Docker may not resolve a Tailscale name. Check with
+  `docker compose -f docker/compose.worker.yml --env-file docker/worker.env exec worker getent hosts <server>.<tailnet>.ts.net`.
+  If it prints nothing, set `MAGNETAR_WORKER_SERVER_HOST` (the server's name) and
+  `MAGNETAR_WORKER_SERVER_IP` (its `tailscale ip -4`) in `docker/worker.env`. TLS still checks the name.
+- The container is healthy when the server accepted a heartbeat in the last 3 minutes.
+- `restart: unless-stopped` restarts the worker after a crash or a reboot. After a refusal by the
+  server (exit status 2) it also restarts it again and again: check the log.
+
+## 5. Deploy the static binary (Linux, Raspberry Pi)
+
+A Raspberry Pi needs a 64-bit OS (aarch64). The commands below use the aarch64 binary; on a PC,
+use `magnetar-server-x86_64-linux`.
+
+1. Download the binary and `SHA256SUMS` from the release of the server's version, and check it:
+
+   ```sh
+   base=https://github.com/awake-devel/magnetar/releases/download/v0.3.2-redeploy1
+   curl -fLO $base/magnetar-server-aarch64-linux
+   curl -fLO $base/SHA256SUMS
+   sha256sum -c --ignore-missing SHA256SUMS    # must print: magnetar-server-aarch64-linux: OK
+   ```
+
+   Or build it on a machine of the same architecture: `scripts/build-linux.sh aarch64`.
+2. Choose A or B.
+
+**A. A plain background process.** Nothing is installed, and it does not come back after a reboot
+or a crash.
 
 ```sh
-cd magnetar
-cat > docker/worker.env <<'EOF'
-MAGNETAR_WORKER_SERVER=https://<server>.<tailnet>.ts.net
-MAGNETAR_WORKER_TOKEN=<the eee token>
-EOF
-chmod 600 docker/worker.env
-docker compose -f docker/compose.worker.yml --env-file docker/worker.env build   # until an image is published
-docker compose -f docker/compose.worker.yml --env-file docker/worker.env up -d
-docker compose -f docker/compose.worker.yml logs -f worker
-```
-
-The EEE profile is the file's default; override any value in `docker/worker.env`. Every
-setting in that file reaches the container (`env_file:`), also ones the compose file does not
-list (`MAGNETAR_DHT_METADATA_MAX`, `MAGNETAR_BLOCKLIST_FILE`, …); keep passing `--env-file` as
-above, since the listed ones are read from it (D113). `MAGNETAR_DHT_PORT` and
-`MAGNETAR_DHT_NODES` are fixed by the `ports:` mapping. `docker/worker.env` holds the worker
-token: it is gitignored, keep it mode 600. The container reaches a Tailscale name through the host when the host resolves it for Docker; if
-`docker compose … exec worker getent hosts <server>.<tailnet>.ts.net` finds nothing (Docker
-copies the host's upstream DNS, not MagicDNS), set `MAGNETAR_WORKER_SERVER_HOST` and
-`MAGNETAR_WORKER_SERVER_IP` (the server's `tailscale ip -4`) in `docker/worker.env`: the
-compose file then adds that `extra_hosts` entry (TLS still checks the name). The UDP ports
-(`6891-6894` by default, `MAGNETAR_DHT_PUBLISH` to change the host side) must be free on EEE.
-The health check reads the heartbeat file (healthy = a heartbeat accepted in the last 3 min).
-`restart: unless-stopped` restarts it after crashes and reboots; a refusal by the server
-(exit 2) also restarts it, every few seconds, until fixed: check the logs.
-
-## 5. Deploy on the RPI (static binary)
-
-The Pi needs a 64-bit OS (aarch64). Build the static binary on an arm64 machine
-(`scripts/build-linux.sh aarch64`; CI's release job builds `magnetar-server-aarch64-linux` on
-a native arm64 runner) or download it from the release with `SHA256SUMS`, then:
-
-```sh
-install -m 755 magnetar-server-aarch64-linux ~/.local/bin/magnetar-server
-mkdir -p ~/.config/magnetar && umask 077
-cat > ~/.config/magnetar/worker.env <<'EOF'
-MAGNETAR_WORKER_SERVER=https://<server>.<tailnet>.ts.net
-MAGNETAR_WORKER_TOKEN=<the rpi token>
-# RPI profile (§3)
-MAGNETAR_DHT=aggressive
-MAGNETAR_DHT_QPS=400
-...
-EOF
-```
-
-`packaging/worker.env.example` has the full RPI profile. Then choose one of:
-
-**A. Plain background process** (nothing installed):
-
-```sh
+install -D -m 755 magnetar-server-aarch64-linux ~/.local/bin/magnetar-server
+mkdir -p ~/.config/magnetar ~/.local/state
+(umask 077; cat > ~/.config/magnetar/worker.env <<'END'
+MAGNETAR_WORKER_SERVER=https://<server>.<tailnet>.ts.net:8443
+MAGNETAR_WORKER_TOKEN=<this worker's token>
+MAGNETAR_DHT=off
+MAGNETAR_DHT_UPNP=false
+MAGNETAR_LIVENESS_DHT=false
+MAGNETAR_LIVENESS_DHT_QPS=1
+MAGNETAR_WORKER_LIVENESS_BATCH=100
+MAGNETAR_PROBE=false
+END
+)
 set -a; . ~/.config/magnetar/worker.env; set +a
 nohup ~/.local/bin/magnetar-server worker >> ~/.local/state/magnetar-worker.log 2>&1 &
-# or inside tmux / screen: tmux new -d -s worker '~/.local/bin/magnetar-server worker'
-kill -TERM <pid>   # clean stop: leases released, state saved, report printed
 ```
 
-It does not come back after a reboot or a crash.
+To stop it cleanly, use `kill -TERM <pid>`: it gives its leases back, saves its state and prints its
+report.
 
-**B. systemd service** (`packaging/magnetar-worker.service`): a dedicated system user, the
-settings in `/etc/magnetar/worker.env` (mode 600), state in `/var/lib/magnetar-worker`
-(`StateDirectory`), restart on failure but not on a refusal by the server (exit 2), and
-hardening (`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, no capabilities, private
-`/tmp`, `MemoryHigh=220M`, `MemoryMax=300M`):
+**B. A systemd service** (`packaging/magnetar-worker.service`). Get a checkout as in §4 step 1, and
+run the commands below in it, with the downloaded binary in the same folder. The service runs as its own
+system user with a read-only system, keeps its state in `/var/lib/magnetar-worker`, and is limited to
+300 MB of memory (`MemoryHigh=220M`, `MemoryMax=300M`). It restarts after a failure, but not after a
+refusal by the server (exit status 2).
 
 ```sh
 sudo install -m 755 magnetar-server-aarch64-linux /usr/local/bin/magnetar-server
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin magnetar-worker
 sudo install -d -m 755 /etc/magnetar
 sudo install -m 600 -o root -g root packaging/worker.env.example /etc/magnetar/worker.env
-sudoedit /etc/magnetar/worker.env          # server URL + the rpi token
+sudoedit /etc/magnetar/worker.env
+```
+
+**Edit the rates before you start the service.** The example file ships 400 queries/s and 150 TCP
+connections/s. Set the server URL (with its port: the example has none) and the token, change the lines that exist to the values of the
+[cautious start](#cautious-start), and add the missing ones (`MAGNETAR_LIVENESS_DHT`,
+`MAGNETAR_LIVENESS_DHT_QPS`, and `MAGNETAR_DHT_PEER_LOOKUPS` for stage 2). Then:
+
+```sh
 sudo install -m 644 packaging/magnetar-worker.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now magnetar-worker
 journalctl -u magnetar-worker -f
 ```
 
-The environment file is read by systemd as root before the service user starts, so it can be
-600 root. `systemctl stop` sends SIGTERM: the worker releases its leases, saves its state and
-prints its report to the journal. To remove: `systemctl disable --now magnetar-worker`, delete
-the unit, `/etc/magnetar/worker.env`, `/var/lib/magnetar-worker` and the user.
+systemd reads the settings file as root, so mode 600 is enough. To remove the worker:
+`sudo systemctl disable --now magnetar-worker`, then delete the unit, `/etc/magnetar/worker.env`,
+`/var/lib/magnetar-worker` and the user.
+
+## Updating a worker
+
+Update the server first ([DOCKER.md](DOCKER.md#updates), [LINUX.md](LINUX.md#update)), then every
+worker, to the same version. The worker's settings and state stay.
+
+Before you restart it on a home line, check the rates in its settings file. A Docker worker whose
+`docker/worker.env` sets neither `MAGNETAR_DHT` nor the rates crawls the DHT at 1000 queries/s and
+300 TCP connections/s: use the [cautious start](#cautious-start).
+
+**With Docker**, in the checkout on the worker's machine:
+
+1. Get the new files: `git fetch --tags && git checkout <new tag>`. Without git, unpack the new
+   archive over the same folder ([DOCKER.md](DOCKER.md#updating-without-git)).
+2. In `docker/worker.env`, set `MAGNETAR_VERSION` to the new version, without the `v`. If you skip
+   this, the worker stays on the old image.
+3. Run:
+
+   ```sh
+   docker compose -f docker/compose.worker.yml --env-file docker/worker.env pull    # or: build
+   docker compose -f docker/compose.worker.yml --env-file docker/worker.env up -d
+   ```
+
+**With the static binary:**
+
+1. Download the new binary and `SHA256SUMS` and check them, as in §5 step 1, with the new tag in the
+   address. Use an empty folder: `curl -O` overwrites files of the same name.
+2. Stop the worker, replace the binary and start it again:
+
+   ```sh
+   sudo systemctl stop magnetar-worker
+   sudo install -m 755 magnetar-server-aarch64-linux /usr/local/bin/magnetar-server
+   sudo systemctl start magnetar-worker
+   ```
+
+   For the background process of §5 A: `kill -TERM <pid>`, wait until it has ended, then run the
+   `install` line and the last two lines of that block again.
+
+Then check on the server: `workers[].version` and `connected` in `GET /api/v1/stats`.
 
 ## 6. Measured
 
-**Live run, 2026-10-27, laptop** (release build; main server from the branch on an empty
-scratch database with its own Nostr crawler and seed checks, its DHT off; one worker process
-on the same line, 600 s, `MAGNETAR_DHT=aggressive` on UDP 27891–27894, KRPC 300 q/s, TCP
-150/s ≤ 400 open, health probe on, pool 100 000, 32 fetches, 4 MiB dicts, RSS ceiling 200 MB,
-upload buffer 8 MB, seed-check leases of 300; the production crawler ran alongside on the
-same line, so the rates were kept gentle):
+**Live run, 2026-10-27, on a laptop.** One worker ran for 600 s next to a main server with an empty
+test database, on the same line; another crawler was running on that line too. These rates are not a
+recommendation: this line's router was not the limit during 10 minutes, and a crawl that lasts longer
+can still fill its tables.
+
+Settings: `aggressive`, 300 queries/s, 150 TCP attempts/s, 400 open connections, pool 100,000,
+32 fetches, dicts up to 4 MiB, RSS ceiling 200 MB, upload buffer 8 MB, 300 torrents per lease.
 
 | | |
 |---|---|
-| seed checks by the worker | **7 685** in 49 leases, all accepted (0 ignored, 0 errors); the server's own checker did 3 045 meanwhile (12 batches of ≤ 500); never the same infohash twice, 0 leases left at the end |
-| DHT | 11 098 new hashes triaged at the server (8 already known), 4 724 collected, 3 752 with peers, 1 250 dicts verified, **1 239 stored** by the server (213 classified adult by the server), 11 stopped by the worker's blocklist and recorded as hashes only (counted by tier, never viewed), 0 rejected, 0 upload errors (235 uploads) |
-| rates | 158 KRPC q/s average (sampling paused 587 s of 600 by the queue high-water mark, as on the server, D62), answered 53 %; 86 MB TCP in, 14 MB UDP in / 10 MB out |
-| router | probe baseline 14 ms, 0 failures, 0 brakes; `time_connect` to 1.1.1.1 every 15 s: max 22 ms |
-| worker resources | RSS peak **105 MB** (86 MB at the end), 32.8 s CPU in 600 s (5.5 % of a core), governor never under pressure |
+| Seed checks by the worker | **7,685** in 49 leases, all accepted; the server's own checker did 3,045 meanwhile; no torrent checked twice, no lease left at the end |
+| DHT | 11,098 new hashes sent to the server (8 already known), 4,724 looked up, 3,752 with peers, 1,250 dicts verified, **1,239 stored** (213 classified adult by the server), 11 stopped by the worker's blocklist (recorded as hashes only), 0 rejected, 0 upload errors |
+| Rates | 158 queries/s on average (sampling paused for 587 of 600 s because the queue was full, D62), 53 % answered; 86 MB in over TCP, 14 MB in and 10 MB out over UDP |
+| Router | health probe baseline 14 ms, 0 failures, 0 brakes |
+| Worker | memory peak **105 MB**, 32.8 s of CPU in 600 s (5.5 % of a core) |
 
-What the Pi will see is not measured: its CPU is slower (classification and the blocklist run
-on the worker, once per verified dict) and its conntrack table smaller; the governor and the
-health probe are the safeguards.
+**Rate ramps, 2026-10-31**, on two other lines: §3 "Profiles". There a Raspberry Pi 3B used 42 % CPU
+at 128 lookups and 67 % at 256.
 
 ## 7. Not done / not verified
 
-- Nostr relay crawling on workers (D99), UPnP by default. Header probes (D117) are built but
-  not yet run on eee or the Pi: their rates, unchoke share and peer reactions are
-  **UNVERIFIED** (docs/PROBES.md §9). The probe backfill (D118) is built and tested on
-  loopback fake peers only: its share of reachable swarms, probes per hour and line load on
-  eee and the Pi are **UNVERIFIED** (docs/PROBES.md §10).
-- Hashes leased to a worker that dies come back through the server's DHT retry loop only when
-  the server's own DHT crawler runs; otherwise they wait until sighted again, by another worker
-  at least 1 h after the lease's end (D113), or by the same worker at once.
-- A worker trusts the server it is pointed at (TLS checks the name); the server trusts a
-  worker's seed-check numbers and failure statuses (they only move schedules), never its
-  content claims, and only for hashes it holds (D113).
-- A worker token holder can still store dicts it made up, within its hourly cap
-  (`MAGNETAR_WORKER_TRIAGE_NEW_PER_HOUR`, default 100 000 new hashes an hour): it chooses what
-  it triages (§1 DHT item 6). After a token leak, remove the token from
-  `MAGNETAR_WORKER_TOKENS`, then drop the seed-check schedule of its dicts and the dicts
-  (counts and the search index follow):
+- **The cautious start is UNVERIFIED**, and so is the behaviour of any setting over many hours on a
+  small router.
+- Workers do not crawl Nostr relays (D99).
+- **Header probes and their backfill** have run on two workers: 688 probes on 2026-11-04 and 657 on
+  2026-11-09, of which about 28 % found nothing (D142, D143). The effect of the changes made after
+  that, and the load on the line and router, are **UNVERIFIED** (docs/PROBES.md).
+- Hashes leased to a worker that dies come back through the server's DHT retry loop only when the
+  server's own DHT crawler runs. Otherwise they wait until they are seen again: by another worker at
+  least 1 h after the lease's end (D113), or by the same worker at once.
+- A worker trusts the server it is pointed at (TLS checks the name). The server trusts a worker's
+  seed-check numbers and failure statuses, which only move schedules, and only for hashes it holds
+  (D113). It never trusts what a worker says about content.
+- The default triage cap and the small-request slots are sized from the 2026-10-27 run. That they
+  never hold back an honest worker is **UNVERIFIED**.
 
-  ```sql
-  DELETE FROM liveness_schedule s USING dht_torrents d
-   WHERE d.infohash = s.infohash AND d.supplied_by = '<name>'
-     AND NOT EXISTS (SELECT 1 FROM torrent_infohashes t
-                      WHERE t.infohash = s.infohash AND t.events > 0);
-  DELETE FROM dht_torrents WHERE supplied_by = '<name>';
-  ```
+### After a token leak
 
-  Header probes of those rows go with them (`probe_attrs` references `dht_torrents`); probes
-  that token wrote on rows others supplied: `DELETE FROM probe_attrs WHERE supplied_by =
-  '<name>'`. The server cannot re-check a probe's bytes (the same gap as a dict, D113); it
-  checks every field against its own file list and only stores probes of rows it stored.
- Rows stored before migration `20261104120000` have no
-  supplier and cannot be told apart.
-- A worker can still block (or mark failed, private, …) a hash it triaged itself. Blocks from a
-  worker's word are origin `worker` in `blocked_infohashes`: they keep the DHT (server and
-  workers) from fetching the hash, but **do not stop a Nostr event** for it (D113); the server
-  screens that event itself, and a block of its own (Nostr, its DHT screen, the sweep) then
-  replaces the origin. After a token leak `DELETE FROM blocked_infohashes WHERE origin =
-  'worker'` undoes them. Worker blocks recorded before migration `20261104113000` have origin
-  `dht` and cannot be told apart from the server's own.
-- The triage cap's default and the small-request slots are sized from the 2026-10-27 laptop
-  run, not measured against eee or the Pi: **UNVERIFIED** that they never hold back an honest
-  worker.
+Someone with a worker token can store metadata they made up, up to
+`MAGNETAR_WORKER_TRIAGE_NEW_PER_HOUR` (100,000) new hashes an hour (§1, "DHT", item 6).
+
+1. Remove the token from `MAGNETAR_WORKER_TOKENS` and restart the server.
+2. Delete what the token added. Counts and the search index follow:
+
+   ```sql
+   DELETE FROM liveness_schedule s USING dht_torrents d
+    WHERE d.infohash = s.infohash AND d.supplied_by = '<name>'
+      AND NOT EXISTS (SELECT 1 FROM torrent_infohashes t
+                       WHERE t.infohash = s.infohash AND t.events > 0);
+   DELETE FROM dht_torrents WHERE supplied_by = '<name>';
+   ```
+
+3. Header probes of those rows go with them. Remove the probes the token wrote on other rows:
+   `DELETE FROM probe_attrs WHERE supplied_by = '<name>'`. The server cannot check a probe's bytes
+   again; it checks every field against its own file list and stores only probes of rows it stored.
+4. A worker can also block a hash it triaged itself, or mark it failed. To undo all blocks reported by
+   workers: `DELETE FROM blocked_infohashes WHERE origin = 'worker'`. These blocks stop the DHT
+   crawlers from fetching the hash, but **not a Nostr event** for it (D113): the server screens that
+   event itself, and its own block then replaces the worker's.
+
+Rows stored before migration `20261104120000` have no supplier, and worker blocks recorded before
+migration `20261104113000` have origin `dht`. Neither can be told apart from the server's own.

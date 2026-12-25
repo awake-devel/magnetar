@@ -1,7 +1,8 @@
 # The web client (D132–D136, D137–D140)
 
-A browser frontend for the server, served by the server itself at its root
-(`https://<host>:8443/` through `tailscale serve`). It is the Android app's feature set
+A browser frontend for the server, served by the server itself at its root (`http://127.0.0.1:8787/`
+on the machine itself, `https://<host>:8443/` if you put `tailscale serve` on port 8443).
+`MAGNETAR_WEB_UI=false` turns it off. It is the Android app's feature set
 (docs/APP.md) as a web page: Search with every filter and live facet counts, results, torrent
 detail, title pages, saved searches, Stats, Settings. It works at phone width and installs as a
 PWA. Nothing is built or bundled: plain ES modules in `crates/server/web/`, embedded in the
@@ -38,7 +39,7 @@ comments and publisher names are written by peers and strangers.
   is never built on the client), `externalUrl()` (IMDb `tt\d{7,10}`, db-ip.com, themoviedb.org;
   `rel="noopener noreferrer"`, new tab), `posterImg()` (same-origin `/api/v1/media/<id>/poster`
   only, `referrerPolicy = no-referrer`, a placeholder on error).
-- **The sink lint** (`test/sinks.test.js`) fails the build if any web JS file contains
+- **The sink lint** (`test/sinks.test.js`) fails the tests if any web JS file contains
   `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `DOMParser`,
   `createContextualFragment`, `eval(`, `new Function`, string timers, `setAttribute('on…')`,
   `setAttribute('style')`, `alert(`, `confirm(`, `prompt(`, `javascript:`, `.srcdoc`,
@@ -56,8 +57,8 @@ comments and publisher names are written by peers and strangers.
   reads its own CSP header first and skips the service worker, without a CSP violation, when a
   server does not allow the policy.
 - **Session cookie, not a token in the page.** A token in `localStorage` would be readable by
-  any script that ever ran in the page, and the API token is the master key (every endpoint,
-  shared with the phone and the workers' configs, revoked only by redeploying). An HttpOnly
+  any script that ever ran in the page, and the API token is the master key (every endpoint
+  except the workers' own, shared with the app, changed only by restarting the server with a new one). An HttpOnly
   `SameSite=Strict` cookie cannot be read by script; the session expires after 30 days, can be
   signed out (this browser or every browser) and dies when the API token changes. The page keeps
   only the CSRF token, in memory, and gets it back from `GET /api/v1/web/session` after a
@@ -424,7 +425,7 @@ domain)".
   FileTreeTest (seed history), ScreensViewModelTest (`describe`); the "Detected" card against a
   fake document (no edit action without `probe_corrections`, track names as isolated text); the
   world map bytes against the app's asset.
-- The browser check runs against a seeded local server, driven with Claude in Chrome on
+- The browser check runs against a seeded local server, in Chrome on
   `http://127.0.0.1:18787` only (the parity checklist of the D132 spec). With the Postgres test
   container up on 127.0.0.1:54329:
 

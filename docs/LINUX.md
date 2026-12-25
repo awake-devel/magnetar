@@ -1,188 +1,297 @@
 # Running the server on Linux without Docker
 
-`magnetar-server` is one static binary (musl, no shared libraries), so the same file runs on
-any Linux distribution of its architecture: Debian/Ubuntu, Arch, Fedora, Alpine, a Raspberry
-Pi OS 64-bit, a NAS shell. It needs Postgres (18 is what the tests and the installer's container use; older majors are
-untested) and nothing else. For the all-in-Docker setup see [DOCKER.md](DOCKER.md); the decision is in
-ARCHITECTURE.md D38.
+`magnetar-server` is one static binary, so the same file runs on any Linux distribution of its
+architecture: Debian, Ubuntu, Arch, Fedora, Alpine, 64-bit Raspberry Pi OS. It needs a Postgres
+database and nothing else. Postgres 18 is what the tests use; older versions are untested. To run
+everything in Docker instead, see [DOCKER.md](DOCKER.md).
 
-| Architecture | Release asset | Built on |
-|---|---|---|
-| x86_64 (PCs, VPS, Synology x86) | `magnetar-server-x86_64-linux` | x86_64 |
-| aarch64 (Raspberry Pi 3/4/5 with a 64-bit OS, arm64 VPS) | `magnetar-server-aarch64-linux` | native arm64 runner |
+| Architecture | Release file |
+|---|---|
+| x86_64 (PCs, VPS, Synology x86) | `magnetar-server-x86_64-linux` |
+| aarch64 (Raspberry Pi 3/4/5 with a 64-bit OS, arm64 VPS) | `magnetar-server-aarch64-linux` |
 
-32-bit ARM (armv7, a 32-bit Raspberry Pi OS) is not built.
+32-bit ARM is not built. The aarch64 binary has run as a crawl worker on a Raspberry Pi 3B
+(v0.3.1). Running the full server on aarch64 is **UNVERIFIED**.
 
 ## Install
 
-```sh
-git clone https://github.com/awake-devel/magnetar && cd magnetar
-sh scripts/install-linux.sh            # add --start to start it right away
-```
-
-or, without a checkout, fetch the installer of a release (it then fetches `magnetar-ctl`
-from the same release and checks both against `SHA256SUMS`):
+With git:
 
 ```sh
-curl -fsSLO https://github.com/awake-devel/magnetar/releases/latest/download/install-linux.sh
-sh install-linux.sh
+git clone --branch v0.3.2-redeploy1 https://github.com/awake-devel/magnetar
+cd magnetar
+MAGNETAR_VERSION=v0.3.2-redeploy1 sh scripts/install-linux.sh
 ```
 
-It runs as your user, needs no root and installs nothing that starts by itself:
+Without git, download the two scripts into one folder and run the installer there:
+
+```sh
+tag=v0.3.2-redeploy1
+for f in install-linux.sh magnetar-ctl; do
+  curl -fsSLO "https://raw.githubusercontent.com/awake-devel/magnetar/$tag/scripts/$f"
+done
+MAGNETAR_VERSION=$tag sh install-linux.sh
+```
+
+Keep `MAGNETAR_VERSION`: without it the installer asks GitHub for the latest release, and a
+pre-release such as this one is never "latest".
+
+Then:
+
+1. On a home internet line, open `~/.config/magnetar/server.env` and add
+   ([why](#load-on-a-home-router)):
+
+   ```sh
+   MAGNETAR_DOWNLOADS='false'
+   MAGNETAR_LIVENESS_DHT='false'
+   MAGNETAR_LIVENESS_DHT_QPS='1'
+   ```
+
+2. Start the server: `magnetar-ctl up`. If the shell does not find it, `~/.local/bin` is not on
+   your `PATH`.
+3. Print the API token for the app and the web UI: `magnetar-ctl token`.
+4. Open `http://127.0.0.1:8787/` on the same machine, or read
+   [Reaching it from the phone](#reaching-it-from-the-phone).
+
+The installer runs as your user, needs no root and installs nothing that starts by itself:
 
 | Path | What |
 |---|---|
 | `~/.local/bin/magnetar-server` | the binary (`MAGNETAR_PREFIX` changes `~/.local`) |
-| `~/.local/bin/magnetar-ctl` | start/stop script |
-| `~/.local/share/magnetar/install-linux.sh` | copy of the installer, used by `magnetar-ctl update` |
-| `~/.config/magnetar/server.env` | config, mode 600, with a random `MAGNETAR_API_TOKEN` |
-| `~/.local/state/magnetar/server.{log,pid}` | log and pid file; librqbit state in `downloads/` beside them |
+| `~/.local/bin/magnetar-ctl` | start and stop script |
+| `~/.local/share/magnetar/install-linux.sh` | a copy of the installer |
+| `~/.config/magnetar/server.env` | settings, mode 600, with a random `MAGNETAR_API_TOKEN` |
+| `~/.local/state/magnetar/` | log, pid file, search index, datasets, download session |
 | `~/Downloads/magnetar` | server downloads (`MAGNETAR_DOWNLOAD_DIR`) |
 
-Re-running is safe: the token, the database password and anything you edited in
-`server.env` are kept, only missing keys are added. It needs `sh`, `od`, `sha256sum` and
-`curl` or `wget`; bash is not required (tested with Debian's dash and Alpine's busybox ash).
+You can run it again safely: it keeps the token, the database password and your edits, and only
+adds missing settings. It needs `curl` or `wget`, but not bash (tested with Debian's dash and
+Alpine's busybox).
 
 ### Where the binary comes from
 
 | Setting | Effect |
 |---|---|
-| `MAGNETAR_BINARY=/path/to/magnetar-server` | install that file (checked to run here) |
-| default | download `magnetar-server-<arch>-linux` from the latest release, verify against `SHA256SUMS` (a missing entry or mismatch aborts) |
-| `MAGNETAR_VERSION=v0.2.0` | that tag instead of the latest release. Prereleases are never "latest", so they need it. It is saved to `server.env`: `magnetar-ctl update` stays on it until you pass another one (`MAGNETAR_VERSION=v0.3.0 magnetar-ctl update`, or `=latest`) |
-| `MAGNETAR_REPO=owner/name` | a fork |
+| `MAGNETAR_VERSION=v0.3.2-redeploy1` | downloads that release and checks it against its `SHA256SUMS`. The value is saved in `server.env` |
+| none | the latest full release, checked the same way |
+| `MAGNETAR_BINARY=/path/to/magnetar-server` | installs that file |
+| `MAGNETAR_REPO=owner/name` | uses a fork |
+
+An installed binary is kept unless you add `--update`.
 
 ### Where the database comes from
 
 | Case | What happens |
 |---|---|
-| `DATABASE_URL=postgres://user:pw@host:5432/db` set | used as is and written to `server.env`. The role must own the database; the migrations create the extension `pg_trgm`, which is trusted, so no superuser is needed |
-| docker is installed and usable by you | container `magnetar-postgres` from `postgres:18`, named volume `magnetar-postgres-data`, port `127.0.0.1:54320`, restart policy `unless-stopped`, random password in `MAGNETAR_DB_PASSWORD`. Change with `MAGNETAR_DB_CONTAINER`, `MAGNETAR_DB_VOLUME`, `MAGNETAR_DB_PORT`, `MAGNETAR_PG_IMAGE` |
-| neither | prints the `createuser`/`createdb` commands for a distro Postgres and stops; re-run with `DATABASE_URL=...` |
+| You set `DATABASE_URL=postgres://user:pw@host:5432/db` | it is used and saved. The role must own the database, because the first migration creates the extension `pg_trgm` |
+| Docker is installed and your user may use it | a `postgres:18` container named `magnetar-postgres` is created, with volume `magnetar-postgres-data`, on `127.0.0.1:54320`, with a random password |
+| Neither | the installer prints the commands for a Postgres from your distribution and stops |
 
-`MAGNETAR_DB=url|docker|manual` forces a case. The docker container restarts with the docker
-daemon (that is docker's restart policy, not a unit we install); the server itself does not.
+`MAGNETAR_DB=url`, `docker` or `manual` forces a case. `MAGNETAR_DB_CONTAINER`,
+`MAGNETAR_DB_VOLUME`, `MAGNETAR_DB_PORT` and `MAGNETAR_PG_IMAGE` change the container. Docker
+restarts the database container after a reboot; nothing restarts the server.
 
-Distro Postgres, for example on Debian/Ubuntu:
+With a Postgres from your distribution, for example on Debian or Ubuntu:
 
 ```sh
-sudo apt install postgresql
+sudo apt install postgresql        # check that it is version 18
 sudo -u postgres createuser --pwprompt magnetar
 sudo -u postgres createdb -O magnetar magnetar
-DATABASE_URL='postgres://magnetar:<password>@127.0.0.1:5432/magnetar' sh scripts/install-linux.sh
+DATABASE_URL='postgres://magnetar:<password>@127.0.0.1:5432/magnetar' \
+  MAGNETAR_VERSION=v0.3.2-redeploy1 sh scripts/install-linux.sh
 ```
 
-A Unix socket works too: `DATABASE_URL='postgres:///magnetar?host=/run/postgresql&user=magnetar'`
-(peer authentication, when your login name is `magnetar`).
+A Unix socket works too, when your login name is `magnetar`:
+`DATABASE_URL='postgres:///magnetar?host=/run/postgresql&user=magnetar'`.
 
 ## Run it
 
 ```
-magnetar-ctl up        # start the DB container (docker case), migrate, start, wait for /health
-magnetar-ctl status    # pid, /health, DB container, tailscale serve, binary version
+magnetar-ctl up        # start the DB container (if used), migrate, start, wait for /health
+magnetar-ctl status    # pid, health, DB container, tailscale serve, binary version
 magnetar-ctl logs -f
-magnetar-ctl token     # the API token for the app
+magnetar-ctl token     # the API token
 magnetar-ctl restart   # after editing server.env
-magnetar-ctl down      # stop the server (SIGTERM, SIGKILL after 30 s); DB keeps running
-magnetar-ctl stop-all  # down + stop the DB container + remove the tailscale serve entry
-magnetar-ctl update    # new binary, restart if running (see below for the version)
+magnetar-ctl down      # stop the server; the database keeps running
+magnetar-ctl stop-all  # also stop the DB container and remove the tailscale serve entry
 magnetar-ctl run       # foreground, for a supervisor or a terminal
 ```
 
-The server is a background process started with `setsid nohup`: it survives closing the
-terminal but not a reboot. After a reboot run `magnetar-ctl up` again, or use one of the
-examples below. The pid file is only trusted while that pid is still `magnetar-server serve`,
-so a pid reused after a reboot or a crash is never mistaken for the server (nor signalled).
+The server keeps running when you close the terminal, but not after a reboot: run
+`magnetar-ctl up` again, or use an example from
+[Starting at boot](#starting-at-boot-optional-examples-only).
 
-`update` takes the version from `MAGNETAR_VERSION` in its own environment, else the one saved
-in `server.env` at install time, else the latest release; the installer saves the new value.
-So a pinned install (any prerelease) moves only when asked:
-`MAGNETAR_VERSION=v0.2.0 magnetar-ctl update`; `MAGNETAR_VERSION=latest` unpins it.
+The state directory is private to your user (mode 700). Keep it so: with `RUST_LOG=debug` the
+log contains full request addresses.
 
-`~/.local/state/magnetar` is made mode 700 and `server.log` 600: with `RUST_LOG=debug` the
-log carries full request URIs, and a `?token=` in one is the API token. The server's
-librqbit session (magnet links, DHT table) lives in the same directory by default.
+## Update
+
+A new version may migrate the database when it starts, and **a migration has no way back**: the
+older binary then refuses to start. Dump first.
+
+1. Dump the database and copy the file somewhere safe:
+
+   ```sh
+   docker exec magnetar-postgres pg_dump -U magnetar -Fc magnetar > before.dump   # DB container
+   pg_dump -Fc "<your DATABASE_URL>" > before.dump                                # your own Postgres
+   ```
+
+2. On a home line, check that `server.env` has the three settings of [Install](#install), step 1. An
+   older file may not have them, and their defaults are too high for a small router.
+3. Get the new version and install it from the checkout:
+
+   ```sh
+   git fetch --tags && git checkout <new tag>
+   MAGNETAR_VERSION=<new tag> sh scripts/install-linux.sh --update
+   magnetar-ctl restart
+   ```
+
+   Without git, download the two scripts of the new tag as in [Install](#install), and add
+   `--update` to the last command.
+
+**To go back to the old version**, restore the dump into an empty database. This deletes the
+current one:
+
+1. Stop the server: `magnetar-ctl down`.
+2. Restore. With the database container:
+
+   ```sh
+   docker exec magnetar-postgres dropdb -U magnetar --if-exists --force magnetar
+   docker exec magnetar-postgres createdb -U magnetar magnetar
+   docker exec -i magnetar-postgres pg_restore -U magnetar -d magnetar < before.dump
+   ```
+
+   With your own Postgres:
+
+   ```sh
+   sudo -u postgres dropdb magnetar
+   sudo -u postgres createdb -O magnetar magnetar
+   pg_restore -d "<your DATABASE_URL>" before.dump
+   ```
+
+3. Install the old version and start it:
+
+   ```sh
+   git checkout <old tag>
+   MAGNETAR_VERSION=<old tag> sh scripts/install-linux.sh --update
+   magnetar-ctl up
+   ```
+
+**Do not rely on `magnetar-ctl update`.** It also tries to download `magnetar-ctl` and the
+installer from the release, and the release scripts of this project do not attach those two
+files. It then stops with an error after replacing the binary and before restarting the server.
+
+## Load on a home router
+
+A torrent crawler contacts thousands of different addresses, and a consumer router keeps an
+entry for each one. When its tables are full, the whole home network goes down. This has been
+measured: see "Network load" in the [README](../README.md#network-load).
+
+> **Warning:** `MAGNETAR_DHT='aggressive'` turns on the DHT crawler at 200 queries/s and 100 new
+> TCP connections/s, and opens ports on the router with UPnP. On one consumer router,
+> 75 queries/s with UPnP took the whole LAN down in about 20 s, and 12 queries/s filled the
+> route cache in 15 minutes.
+
+- Leave `MAGNETAR_DHT` at `off` (the default) on a home line. If you try it, start with stage 2 of
+  the [cautious start](WORKERS.md#cautious-start): `polite` mode with low values for every limit. The
+  settings are the same on the server. The query rate alone does not bound the load: TCP connections
+  add router entries of their own.
+- Set `MAGNETAR_DOWNLOADS='false'`. The download engine runs its own DHT node, which Magnetar
+  does not slow down.
+- Set `MAGNETAR_LIVENESS_DHT='false'`. Otherwise seed checks send up to 20 DHT queries/s.
+- Set `MAGNETAR_LIVENESS_DHT_QPS='1'`. With the DHT off, it paces the tracker contacts of the seed
+  checks, up to 20 new ones per second by default. The value 1 is an estimate, **UNVERIFIED** on a
+  small router.
+
+The same applies to a crawl worker (`magnetar-server worker`, [WORKERS.md](WORKERS.md)). The
+rates in `packaging/worker.env.example` (400 queries/s, 150 TCP connections/s) are too high for
+a home router: lower them before you start it.
 
 ## Reaching it from the phone
 
-The server listens on `MAGNETAR_BIND`, `127.0.0.1:8787` by default: nothing but this host can
-reach it. The Android app needs a URL it can reach.
+The server listens on `127.0.0.1:8787` by default (`MAGNETAR_BIND`), so only this host can reach
+it. The Android app needs an address it can reach.
 
-**Tailscale (recommended).** With [Tailscale](https://tailscale.com) on the host and the
-phone, MagicDNS and HTTPS certificates enabled for the tailnet, set in `server.env`:
+**Tailscale (recommended).** You need [Tailscale](https://tailscale.com) on the host and the
+phone, with MagicDNS and HTTPS certificates enabled for the tailnet.
 
-```sh
-MAGNETAR_TAILSCALE_SERVE='1'
-# MAGNETAR_TAILSCALE_HTTPS_PORT='443'   # if 443 is taken by another `tailscale serve`
-```
+1. Once, let your user manage Tailscale: `sudo tailscale set --operator=$USER`.
+2. In `server.env`, set:
 
-`magnetar-ctl up` then runs `tailscale serve --bg --https=443 --set-path=/ http://127.0.0.1:8787`
-and prints the URL, e.g. `https://myhost.tailnet-name.ts.net`. Put that and the token in the
-app. `tailscale serve` without root needs `sudo tailscale set --operator=$USER` once. The serve
-entry is kept by tailscaled across reboots. If path `/` of that HTTPS port already serves
-something else, `up` leaves it alone and says so (choose another port). `stop-all` removes
-only path `/` of that port, and only when it still points at this server; other paths and
-ports stay published.
+   ```sh
+   MAGNETAR_TAILSCALE_SERVE='1'
+   MAGNETAR_TAILSCALE_HTTPS_PORT='8443'   # default 443
+   ```
 
-**LAN only.** `MAGNETAR_BIND='0.0.0.0:8787'` and the app's server URL
-`http://<host-ip>:8787`. Every endpoint except `/health` needs the token, but it travels in
-clear text: use this only on a network you trust, and firewall the port from the internet.
+3. Run `magnetar-ctl up`. It publishes the server and prints the address, for example
+   `https://myhost.tailnet-name.ts.net:8443`. Put it in the app with the token.
 
-**Your own reverse proxy** (Caddy, nginx, Traefik): keep the loopback bind and proxy HTTPS
-to `127.0.0.1:8787`; the `/relay` path is a WebSocket, so the proxy must pass `Upgrade`.
+If that port already serves something else at `/`, `up` leaves it alone and says so. `stop-all`
+removes only Magnetar's own entry.
+
+**LAN only.** Set `MAGNETAR_BIND='0.0.0.0:8787'` and use `http://<host-ip>:8787` in the app. The
+token travels in clear, so do this only on a network you trust, and block the port from the
+internet. The web UI cannot sign in this way: its session cookie needs HTTPS, except on the host
+itself.
+
+**Your own reverse proxy.** Keep the default bind and forward HTTPS to `127.0.0.1:8787`. Examples
+are in [DEPLOY.md](DEPLOY.md#reverse-proxy-with-tls).
 
 ## Configuration
 
-Everything is in `server.env` (values single-quoted, it is sourced by `sh`). The full list is
-in [CONFIG.md](CONFIG.md). Useful on an always-on machine:
+Everything is in `server.env`. Put values in single quotes, because `sh` reads the file, and run
+`magnetar-ctl restart` after a change. The full list is in [CONFIG.md](CONFIG.md). Often used:
 
-| Variable | Suggestion |
+| Variable | Use |
 |---|---|
-| `MAGNETAR_CRAWL_INTERVAL_SECS` | `0` for continuous crawling (D32); the default 900 is gentler on a Pi |
-| `MAGNETAR_DOWNLOADS` | `false` to not start the librqbit engine at all |
-| `MAGNETAR_NIP66` | `false` to skip NIP-66 relay discovery |
+| `MAGNETAR_CRAWL_INTERVAL_SECS` | pause between Nostr crawls: `900` by default, `0` = continuous |
 | `MAGNETAR_ROOT_NPUB` | your npub, the root of the web of trust |
-| `MAGNETAR_NTFY_URL`, `MAGNETAR_NTFY_TOPIC` | saved-search notifications |
+| `MAGNETAR_NTFY_URL`, `MAGNETAR_NTFY_TOPIC` | notifications for saved searches |
+| `MAGNETAR_NIP66` | `false` to skip the discovery of new relays through monitors |
+| `MAGNETAR_WEB_UI` | `false` to turn the web UI off |
 
-`magnetar-ctl` also reads `MAGNETAR_ENV_FILE`, `MAGNETAR_STATE_DIR` and `MAGNETAR_SERVER_BIN`
-from its own environment. These alone do not make a second instance: the server keeps its
-librqbit session and DHT table in `$XDG_STATE_HOME/magnetar/downloads`, whatever
-`MAGNETAR_STATE_DIR` says. A second instance on the same account needs, for the installer
-and for every `magnetar-ctl` call, its own `XDG_CONFIG_HOME` (or `MAGNETAR_ENV_FILE`) and
-`XDG_STATE_HOME`; at install time its own `MAGNETAR_DB_CONTAINER`, `MAGNETAR_DB_VOLUME`,
-`MAGNETAR_DB_PORT` and `MAGNETAR_BIND`; and in its `server.env` its own
-`MAGNETAR_DOWNLOAD_DIR` (and `MAGNETAR_TAILSCALE_HTTPS_PORT` if both publish). The installer
-refuses to reuse an existing DB container with a fresh `server.env`, since its volume keeps
-the old password (pass it as `MAGNETAR_DB_PASSWORD` if that is what you want). A second Unix
-user is simpler.
+### A second instance on one machine
+
+A second Unix user is the simplest way. With the same user, the second instance needs its own
+values for all of these:
+
+| When | Variables |
+|---|---|
+| For the installer and every `magnetar-ctl` call | `XDG_CONFIG_HOME` (or `MAGNETAR_ENV_FILE`) and `XDG_STATE_HOME` |
+| At install time | `MAGNETAR_DB_CONTAINER`, `MAGNETAR_DB_VOLUME`, `MAGNETAR_DB_PORT`, `MAGNETAR_BIND`, `MAGNETAR_DOWNLOAD_DIR` |
+| In its `server.env` | `MAGNETAR_TAILSCALE_HTTPS_PORT`, if both use Tailscale |
+
+`MAGNETAR_STATE_DIR` is not enough: it only moves the log and the pid file. The installer refuses
+to reuse an existing database container with a new `server.env`, because it does not know the
+password. Pass it as `MAGNETAR_DB_PASSWORD` if that is what you want.
 
 ## Starting at boot (optional, examples only)
 
-Nothing below is installed by the scripts. Adapt one if you want autostart.
+The scripts install none of this. Adapt one if you want autostart.
 
-cron, as your user (`crontab -e`); the DB container already comes back with docker:
+**cron**, as your user (`crontab -e`):
 
 ```
 @reboot sleep 30 && $HOME/.local/bin/magnetar-ctl up >>$HOME/.local/state/magnetar/boot.log 2>&1
 ```
 
-systemd user unit, `~/.config/systemd/user/magnetar.service`, then
+**systemd user unit**, in `~/.config/systemd/user/magnetar.service`. Then run
 `systemctl --user enable --now magnetar` and `loginctl enable-linger $USER`:
 
 ```ini
 [Unit]
 Description=Magnetar server
-After=network-online.target
 
 [Service]
 ExecStart=%h/.local/bin/magnetar-ctl run
 Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=default.target
 ```
 
-OpenRC (Alpine), `/etc/init.d/magnetar`, as root, for user `alice`:
+**OpenRC** (Alpine), in `/etc/init.d/magnetar`, as root, for user `alice`:
 
 ```sh
 #!/sbin/openrc-run
@@ -196,41 +305,40 @@ error_log=/home/alice/.local/state/magnetar/server.log
 depend() { need net; after docker postgresql; }
 ```
 
-Synology DSM (UNVERIFIED): Control Panel > Task Scheduler > Create > Triggered Task > Boot-up, user = your
-account, command `/var/services/homes/<you>/.local/bin/magnetar-ctl up`. On a Synology the
-Docker route (Container Manager, [DOCKER.md](DOCKER.md)) is usually simpler.
+**Synology DSM** (**UNVERIFIED**): Control Panel > Task Scheduler > Create > Triggered Task >
+Boot-up, with your account as the user and the command
+`/var/services/homes/<you>/.local/bin/magnetar-ctl up`. Docker is usually simpler on a Synology
+([DOCKER.md](DOCKER.md)).
 
 ## Build the binary yourself
 
 ```sh
 scripts/build-linux.sh x86_64     # on an x86_64 host
-scripts/build-linux.sh aarch64    # on an arm64 host (arm64 VPS or CI runner; UNVERIFIED on a Pi, where a full build is slow and memory-hungry)
+scripts/build-linux.sh aarch64    # on an arm64 host
+MAGNETAR_BINARY=dist/magnetar-server-x86_64-linux sh scripts/install-linux.sh
 ```
 
-Output: `dist/magnetar-server-<arch>-linux`, which the script checks is static (no ELF
-interpreter, no `NEEDED` entries) and runs with `--version`. The build is native only: the
-target must be the host's architecture, nothing is emulated.
+The result is `dist/magnetar-server-<arch>-linux`. The script checks that it is static and runs
+it once. It does not cross-compile: the host must have the target architecture.
 
-- **Default (`--docker`)**: builds inside `rust:1.99-alpine` (`RUST_IMAGE` to change), where
-  musl is the native libc, so ring and aws-lc (librqbit, D28) compile with Alpine's gcc and
-  link statically. Only docker is needed on the host. Objects go to `target/linux-musl/`.
-- **`--native`**: the host's cargo with `<arch>-unknown-linux-musl`, which needs rustup
-  (it adds the target). On Alpine: `apk add rustup musl-dev gcc && rustup-init`; Alpine's
-  own `rust` package will not do, it only has the `<arch>-alpine-linux-musl` standard
-  library, and the script stops with that message. On Debian/Ubuntu: rustup plus
-  `apt install musl-tools`; the script then uses `musl-gcc` as the C compiler.
-  **UNVERIFIED:** only the docker mode was run (x86_64, 2026-10-25). The CI-built aarch64
-  release binary (v0.3.1) runs as a crawl worker on a Raspberry Pi 3B since 2026-10-31;
-  `serve` on aarch64 has not been run.
+| Mode | When | Needs |
+|---|---|---|
+| `--docker` | the default when Docker works | only Docker. Builds inside `rust:1.99-alpine` |
+| `--native` | the default otherwise | rustup and a musl C compiler. Debian and Ubuntu: `apt install musl-tools`. Alpine: `apk add rustup musl-dev gcc && rustup-init` (Alpine's own `rust` package lacks the target) |
 
-Then install it with `MAGNETAR_BINARY=dist/magnetar-server-x86_64-linux sh scripts/install-linux.sh`.
+CI builds the release binaries with `--native` on Ubuntu, for both architectures. **UNVERIFIED:**
+`--native` on Alpine, and any build on a Raspberry Pi, where a full build is slow and needs a lot
+of memory.
 
 ## Uninstall
 
+The third command deletes the index. The last one deletes your settings and the token.
+
 ```sh
 magnetar-ctl stop-all
-rm -f ~/.local/bin/magnetar-server ~/.local/bin/magnetar-ctl
-rm -rf ~/.local/share/magnetar
-docker rm magnetar-postgres && docker volume rm magnetar-postgres-data   # deletes the index
-rm -rf ~/.config/magnetar ~/.local/state/magnetar                        # config, token, logs
+rm -rf ~/.local/bin/magnetar-server ~/.local/bin/magnetar-ctl ~/.local/share/magnetar
+docker rm magnetar-postgres && docker volume rm magnetar-postgres-data
+rm -rf ~/.config/magnetar ~/.local/state/magnetar ~/.cache/magnetar
 ```
+
+Downloaded files stay in `~/Downloads/magnetar`.
