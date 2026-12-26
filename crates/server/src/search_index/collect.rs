@@ -51,10 +51,9 @@ pub struct Filter {
     pub attrs: Vec<AttrFilter>,
     /// Leave out adult documents (D52).
     pub hide_adult: bool,
-    /// Leave out DHT-only documents without a seed check that found peers (D76: the empty
+    /// Leave out DHT-only documents whose last known count is not above zero (D76: the empty
     /// query's browse list, `SearchQuery::browse_hides_unchecked_dht`).
     pub hide_unchecked_dht: bool,
-    pub now: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +75,6 @@ struct Columns {
     total_size: I64Col,
     eligible_trust: I64Col,
     best_peers: I64Col,
-    expires_at: I64Col,
     media_id: I64Col,
     media_rating: I64Col,
     year: I64Col,
@@ -127,7 +125,6 @@ impl Columns {
             total_size: i("total_size")?,
             eligible_trust: i("eligible_trust")?,
             best_peers: i("best_peers")?,
-            expires_at: i("expires_at")?,
             media_id: i("media_id")?,
             media_rating: i("media_rating")?,
             year: i("year")?,
@@ -172,10 +169,10 @@ impl Columns {
         self.base_passes(f, doc) && (0..self.attrs.len()).all(|k| self.attr_passes(k, doc))
     }
 
-    /// ARCHITECTURE.md §5 semantics: unknown size fails a size bound; `hide_dead` drops only
-    /// fresh zero-peer results; `min_seeders` counts unknown as 0. Not the attribute filters.
+    /// ARCHITECTURE.md §5 semantics: unknown size fails a size bound; `hide_dead` drops what
+    /// answered with zero peers; `min_seeders` counts unknown as 0. Not the attribute filters.
     fn base_passes(&self, f: &Filter, doc: DocId) -> bool {
-        // Some event passes (its trust, or its publisher is trusted locally), as in Postgres.
+        // Some event passes (its trust, or its publisher is trusted locally).
         if f.min_trust > 0 && self.eligible_trust.get_val(doc) < f.min_trust {
             return false;
         }
@@ -202,7 +199,7 @@ impl Columns {
         }
         if f.hide_dead || f.min_seeders.is_some() {
             let best = self.best_peers.get_val(doc);
-            if f.hide_dead && best == 0 && self.expires_at.get_val(doc) > f.now {
+            if f.hide_dead && best == 0 {
                 return false;
             }
             if f.min_seeders.is_some_and(|m| best.max(0) < m) {
@@ -229,7 +226,7 @@ impl Columns {
         true
     }
 
-    /// A DHT-only document (no Nostr event) whose seed checks never found a peer (unknown or 0).
+    /// A DHT-only document (no Nostr event) whose last known count is unknown or 0.
     fn unchecked_dht_only(&self, doc: DocId) -> bool {
         let Some((col, nostr)) = &self.origin else {
             return false;

@@ -1,13 +1,14 @@
 # Features and their status
 
-What Magnetar does in `v0.3.2-redeploy1`, how far each part has been checked, and where to read
+What Magnetar does in version 0.4.0, how far each part has been checked, and where to read
 more. For an introduction, start with the [README](../README.md).
 
 How to read a status:
 
 - **Tested** means automated tests, on a computer. It does not mean "works on your device".
 - **Measured** means it also ran on the real network or on a copy of a real index, on one or two
-  machines.
+  machines. Many of these numbers are from before the database was rebuilt; [BASELINE.md](BASELINE.md)
+  says what was measured on the new one.
 - **UNVERIFIED** means nobody has checked it on real hardware or on the real network.
 - The rebuilt Android app passed a scripted test on an emulator (Android API 37) in October 2026:
   search, filters, detail, title page, saved searches, Stats and Settings. Later app features have
@@ -25,34 +26,38 @@ Marks such as D109 refer to the decision table in [ARCHITECTURE.md](../ARCHITECT
   tested. Document: [ARCHITECTURE.md](../ARCHITECTURE.md).
 - **Relay discovery.** Starts from a built-in list, then follows the relay lists of publishers,
   hints in events, and NIP-66 monitors. Status: tested. Document: [CONFIG.md](CONFIG.md).
-- **DHT crawler.** Collects torrent hashes from the BitTorrent DHT, then fetches each torrent's name
-  and file list from its peers. A blocklist screens every torrent before it is stored. It has a
-  shared query rate and slows down when the router struggles, but it can still overload a home
-  router: read "Network load" in the [README](../README.md#network-load). Status: measured; off by
-  default on the server. Document: [DHT.md](DHT.md).
+- **DHT crawler.** Runs on crawl workers only, never on the server. It collects torrent hashes from the
+  BitTorrent DHT, then fetches each torrent's name and file list from its peers. A blocklist screens
+  every torrent before it is stored. Status: measured; off by default. Document: [DHT.md](DHT.md).
+- **Limits for your internet line.** You say what kind of line a worker is on (`MAGNETAR_LINE`), and it
+  limits how many different addresses it contacts, because that is what fills a home router. Without
+  the setting it does not crawl. It also pauses when the line gets slow. Status: measured, 2 hours on
+  one line and 30 minutes on another, both clean; other routers are **UNVERIFIED**. Read "Network load"
+  in the [README](../README.md#network-load). Document: [WORKERS.md](WORKERS.md).
 - **Crawl workers.** Other machines take a share of the seed checks and run their own DHT crawler.
   Each has its own token and an hourly limit on new torrents, and every torrent it adds is traced to
-  it. Status: measured on an x86_64 machine and a Raspberry Pi 3B. Document:
-  [WORKERS.md](WORKERS.md).
+  it. You can remove what a leaked token
+  added (`forget-worker`), or have it checked again (`recheck-worker`). Status: measured on an x86_64
+  machine and a Raspberry Pi 3B; removing and rechecking are tested. Document: [WORKERS.md](WORKERS.md).
 - **Seed checks.** Asks trackers, then the DHT, whether a torrent still has seeders. Checks are
   repeated by age, and torrents people open come first. The history of seeders is kept. Status:
-  tested; measured at about 29,000 torrents per hour on one home line, before DHT lookups shared the
-  20 queries/s limit they have now. Document: [LIVENESS.md](LIVENESS.md).
+  tested; measured at about 29,000 torrents per hour on one home line with an older version, before the
+  limits on the line. Document: [LIVENESS.md](LIVENESS.md).
 - **Trust score.** Scores each Nostr publisher from 0 to 100, from who you follow, public mutes and
   reports, and explains the score. Proof of work adds at most 25. Status: tested. Document:
   [ARCHITECTURE.md](../ARCHITECTURE.md).
 - **IMDb and anime matching.** Links torrents to films, series and episodes, with years and ratings,
-  from datasets the server downloads. Status: tested, and accuracy measured. The queue that finds
-  new torrents to match (D144) is tested; its speed-up on a real index is **UNVERIFIED**. Documents:
+  from datasets the server downloads. Status: tested, and accuracy measured. New torrents
+  are matched a few minutes after they arrive (D191), once the first IMDb import is done. Documents:
   [ENRICHMENT.md](ENRICHMENT.md), [ENRICHMENT-ANIME.md](ENRICHMENT-ANIME.md).
 - **TMDB posters and overviews.** Needs your own TMDB token. Status: tested, with a fake TMDB
   server. Document: [ENRICHMENT-TMDB.md](ENRICHMENT-TMDB.md).
 
 ## Search and filters
 
-- **Full-text search.** An index next to the server answers searches; Postgres answers while the
-  index is being built. Status: tested; measured on 3.2 million torrents (half of the queries under
-  27 ms). Document: [SEARCH.md](SEARCH.md).
+- **Full-text search.** An index next to the server answers every search. A new index is built beside
+  the old one, which answers meanwhile. During the very first build, searches find only what is ready,
+  newest first. Status: tested; measured on 3.2 million torrents (half of the queries under 27 ms). Document: [SEARCH.md](SEARCH.md).
 - **Basic filters and sorting.** Category, size, date, seeders, hide dead, trust. Sort by relevance,
   date, size, seeders or rating. Status: tested. Document: [FILTERS.md](FILTERS.md).
 - **Release filters.** Read from the release name: audio and subtitle languages (including French
@@ -77,7 +82,7 @@ Off by default, and only on crawl workers. **Probes download parts of files.** R
   video and audio quality. When pieces are small, the blocks are checked against the torrent's
   hashes. Status: tested with fake peers. On real swarms, how often peers answer and what a probe
   costs the line are **UNVERIFIED**. Document: [PROBES.md](PROBES.md).
-- **More peers per probe (D141 to D143).** A probe tries every known peer, several at once, keeps
+- **More peers per probe (D141 to D143).** A probe tries up to 8 peers, several at once, keeps
   partial pieces, and learns new peers from the ones it reaches (it never sends any). Before the
   last two changes, 27.6 % of 688 probes on one worker ended with nothing. After the first of them,
   28.5 % of 657 did on another worker. Status: tested with fake peers; the gain on real swarms and
@@ -130,8 +135,8 @@ Off by default, and only on crawl workers. **Probes download parts of files.** R
   with the API token. Status: tested, also with the nostr-sdk library. Document:
   [ARCHITECTURE.md](../ARCHITECTURE.md).
 - **Downloads on the server.** The API can start downloads with the librqbit engine; no client has a
-  screen for it. The engine is on by default and runs its own DHT node, which Magnetar does not slow
-  down: turn it off (`MAGNETAR_DOWNLOADS=false`) behind a fragile router. Status: tested on x86_64.
+  screen for it. Off by default (`MAGNETAR_DOWNLOADS`): the engine runs its own DHT node, which Magnetar
+  does not slow down, so leave it off behind a fragile router. Status: tested on x86_64.
   Document: [CONFIG.md](CONFIG.md).
 
 ## Deployment
@@ -141,11 +146,16 @@ Off by default, and only on crawl workers. **Probes download parts of files.** R
 - **Linux binaries.** Static binaries for x86_64 and aarch64 with every release. Status: the aarch64
   one has run as a crawl worker on a Raspberry Pi 3B (v0.3.1); the full server on arm64 is
   **UNVERIFIED**. Document: [LINUX.md](LINUX.md).
-- **Postgres write settings.** `compose.yml` gives Postgres a larger write-ahead log and more
-  memory, against long stalls on slow disks (D145). Status: in use on one server; that they remove
-  the stalls is **UNVERIFIED**. Document: [DOCKER.md](DOCKER.md).
-- **Backups.** `scripts/backup.sh` dumps the database to a folder or to another machine. Status:
-  measured on one 9.5 GB database. Document: [DOCKER.md](DOCKER.md).
+- **Copying an older database.** `magnetar-server import` copies an index made by a version of 2026 into
+  a new database, checks it, and writes a report. It only reads the old one. Status: tested; timed on a
+  generated index of 1 million torrents; **UNVERIFIED** on a real one. Documents:
+  [DOCKER.md](DOCKER.md), [SCHEMA.md](SCHEMA.md#old-databases).
+- **Postgres settings.** `compose.yml` gives Postgres a larger write-ahead log and more memory, against
+  long stalls on slow disks (D145, D205). Status: earlier settings were in use on one server; that they
+  remove the stalls is **UNVERIFIED**. Document: [DOCKER.md](DOCKER.md).
+- **Backups.** `scripts/backup.sh` dumps the database to a folder or to another machine, keeps the newest
+  dumps, and puts aside one that is much smaller than the one before (D207). Status: tested; measured on
+  one 9.5 GB database of the older schema. Document: [DOCKER.md](DOCKER.md).
 
 ## What the server does not trust
 

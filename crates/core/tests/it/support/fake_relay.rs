@@ -38,6 +38,8 @@ impl Default for Behaviour {
 #[derive(Default)]
 pub struct State {
     pub events: Vec<RawEvent>,
+    /// More of [`Behaviour::closed_reqs`], set while it runs.
+    pub closed_reqs: Vec<usize>,
     /// The filters of every REQ received, in order.
     pub reqs: Vec<Vec<Value>>,
     pub closes: usize,
@@ -76,6 +78,11 @@ impl FakeRelay {
             }
         });
         Self { url, state, task }
+    }
+
+    /// Answer these REQs (counted from 1) with CLOSED.
+    pub fn close(&self, reqs: &[usize]) {
+        self.state.lock().unwrap().closed_reqs.extend(reqs);
     }
 
     pub fn add(&self, events: impl IntoIterator<Item = RawEvent>) {
@@ -129,16 +136,17 @@ async fn serve(
             Some("REQ") => {
                 let sub = arr.get(1).and_then(Value::as_str).unwrap_or("").to_string();
                 let filters: Vec<Value> = arr.iter().skip(2).cloned().collect();
-                let (n, out) = {
+                let (closed, out) = {
                     let mut s = st.lock().unwrap();
                     s.reqs.push(filters.clone());
                     let n = s.reqs.len();
-                    (n, query(&s.events, &filters, b.page_clamp))
+                    let closed = b.closed_reqs.contains(&n) || s.closed_reqs.contains(&n);
+                    (closed, query(&s.events, &filters, b.page_clamp))
                 };
                 if b.silent {
                     continue;
                 }
-                if b.closed_reqs.contains(&n) {
+                if closed {
                     ws.send(text(json!(["CLOSED", sub, b.closed_reason])))
                         .await?;
                     continue;

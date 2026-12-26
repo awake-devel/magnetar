@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use magnetar_core::identity::{CLIENT_NAME, PEER_ID_PREFIX};
+use magnetar_core::linebudget::Unit;
 use magnetar_core::liveness::bencode::{self, Value};
 use magnetar_core::metainfo::wire;
 use magnetar_core::metainfo::{FetchConfig, Fetcher, Outcome};
@@ -595,6 +596,33 @@ async fn connect_attempts_cap_is_reported() {
     assert_eq!(good.log().requests, 0);
 }
 
+/// By default a probe opens at most 8 further connections, however many candidates it was given.
+#[tokio::test]
+async fn a_probe_dials_eight_peers_by_default() {
+    let t = Torrent::new("x", vec![("Movie.mkv", mkv(1_000_000))], 256 * KIB);
+    let nothing = Opts {
+        has: Has::Pieces(vec![]),
+        ..Opts::default()
+    };
+    let first = fs::start(t.clone(), nothing).await;
+    let (mut others, mut held) = (Vec::new(), Vec::new());
+    for _ in 0..30 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(a) = l.local_addr().unwrap() else {
+            unreachable!()
+        };
+        others.push(a);
+        // Closed only once all are chosen: a port given out twice would be one candidate.
+        held.push(l);
+    }
+    drop(held);
+    let r = probe(&t, &first, &others, cfg()).await;
+    let d = &r.diag;
+    let tried: u32 = d.connects.iter().map(|(_, n)| *n).sum();
+    assert_eq!((tried, d.candidates_left), (8, 22), "{d:?}");
+    assert!(d.cap_blocked, "{d:?}");
+}
+
 /// Whole-piece mode, a peer that sends part of the piece and stalls (D142): the blocks received
 /// are used as unverified data instead of thrown away.
 #[tokio::test]
@@ -768,7 +796,11 @@ async fn fetcher_without_probes_is_unchanged() {
         l.ids
     );
     // `connect_for_probe` refuses on a fetcher without probes.
-    assert!(f.connect_for_probe(t.hash, s.addr).await.is_err());
+    assert!(
+        f.connect_for_probe(t.hash, s.addr, &Unit::free())
+            .await
+            .is_err()
+    );
 }
 
 /// A bound then closed loopback port: connecting is refused at once.
@@ -933,6 +965,7 @@ async fn a_huge_pex_list_is_bounded() {
     .await;
     let c = ProbeConfig {
         pex_per_peer: 20,
+        connect_attempts: usize::MAX,
         pex_wait: Duration::from_millis(200),
         ..cfg()
     };
@@ -1084,7 +1117,7 @@ async fn only_probe_connections_advertise_pex() {
     assert!(matches!(r, Ok(Outcome::Ok(_))));
     let h = h.expect("hand-off");
     let c = f
-        .connect_for_probe(t.hash, s.addr)
+        .connect_for_probe(t.hash, s.addr, &Unit::free())
         .await
         .expect("probe conn");
     drop((h, c));

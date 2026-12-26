@@ -1,69 +1,63 @@
 //! Charts and graphs against Postgres (D47): breakdowns through the index, activity series,
 //! health, the four graphs and their API. Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED).
 
-use crate::common;
+use crate::common::fixtures::*;
+use crate::common::*;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use common::*;
 use magnetar_core::api::*;
+use magnetar_core::hash::Key32;
 use magnetar_core::model::*;
 use magnetar_core::query::SearchQuery;
 use magnetar_core::store::{Store, keys};
-use magnetar_server::PgStore;
-use magnetar_server::search_index::{self, SearchIndex, load};
+use magnetar_server::db::liveness::record_forced;
+use magnetar_server::db::probes::{Upload, finish};
+use magnetar_server::db::stats::{self as series, Publishers};
+use magnetar_server::db::{graphs, user};
+use magnetar_server::liveness::LivenessService;
 use magnetar_server::stats::{self, StatsService};
+use sqlx::PgPool;
 
-/// Keeps the index attached for the test and removes its directory afterwards.
-struct Ix {
-    _idx: Arc<SearchIndex>,
-    dir: PathBuf,
+fn key(n: u64) -> Key32 {
+    hex64(n).parse().unwrap()
 }
 
-impl Drop for Ix {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-async fn index_for(store: &PgStore) -> Ix {
-    let dir = std::env::temp_dir().join(format!("magnetar-st-{:016x}", rand::random::<u64>()));
-    let id = load::database_id(store.pool()).await.unwrap();
-    let idx = SearchIndex::open_async(dir.clone(), id).await.unwrap();
-    search_index::build(store.pool(), &idx).await.unwrap();
-    store.attach_search_index(idx.clone());
-    Ix { _idx: idx, dir }
-}
-
-async fn media(store: &PgStore, kind: &str, title: &str, year: i32) -> i64 {
+async fn media(pool: &PgPool, kind: &str, title: &str, year: i32) -> i64 {
     sqlx::query_scalar(
-        "INSERT INTO media (kind, title, year, genres, updated_at)
-         VALUES ($1, $2, $3, '{Drama}', 0) RETURNING id",
+        "INSERT INTO media (kind, title, year, genres)
+         VALUES ($1, $2, $3, '{Drama}') RETURNING id",
     )
     .bind(kind)
     .bind(title)
     .bind(year)
-    .fetch_one(store.pool())
+    .fetch_one(pool)
     .await
     .unwrap()
 }
 
-async fn link(store: &PgStore, infohash: u64, media_id: i64) {
+async fn link(pool: &PgPool, torrent_id: i64, media_id: i64) {
     sqlx::query(
-        "INSERT INTO torrent_media (infohash, media_id, method, confidence, matcher_version, matched_at)
-         VALUES ($1, $2, 'manual', 1.0, 1, 0)",
+        "INSERT INTO torrent_media (torrent_id, media_id, method, confidence, matcher_version)
+         VALUES ($1, $2, 'manual', 1.0, 1)",
     )
-    .bind(ih(infohash))
+    .bind(torrent_id)
     .bind(media_id)
-    .execute(store.pool())
+    .execute(pool)
     .await
     .unwrap();
 }
 
+async fn follow(pool: &PgPool, a: u64, b: u64) {
+    sqlx::query("INSERT INTO follows VALUES ($1, $2)")
+        .bind(key(a))
+        .bind(key(b))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// French and English releases of one film by two publishers, plus an anime and a book.
-async fn corpus(s: &PgStore) -> i64 {
-    let film = media(s, "movie", "Haunted Mansion", 2023).await;
+async fn corpus(pool: &PgPool) -> i64 {
+    let film = media(pool, "movie", "Haunted Mansion", 2023).await;
     let rows: &[(u64, u64, &str, Category)] = &[
         (
             1,
@@ -98,14 +92,11 @@ async fn corpus(s: &PgStore) -> i64 {
         (6, 3, "Some Book", Category::Book),
     ];
     for (n, pk, title, cat) in rows {
-        put(
-            s,
-            torrent(*n, *pk, NOW - *n as i64 * 10, *n, title).cat(*cat),
-        )
-        .await;
-    }
-    for n in [1, 2, 3, 4] {
-        link(s, n, film).await;
+        let t = torrent(*n, *pk, NOW - *n as i64 * 10, *n, title).cat(*cat);
+        let id = listing(pool, t).await.torrent_id;
+        if *n <= 4 {
+            link(pool, id, film).await;
+        }
     }
     film
 }
@@ -127,8 +118,8 @@ fn counts(b: &Breakdown) -> Vec<(&str, u64)> {
 #[tokio::test]
 async fn breakdowns_cross_filter() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    corpus(s).await;
+    let s = &db.serve_store().await;
+    corpus(db.pool()).await;
     let svc = StatsService::default();
     let req = BreakdownRequest {
         query: q(),
@@ -143,7 +134,7 @@ async fn breakdowns_cross_filter() {
             .unwrap()
             .is_none()
     );
-    let _ix = index_for(s).await;
+    let _ix = TestIndex::of(s).await;
     let set = stats::breakdown(s, &svc, &req, NOW).await.unwrap().unwrap();
     assert_eq!(set.total, 6);
     let res = &set.breakdowns[0];
@@ -228,27 +219,31 @@ async fn breakdowns_cross_filter() {
     );
 }
 
+/// What `db_stats` does not: the default window of the hour view, the running total, a relay
+/// that is added again, and bad requests.
 #[tokio::test]
-async fn series_backfill_and_gauges() {
+async fn series_windows_and_discoveries() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let pool = s.pool();
+    let s = &db.serve_store().await;
+    let pool = &s.pools().crawl;
     let now = magnetar_core::now();
-    corpus(s).await;
+    corpus(db.pool()).await;
     // A second event for a known infohash is not a new torrent.
-    put(s, torrent(60, 9, NOW, 1, "again")).await;
-    s.upsert_relay("wss://a.example", "seed").await.unwrap();
-    s.upsert_relay("wss://b.example", "nip65").await.unwrap();
-    s.upsert_relay("wss://a.example", "manual").await.unwrap();
-    stats::bump(pool, stats::CRAWL_EVENTS, 41).await;
-    stats::bump(pool, stats::CRAWL_EVENTS, 1).await;
-    stats::sample_gauges(pool, now).await.unwrap();
-    stats::recompute_published(pool).await.unwrap();
+    listing(db.pool(), torrent(60, 9, NOW, 1, "again")).await;
+    for (url, source) in [
+        ("wss://a.example.com", "seed"),
+        ("wss://b.example.com", "nip65"),
+        ("wss://a.example.com", "manual"),
+    ] {
+        s.upsert_relays(&[(url, source)]).await.unwrap();
+    }
+    series::fold(pool).await.unwrap();
     let svc = StatsService::default();
     let metrics: Vec<String> = stats::METRICS.iter().map(|m| m.to_string()).collect();
-    let set = stats::timeseries(pool, &svc, &metrics, "hour", None, now)
+    let set = series::timeseries(pool, &svc, &metrics, "hour", None, now)
         .await
         .unwrap();
+    assert_eq!(set.series.len(), stats::METRICS.len());
     let get = |m: &str| set.series.iter().find(|x| x.metric == m).unwrap();
     let last = |m: &str| get(m).points.last().unwrap().value;
     assert_eq!(
@@ -264,96 +259,45 @@ async fn series_backfill_and_gauges() {
         2,
         "the manual re-add is no discovery"
     );
-    assert_eq!(last("crawl_events"), 42);
-    assert!(last("db_size") > 0);
-    assert_eq!(get("db_size").kind, "gauge");
-    let published = get("torrents_published");
-    assert_eq!(published.bucket, "day");
-    // NOW is in the past of the test's window: published days are outside it.
-    let all = stats::timeseries(
-        pool,
-        &svc,
-        &["torrents_published".into()],
-        "day",
-        Some(0),
-        now,
-    )
-    .await
-    .unwrap();
-    assert_eq!(all.series[0].points.iter().map(|p| p.value).sum::<i64>(), 6);
+    assert_eq!(get("torrents_published").bucket, "day");
     assert!(
-        stats::timeseries(pool, &svc, &["nope".into()], "day", None, now)
+        series::timeseries(pool, &svc, &metrics, "week", None, now)
             .await
             .is_err()
-    );
-    assert!(
-        stats::timeseries(pool, &svc, &metrics, "week", None, now)
-            .await
-            .is_err()
-    );
-
-    // Rows from before the counters: the one-off backfill from `received_at`.
-    sqlx::query("DELETE FROM stats_series")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE meta SET value = $1 WHERE key = 'stats_since'")
-        .bind(now + 3600)
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(stats::backfill(pool).await.unwrap().is_some());
-    assert_eq!(stats::backfill(pool).await.unwrap(), None, "only once");
-    let n: i64 = sqlx::query_scalar(
-        "SELECT sum(value)::bigint FROM stats_series WHERE metric = 'torrents_added'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(n, 6);
-    assert!(
-        stats::prune(pool, now + 2 * stats::KEEP_DAYS * 86400)
-            .await
-            .unwrap()
-            >= 1
     );
 }
 
 #[tokio::test]
-async fn graphs() {
+async fn graphs_of_trust_relays_media_and_swarm() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let pool = s.pool();
-    let film = corpus(s).await;
-    s.set_setting(keys::TRUST_THRESHOLD, "0").await.unwrap();
-    let svc = magnetar_server::liveness::LivenessService::default();
-
-    // No root: publishers and who of them follows whom.
-    sqlx::query("INSERT INTO follows VALUES ($1, $2)")
-        .bind(hex64(1))
-        .bind(hex64(2))
-        .execute(pool)
+    let s = &db.serve_store().await;
+    let pool = &s.pools().user;
+    let film = corpus(pool).await;
+    let publishers = Publishers::default();
+    user::set_setting(pool, keys::TRUST_THRESHOLD, "0")
         .await
         .unwrap();
-    let g = magnetar_server::graphs::wot(s).await.unwrap();
+
+    // No root: publishers and who of them follows whom.
+    follow(pool, 1, 2).await;
+    let g = graphs::wot(pool, &publishers).await.unwrap();
     assert_eq!(g.nodes.len(), 3);
     assert_eq!(g.edges.len(), 1);
     assert!(g.note.is_some());
 
     // Root 100 follows 101 (who follows publisher 1) and publisher 2 directly.
     let root = hex64(100);
-    s.set_setting(keys::TRUST_ROOT, &serde_json::to_string(&root).unwrap())
-        .await
-        .unwrap();
+    user::set_setting(
+        pool,
+        keys::TRUST_ROOT,
+        &serde_json::to_string(&root).unwrap(),
+    )
+    .await
+    .unwrap();
     for (a, b) in [(100, 101), (100, 2), (101, 1), (100, 555)] {
-        sqlx::query("INSERT INTO follows VALUES ($1, $2)")
-            .bind(hex64(a))
-            .bind(hex64(b))
-            .execute(pool)
-            .await
-            .unwrap();
+        follow(pool, a, b).await;
     }
-    let g = magnetar_server::graphs::wot(s).await.unwrap();
+    let g = graphs::wot(pool, &publishers).await.unwrap();
     let id = |k: &str| g.nodes.iter().position(|n| n.id == k).unwrap() as u32;
     assert_eq!(g.nodes[0].kind, "root");
     assert_eq!(g.nodes[id(&hex64(101)) as usize].kind, "follow");
@@ -374,35 +318,32 @@ async fn graphs() {
         (2, "wss://r2", false),
     ] {
         sqlx::query("INSERT INTO relay_lists VALUES ($1, $2, true, $3)")
-            .bind(hex64(pk))
+            .bind(key(pk))
             .bind(url)
             .bind(write)
             .execute(pool)
             .await
             .unwrap();
     }
-    let g = magnetar_server::graphs::relays(s, NOW).await.unwrap();
+    let g = graphs::relays(pool, &publishers, NOW).await.unwrap();
     assert_eq!(g.nodes.iter().filter(|n| n.kind == "relay").count(), 1);
     assert_eq!(g.edges.len(), 2);
     assert!(g.note.as_deref().unwrap().contains("1 of the top 3"));
 
     // One title: qualities, releases, languages, groups.
-    let g = magnetar_server::graphs::media(s, film, NOW)
-        .await
-        .unwrap()
-        .unwrap();
+    let _ix = TestIndex::of(s).await;
+    let releases = s.media_releases(film, &SearchQuery::default(), NOW).await;
+    let g = graphs::media(film, releases.unwrap().unwrap());
     let kinds = |k: &str| g.nodes.iter().filter(|n| n.kind == k).count();
     assert_eq!(
         (kinds("media"), kinds("release"), kinds("quality")),
         (1, 4, 3)
     );
     assert!(kinds("language") >= 2 && kinds("group") == 3);
-    assert!(
-        magnetar_server::graphs::media(s, film + 99, NOW)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let unknown = s
+        .media_releases(film + 99, &SearchQuery::default(), NOW)
+        .await;
+    assert!(unknown.unwrap().is_none());
 
     // Swarm: trackers, DHT, publishers.
     let l = Liveness {
@@ -417,9 +358,9 @@ async fn graphs() {
         checked_at: NOW,
         expires_at: NOW + 3600,
     };
-    s.put_liveness(&l).await.unwrap();
-    put(
-        s,
+    assert!(record_forced(pool, false, &l).await.unwrap());
+    listing(
+        pool,
         torrent(
             61,
             7,
@@ -429,9 +370,11 @@ async fn graphs() {
         ),
     )
     .await;
-    let g = magnetar_server::graphs::swarm(s, &svc, &ih(1), NOW)
+    let svc = LivenessService::default();
+    let detail = s.torrent_detail(&ih(1), NOW).await.unwrap().unwrap();
+    let tracker = |url: &str| svc.tracker_state(url);
+    let g = graphs::swarm(pool, &publishers, detail, tracker, &ih(1), NOW)
         .await
-        .unwrap()
         .unwrap();
     let kinds = |k: &str| g.nodes.iter().filter(|n| n.kind == k).count();
     assert_eq!(
@@ -444,19 +387,13 @@ async fn graphs() {
         (1, 1, 1, 2)
     );
     assert!(g.nodes[0].detail.iter().any(|d| d.contains("12 seeders")));
-    assert!(
-        magnetar_server::graphs::swarm(s, &svc, &ih(999), NOW)
-            .await
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[tokio::test]
 async fn api() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let film = corpus(s).await;
+    let s = &db.serve_store().await;
+    let film = corpus(db.pool()).await;
     let base = spawn_server(s).await;
     let api = ApiClient::new(&base, Some(TOKEN.into())).unwrap();
     let health = api.health().await.unwrap();
@@ -472,7 +409,8 @@ async fn api() {
         Err(magnetar_core::Error::Server { status: 503, .. }) => {}
         other => panic!("index not built: {other:?}"),
     }
-    let _ix = index_for(s).await;
+    let _ix = TestIndex::of(s).await;
+    series::fold(&s.pools().crawl).await.unwrap();
     let set = api.stats_breakdown(&r).await.unwrap();
     assert_eq!(set.total, 6);
     let http = reqwest::Client::new();
@@ -569,23 +507,17 @@ async fn api() {
     );
 }
 
-/// A DHT row with the probe tags `summary_of(files)` gives (D137), or none.
-async fn fk_row(s: &PgStore, n: u64, labels: &[&str]) {
-    sqlx::query(
-        "INSERT INTO dht_torrents (infohash, title, file_count, total_size, category,
-             metadata_size, first_seen, fetched_at, discovered_via, classifier_version)
-         VALUES ($1, $2, 1, 1000, 'video', 100, $3, $3, 'sample', 1)",
-    )
-    .bind(ih(n))
-    .bind(format!("fkstat {n}"))
-    .bind(NOW - n as i64)
-    .execute(s.pool())
-    .await
-    .unwrap();
+/// A DHT torrent with a probe that found files of these kinds, or without a probe.
+async fn fk_row(pool: &PgPool, n: u64, labels: &[&str]) {
+    let names: Vec<(String, u64)> = (0..labels.len().max(1))
+        .map(|i| (format!("f{i}"), 1000 - i as u64))
+        .collect();
+    let files: Vec<(&str, u64)> = names.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    dht_torrent(pool, n, &format!("fkstat {n}"), &files).await;
     if labels.is_empty() {
         return;
     }
-    let files: Vec<ProbeFile> = labels
+    let probed = labels
         .iter()
         .enumerate()
         .map(|(i, l)| ProbeFile {
@@ -597,17 +529,9 @@ async fn fk_row(s: &PgStore, n: u64, labels: &[&str]) {
             ..Default::default()
         })
         .collect();
-    let tags = magnetar_server::probes::summary_of(&files).tags;
-    sqlx::query(
-        "INSERT INTO probe_attrs (infohash, probe_version, probed_at, status, files_probed,
-             files_verified, bytes_in, tags) VALUES ($1, 2, $2, 'ok', 1, 1, 1000, $3)",
-    )
-    .bind(ih(n))
-    .bind(NOW)
-    .bind(tags)
-    .execute(s.pool())
-    .await
-    .unwrap();
+    let dict = fetched(n, &format!("fkstat {n}"), &files);
+    let upload = Upload::new("w1", &dict, report(probed)).unwrap();
+    assert_eq!(finish(pool, "w1", &[upload], &[]).await.unwrap().stored, 1);
 }
 
 /// D139: the file-kind breakdowns: groups, labels, the drill-down to one group, `missing` in
@@ -616,13 +540,13 @@ async fn fk_row(s: &PgStore, n: u64, labels: &[&str]) {
 #[tokio::test]
 async fn file_kind_breakdowns() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    fk_row(s, 51, &["video.mkv", "subtitle.srt"]).await;
-    fk_row(s, 52, &["video.mp4"]).await;
-    fk_row(s, 53, &["archive.zip", "exe.pe"]).await;
-    fk_row(s, 54, &["doc.epub", "exe.pe.dotnet"]).await;
-    fk_row(s, 55, &[]).await;
-    let _ix = index_for(s).await;
+    let s = &db.serve_store().await;
+    fk_row(db.pool(), 51, &["video.mkv", "subtitle.srt"]).await;
+    fk_row(db.pool(), 52, &["video.mp4"]).await;
+    fk_row(db.pool(), 53, &["archive.zip", "exe.pe"]).await;
+    fk_row(db.pool(), 54, &["doc.epub", "exe.pe.dotnet"]).await;
+    fk_row(db.pool(), 55, &[]).await;
+    let _ix = TestIndex::of(s).await;
     let svc = StatsService::default();
     let base = BreakdownRequest {
         query: SearchQuery {

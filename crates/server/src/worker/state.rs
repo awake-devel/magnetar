@@ -3,7 +3,7 @@
 //! file in the state dir (`MAGNETAR_WORKER_STATE_DIR`), written atomically every 10 minutes
 //! and at stop. No seen-cache is kept: the server's triage is the fleet-wide dedupe, the
 //! in-memory Bloom filter only saves requests. Also the heartbeat file Docker's health check
-//! reads.
+//! reads. What the last run cost the line is in [`super::restart`].
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -101,7 +101,7 @@ pub fn touch_heartbeat(dir: &Path) {
     );
 }
 
-fn write_atomic(path: &PathBuf, data: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomic(path: &PathBuf, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data)?;
     std::fs::rename(tmp, path)

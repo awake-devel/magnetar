@@ -43,6 +43,17 @@ export function resultsText(n, lowerBound) {
 }
 
 /**
+ * "The 1,200 oldest comments are not shown."; null when all are.
+ * @param {number} shown
+ * @param {number | null | undefined} total none from an older server, which sends every comment
+ */
+export function commentsLeftOut(shown, total) {
+  const n = (total ?? shown) - shown;
+  if (n <= 0) return null;
+  return n === 1 ? "The oldest comment is not shown." : `The ${formatCount(n)} oldest comments are not shown.`;
+}
+
+/**
  * "now", "3m", "5h", "12d", "2y".
  * @param {number} epochSec
  * @param {number} [now]

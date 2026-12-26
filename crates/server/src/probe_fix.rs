@@ -1,7 +1,7 @@
 //! Track corrections (ARCHITECTURE.md D128–D130, docs/PROBES.md §12): what the user checked
 //! in VLC for each audio and subtitle track (language, kinds, name, a track that does not
 //! exist, a track the probe missed), stored in `probe_corrections` apart from the detections
-//! (`probe_files`) and never written by a probe.
+//! (`probes.files`) and never written by a probe.
 //!
 //! - [`anchor`] places each stored correction on the current tracks, on every read: the same
 //!   position while the track list is unchanged, else the one track the snapshot still
@@ -9,8 +9,8 @@
 //!   rewritten on a re-probe.
 //! - [`apply`] gives the effective files (overrides applied, removed tracks marked, added
 //!   tracks appended): the detail shows them and `probes::summary_of` builds the stored tags
-//!   from them, so both search paths and the facet counts follow (D129).
-//! - [`correct`] / [`remove`] are the API writes (D130); [`stats`] the detector accuracy.
+//!   from them, so the search and the facet counts follow (D129).
+//! - The API writes (D130) and the detector accuracy are in `db::probes::corrections`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -22,10 +22,8 @@ use magnetar_core::model::{
     ProbeSubTrack, ProbeTrackDetected, ProbeTrackFix, ProbeUnplacedFix, ProbeUnplacedWas,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
-use sqlx::types::Json;
 
-use crate::probes::{MAX_AUDIO_TRACKS, MAX_SUB_TRACKS, normalize_lang, summary_of};
+use crate::probes::{MAX_AUDIO_TRACKS, MAX_SUB_TRACKS, normalize_lang};
 
 /// Most correction rows per torrent.
 pub const MAX_ROWS: usize = 256;
@@ -435,63 +433,6 @@ pub fn apply(
     (out, unplaced)
 }
 
-const COLUMNS: &str = "id, file_i, track, pos, removed, set_lang, lang, set_kinds, kinds, \
-                       set_name, name, detected, device, created_at, updated_at";
-
-type Row = (
-    i64,
-    i32,
-    String,
-    Option<i16>,
-    bool,
-    bool,
-    Option<String>,
-    bool,
-    Vec<String>,
-    bool,
-    Option<String>,
-    Json<Snapshot>,
-    String,
-    i64,
-    i64,
-);
-
-fn of_row(r: Row) -> Option<StoredFix> {
-    Some(StoredFix {
-        id: r.0,
-        file_i: u32::try_from(r.1).ok()?,
-        track: Track::parse(&r.2)?,
-        pos: r.3.and_then(|p| u16::try_from(p).ok()),
-        removed: r.4,
-        set_lang: r.5,
-        lang: r.6,
-        set_kinds: r.7,
-        kinds: r.8,
-        set_name: r.9,
-        name: r.10,
-        detected: r.11.0,
-        device: r.12,
-        created_at: r.13,
-        updated_at: r.14,
-    })
-}
-
-/// The corrections of `infohash`, newest first (`updated_at DESC, id DESC`).
-pub async fn load<'e>(
-    ex: impl sqlx::PgExecutor<'e>,
-    infohash: &str,
-) -> sqlx::Result<Vec<StoredFix>> {
-    let sql = format!(
-        "SELECT {COLUMNS} FROM probe_corrections WHERE infohash = $1
-         ORDER BY updated_at DESC, id DESC"
-    );
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(infohash)
-        .fetch_all(ex)
-        .await?;
-    Ok(rows.into_iter().filter_map(of_row).collect())
-}
-
 // ---------------------------------------------------------------- writes (D130)
 
 /// Why a correction request failed.
@@ -888,138 +829,6 @@ pub fn plan(
     Ok(Plan { device, writes })
 }
 
-/// Lock the probe row (404 without one) and read its version and stored detection. Both write
-/// paths (this and `probes::store`) lock `probe_attrs` before reading `probe_corrections`.
-async fn lock_probe(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    infohash: &str,
-) -> Result<(u16, Vec<ProbeFile>), FixError> {
-    let row: Option<(i16, Json<Vec<ProbeFile>>)> = sqlx::query_as(
-        "SELECT p.probe_version, f.files FROM probe_attrs p JOIN probe_files f USING (infohash)
-         WHERE p.infohash = $1 FOR UPDATE OF p",
-    )
-    .bind(infohash)
-    .fetch_optional(&mut **tx)
-    .await?;
-    match row {
-        Some((v, files)) => Ok((u16::try_from(v).unwrap_or(0), files.0)),
-        None => {
-            let known: Option<i32> =
-                sqlx::query_scalar("SELECT 1 FROM dht_torrents WHERE infohash = $1")
-                    .bind(infohash)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-            Err(FixError::NotFound(if known.is_some() {
-                "no probe for this torrent".into()
-            } else {
-                "unknown infohash".into()
-            }))
-        }
-    }
-}
-
-/// Recompute the `probe_attrs` columns tracks change from the effective tracks (D129). Only a
-/// changed row is written, so its D122 trigger re-indexes the torrent (D43) only when a tag
-/// or a language column changed.
-async fn recompute(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    infohash: &str,
-    version: u16,
-    files: &[ProbeFile],
-) -> sqlx::Result<()> {
-    let fixes = load(&mut **tx, infohash).await?;
-    let s = summary_of(&apply(files, version, &fixes).0);
-    sqlx::query(
-        "UPDATE probe_attrs SET audio_codecs = $2, audio_langs = $3, sub_langs = $4, tags = $5
-         WHERE infohash = $1
-           AND (audio_codecs, audio_langs, sub_langs, tags)
-               IS DISTINCT FROM ($2::text[], $3::text[], $4::text[], $5::text[])",
-    )
-    .bind(infohash)
-    .bind(&s.audio_codecs)
-    .bind(&s.audio_langs)
-    .bind(&s.sub_langs)
-    .bind(&s.tags)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// `POST /api/v1/torrents/{infohash}/probe/corrections` (D130): check, write every item,
-/// recompute the summary and tags, in one transaction.
-pub async fn correct(
-    pool: &PgPool,
-    infohash: &str,
-    req: &ProbeCorrectionRequest,
-    now: i64,
-) -> Result<(), FixError> {
-    let mut tx = pool.begin().await?;
-    let (version, files) = lock_probe(&mut tx, infohash).await?;
-    let fixes = load(&mut *tx, infohash).await?;
-    let plan = plan(req, &files, version, &fixes)?;
-    for w in &plan.writes {
-        let (id, f) = match w {
-            Write::Insert(f) => (None, f),
-            Write::Update(id, f) => (Some(*id), f),
-        };
-        let q = match id {
-            None => sqlx::query(
-                "INSERT INTO probe_corrections (file_i, track, pos, removed, set_lang, lang,
-                     set_kinds, kinds, set_name, name, detected, device, created_at, updated_at,
-                     infohash)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14)",
-            ),
-            Some(_) => sqlx::query(
-                "UPDATE probe_corrections SET file_i = $1, track = $2, pos = $3, removed = $4,
-                     set_lang = $5, lang = $6, set_kinds = $7, kinds = $8, set_name = $9,
-                     name = $10, detected = $11, device = $12, updated_at = $13
-                 WHERE infohash = $14 AND id = $15",
-            ),
-        };
-        q.bind(i32::try_from(f.file_i).unwrap_or(i32::MAX))
-            .bind(f.track.as_str())
-            .bind(f.pos.map(|p| i16::try_from(p).unwrap_or(i16::MAX)))
-            .bind(f.removed)
-            .bind(f.set_lang)
-            .bind(&f.lang)
-            .bind(f.set_kinds)
-            .bind(&f.kinds)
-            .bind(f.set_name)
-            .bind(&f.name)
-            .bind(Json(&f.detected))
-            .bind(&plan.device)
-            .bind(now)
-            .bind(infohash)
-            .bind(id.unwrap_or(0))
-            .execute(&mut *tx)
-            .await?;
-    }
-    recompute(&mut tx, infohash, version, &files).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// `DELETE /api/v1/torrents/{infohash}/probe/corrections/{id}` (D130): undo = back to the
-/// detection.
-pub async fn remove(pool: &PgPool, infohash: &str, id: i64) -> Result<(), FixError> {
-    let mut tx = pool.begin().await?;
-    let (version, files) = lock_probe(&mut tx, infohash).await?;
-    let gone = sqlx::query("DELETE FROM probe_corrections WHERE infohash = $1 AND id = $2")
-        .bind(infohash)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if gone == 0 {
-        return Err(FixError::NotFound(format!(
-            "no correction {id} on this torrent"
-        )));
-    }
-    recompute(&mut tx, infohash, version, &files).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------- stats (D130)
 
 /// Detector accuracy over every correction (D130, docs/PROBES.md §12), from the snapshots.
@@ -1105,19 +914,10 @@ pub fn accuracy(fixes: &[StoredFix], now: i64) -> ProbeCorrectionStats {
     s
 }
 
-/// `StatsResponse.probe_corrections`: one read of the (single-user, small) table.
-pub async fn stats(pool: &PgPool, now: i64) -> sqlx::Result<ProbeCorrectionStats> {
-    let sql = format!("SELECT {COLUMNS} FROM probe_corrections");
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await?;
-    let fixes: Vec<StoredFix> = rows.into_iter().filter_map(of_row).collect();
-    Ok(accuracy(&fixes, now))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probes::summary_of;
     use serde_json::json;
 
     fn video_file(i: u32, size: u64, video: serde_json::Value) -> ProbeFile {

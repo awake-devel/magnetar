@@ -134,7 +134,7 @@ fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 fn frac(v: Option<&str>) -> Option<f64> {
     let (a, b) = v?.split_once('/')?;
     let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-    (a > 0.0 && b > 0.0).then(|| a / b)
+    (a > 0.0 && b > 0.0).then_some(a / b)
 }
 
 fn transfer_code(t: &str) -> Option<u8> {

@@ -1,4 +1,4 @@
-# The web client (D132–D136, D137–D140)
+# The web client (D132–D140)
 
 A browser frontend for the server, served by the server itself at its root (`http://127.0.0.1:8787/`
 on the machine itself, `https://<host>:8443/` if you put `tailscale serve` on port 8443).
@@ -69,7 +69,10 @@ comments and publisher names are written by peers and strangers.
   whose session check answers 401 while this browser's "signed in" flag is set goes there too
   (`session.boot()` answers `ended`). The cookie is always
   `__Host-magnetar_session` with `Secure`, also on `http://127.0.0.1` (browsers treat loopback
-  as a secure context), so no proxy `Host` can ever yield a non-Secure session cookie. `next`
+  as a secure context), so no proxy `Host` can ever yield a non-Secure session cookie. **The right
+  token always signs in** (D203): only wrong ones are counted, and after five in a minute further
+  wrong ones get 429. So a guess that is right is never slowed down, and the token must be long and
+  random; the server warns below 24 characters. `next`
   is followed only when it is a same-origin path (`/x`, never `//x`). On plain `http://` to a
   host that is neither loopback nor `*.ts.net` the page shows the D39 warning, worded for the
   session cookie.
@@ -168,6 +171,8 @@ restores the search; the Search tab returns to the current search.
   counts, "Clear all"), results, the detail pane. A detail opened directly shows the last
   search of this browser beside it.
 - No horizontal page scroll from 320 px up: untrusted strings wrap anywhere.
+- While the server builds its first search index, a line above the results says that some torrents
+  are missing (`partial`, D217).
 
 **Filters** (`views/filters.js`, `ui/dropdown.js`, D140). Every filter group is one dropdown, one
 per row, in this order: Category, Source, Audio language, Subtitles, Resolution, Release source,
@@ -290,7 +295,8 @@ phones; in the search workspace's right pane on medium and wide layouts (`ctx.pa
   to show it all), IMDb (fixed base, `noopener noreferrer`), "All releases" (`media_releases`).
 - **Swarm** (`swarm-card.js`, `seeder-chart.js`): "Swarm seeded|dead|unknown: S seeders · L
   leechers" (the status always in words), DHT estimate, "checked … ago · via … · trackers a ok / b
-  failed", or "Not checked yet". "Check now" → "Checking…" (`POST …/liveness`, 45 s class); a 429
+  failed", or "Not checked yet". When all that is known is the number of peers met while the metadata
+  was fetched (D179): "3 peers known when its metadata was fetched; no seed check has answered yet". "Check now" → "Checking…" (`POST …/liveness`, 45 s class); a 429
   reads "Check failed: too many seed checks right now; try again later"; the history reloads after.
   The chart (`liveness_history`, 90 days) is an SVG step line, seeders = max(tracker, DHT
   estimate), unanswered points skipped, with "max N", a legend, the first date and "now", and a
@@ -302,7 +308,8 @@ phones; in the search workspace's right pane on medium and wide layouts (`ctx.pa
   published by".
 - **Files** (`file-tree.js`): folders first, sizes summed, open when ≤ 30 files, 300 rows then
   "… N more". **Trackers**, **Tags** (external ids copy on click), **Description** (`stripHtml`,
-  shown as text with `pre-wrap`, never a link), **Comments** ("npub · age"), **Infohash** with Copy.
+  shown as text with `pre-wrap`, never a link), **Comments** ("npub · age"; the heading counts all, and a line says how many
+  older ones the server left out, D216), **Infohash** with Copy.
 
 **Detected card** (`probe-card.js`, `probe-format.js`, D121, D126). Without `probe_corrections`
 (an older server) the D126 lines. With it, per probed video file: container and video lines, then
@@ -361,8 +368,8 @@ bucket, `stats/sources`, `stats/fleet`) and shown offline with its age.
   bar, slice or year adds a cross-filter chip and recounts every other chart (a newer click aborts
   the older request); "Search these" and "Clear". The secondary "Search for X" is a search button
   on each value (shown on hover or focus) and a 500 ms long press on touch; a publisher category
-  becomes the search text. Activity: metric chips (DHT ones with `dht`, "Probe backfill DHT rows"
-  when the server sends probe backfill counts), Days / Hours (remembered), an SVG line (gauges) or
+  becomes the search text. Activity: metric chips (the DHT ones need the feature `dht`, which no current server lists,
+  docs/ROADMAP.md; "Probe backfill DHT rows" when the server sends probe backfill counts), Days / Hours (remembered), an SVG line (gauges) or
   columns (counters), the axis ends naming the day in Hours and on the 48 h columns ("Mon 17:00"); click or arrow keys read a value, the wheel zooms, a drag pans, double-click
   resets. "Where discoveries come from" (`sources-card.js`, `crawl_sources`): DHT routes with seen /
   stored bars and conversion, the 48 h stacked columns (click a column for its hour), Nostr relays
@@ -384,9 +391,10 @@ bucket, `stats/sources`, `stats/fleet`) and shown offline with its age.
   and swarm graphs. Without `graphs`: "This server is older than the app and has no graphs."
 - **Status** (`stats-status.js`, `probes-card.js`): Server (state, version, "Needs a newer server
   for …"), Search index, Seed checks, Relays and crawler, DHT crawler ("Turned off on this server"
-  without one), Header probes (`workers`: backfill bar and percent, never "100 %" while something
-  is left, the queue lines and closed outcomes, one block per worker with connected / not
-  connected in words and its badges, then "Your corrections").
+  without one), Header probes (`workers`: *Probed*, *In the queue* and the queue lines, closed
+  outcomes, one block per worker with connected / not connected in words and its badges, then "Your
+  corrections"). There is no percentage: the queue holds only the best candidates (D181), not all
+  that is left to probe.
 
 Every chart is SVG with `role="img"` and a label that says the numbers, plus its values as text
 (rows, legends or a "Values" list). Status colours always come with a word.
@@ -426,8 +434,9 @@ domain)".
   fake document (no edit action without `probe_corrections`, track names as isolated text); the
   world map bytes against the app's asset.
 - The browser check runs against a seeded local server, in Chrome on
-  `http://127.0.0.1:18787` only (the parity checklist of the D132 spec). With the Postgres test
-  container up on 127.0.0.1:54329:
+  `http://127.0.0.1:18787` only (the parity checklist of the D132 spec). It has not been repeated on
+  the new schema (**UNVERIFIED**); the seeding program writes through the server's own code. With the
+  Postgres test container up on 127.0.0.1:54329:
 
   ```sh
   S=/some/scratch/dir                     # token, worker tokens, fixtures.json, state, pid
@@ -459,6 +468,6 @@ domain)".
   dropdown browser list (FK1–FK4, FK10, the keyboard, Published) was run in headless Chromium at
   1280 px and 390 px against the webcheck server; the file-kind UI (FK5, FK7, FK9, FK12–FK15) was
   run against that server with `/health`, `/facets`, the catalogue and the file-kind breakdowns
-  completed by request interception, before the server side existed. **UNVERIFIED** against the
-  real D137–D139 server: the results of FK6, FK8 and FK11 (which torrents match).
+  completed by request interception, before the server side existed. **UNVERIFIED** against a
+  real server: the results of FK6, FK8 and FK11 (which torrents match).
 - **UNVERIFIED**: Safari and iOS, the PWA install on Windows and macOS, real phones, 200 % zoom.

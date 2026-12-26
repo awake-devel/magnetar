@@ -266,15 +266,18 @@ pub struct ProbeCorrectionItem {
     pub removed: bool,
 }
 
-/// The server's header-probe backfill queue (D118, docs/PROBES.md §10).
+/// The server's header-probe backfill queue (D118, docs/PROBES.md §10). The queue holds the best
+/// of the catalogue only (about 200,000 torrents at most): its counts do not say how much of the
+/// catalogue is left to probe.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ProbeBackfillStats {
-    /// Never tried yet, leased to a worker now, waiting for a retry (backoff).
+    /// In the queue: never tried or to probe again, leased to a worker now, waiting for a retry
+    /// (backoff).
     pub waiting: u64,
     pub leased: u64,
     pub retrying: u64,
-    /// `waiting + leased + retrying`: what is left to try.
+    /// `waiting + leased + retrying`: what the queue holds to try.
     pub remaining: u64,
     /// Closed for good, by outcome (`blocked`, `gone`, `worker_blocked`, `no_peers` after the
     /// last attempt, ...; `adult` and `private` rows were reopened by D119).
@@ -326,9 +329,143 @@ pub struct WorkerStats {
     pub backfill_unprobed_total: u64,
     pub rss_mb: Option<f64>,
     pub mem_available_mb: Option<f64>,
-    /// Slowed down for memory or connection-tracking pressure.
+    /// Slowed down or paused for memory, connection-tracking or packet-loss pressure.
     pub pressure: bool,
     pub dht: Option<WorkerDhtState>,
+    /// What it costs its router. None from older workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<WorkerNetState>,
+}
+
+/// What one process costs its home router ([`crate::netledger`]). Counts only: no address.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NetLedgerState {
+    /// Distinct public destination IPs in the last 300 s (a sketch: standard error 1.6 %).
+    pub dests_300s: u64,
+    /// New flows (TCP attempts, new UDP address pairs) per second over the last minute.
+    pub flows_per_sec: f64,
+    /// Router entries estimated to be held now; the sum of the five below.
+    pub entries: u64,
+    /// Connection attempts nobody answered (an entry lasts 120 s).
+    pub tcp_unanswered: u64,
+    /// Connecting or connected now.
+    pub tcp_open: u64,
+    /// Closed in the last 120 s.
+    pub tcp_closed: u64,
+    /// UDP flows used once (30 s), and used again (180 s).
+    pub udp: u64,
+    pub udp_reused: u64,
+    /// Since the start, by sender (`dht`, `dht_reply`, `walk`, `metadata`, `probe`, `tracker`,
+    /// `other`): datagrams and TCP attempts sent, and new flows among them.
+    pub sent: Vec<(String, u64)>,
+    pub flows: Vec<(String, u64)>,
+}
+
+/// The limits of the line and what counts against them ([`crate::linebudget`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NetLineState {
+    /// Distinct public destinations in the last 300 s (exact) and the most there may be.
+    pub dests: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_dests: Option<u64>,
+    /// Router entries estimated to be held now, and the most there may be.
+    pub entries: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<u64>,
+    /// Units of work since the start that got their room, and that did not (they were not
+    /// attempted), by kind: `sample`, `lookup`, `walk`, `probe`, `reply`, `source`, `fetch`.
+    pub admitted: Vec<(String, u64)>,
+    pub refused: Vec<(String, u64)>,
+    /// Destinations contacted without asking first: a bug when not 0.
+    pub unpaid: u64,
+}
+
+/// A worker's load on its line, and the backstop that pauses it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WorkerNetState {
+    pub ledger: NetLedgerState,
+    /// The line's limits (`MAGNETAR_LINE`). None = none (a direct line, or an older worker).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<NetLineState>,
+    /// `nf_conntrack_count` and `_max` where the worker runs (its container's own table in
+    /// Docker bridge mode), every program's flows included. None when not readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conntrack: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conntrack_max: Option<u64>,
+    /// The count that pauses crawling (`MAGNETAR_CONNTRACK_CEILING`). None = off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conntrack_ceiling: Option<u64>,
+    /// Share of the DNS health probe's queries lost over the last 2 min. None = off, or no
+    /// resolver ever answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_loss: Option<f64>,
+    /// Why new work is paused now: `conntrack`, `dns_loss`, or, not counted in `pauses`,
+    /// `dns_baseline` (the worker's first minute) and `restart` (until the addresses of its last
+    /// run have left the router's window).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
+    /// Pauses since the start, and their total length.
+    pub pauses: u64,
+    pub paused_secs: u64,
+}
+
+/// `get_peers` to the node that named the hash, before any lookup, since the worker started.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WorkerSourceState {
+    pub sent: u64,
+    /// Not sent: our own limit of 1 query/s per IP refused it.
+    pub limited: u64,
+    pub answered: u64,
+    /// Answers with a usable peer.
+    pub with_peers: u64,
+}
+
+/// How a worker found peers for its hashes, since it started. `with_peers` is what the two methods
+/// can be compared by, against the destinations and flows of [`NetLedgerState`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WorkerCollectState {
+    /// `source` or `lookup` (`MAGNETAR_DHT_COLLECT`).
+    pub method: String,
+    pub with_peers: u64,
+    /// Of those, with peers of the node that named the hash.
+    pub from_source: u64,
+    /// Of those, all the peers failed: the hash waits for a lookup, and counts nowhere twice.
+    pub source_failed: u64,
+    /// Lookups run, with peers or not.
+    pub looked_up: u64,
+    /// Asked everybody it was going to, found nobody.
+    pub no_peers: u64,
+    /// By source: turns given to a source node, and those that ended because it was silent,
+    /// refused, or took too long.
+    pub sources: u64,
+    pub sources_given_up: u64,
+    /// By source: hashes waiting for a lookup now, and those given up without one.
+    pub lookups_waiting: u64,
+    pub lookups_skipped: u64,
+    /// New hashes the server refused over its hourly cap for this worker: lost, and what it cost to
+    /// find them. Sampling pauses then.
+    pub capped: u64,
+}
+
+/// TCP connection attempts to peers and how they ended.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ConnectStats {
+    /// SYNs sent (attempts still waiting for their turn are not in it).
+    pub attempts: u64,
+    pub connected: u64,
+    pub timed_out: u64,
+    pub refused: u64,
+    /// Any other error (unreachable, …).
+    pub failed: u64,
+    /// Given up by us before an outcome.
+    pub cancelled: u64,
 }
 
 /// A worker's DHT crawler, from its heartbeat (D99).
@@ -364,6 +501,15 @@ pub struct WorkerDhtState {
     /// Header-probe backfill (D118, `MAGNETAR_PROBE_BACKFILL`), when on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backfill: Option<WorkerBackfillState>,
+    /// The nodes that named a hash, asked for its peers. None from older workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<WorkerSourceState>,
+    /// Connection attempts of the metadata fetches (the probes' are in `probe`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connects: Option<ConnectStats>,
+    /// How peers were found. None from older workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collect: Option<WorkerCollectState>,
 }
 
 /// A worker's probe-backfill counters since it started (D118): leased hashes and what became of
@@ -409,6 +555,10 @@ pub struct WorkerProbeState {
     pub files: u64,
     pub verified_files: u64,
     pub surprises: u64,
+    /// Connections to further peers, all probes (the hand-off connection is the fetch's);
+    /// `attempts / started` is the cost per probe. None from older workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connects: Option<ConnectStats>,
 }
 
 /// The DHT crawler on the server (D58, docs/DHT.md §10). Rates are over the last ~10 minutes
@@ -535,20 +685,23 @@ pub struct UpnpMapping {
     pub lease_secs: u32,
 }
 
-/// Seed checks (liveness) on the server (D45). Counts are distinct infohashes.
+/// Seed checks (liveness) on the server (D45). The totals are counted once an hour.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LivenessStats {
-    /// False while the `liveness.enabled` setting turns the checker off.
+    /// The server makes seed checks of its own. False with `MAGNETAR_LIVENESS_LOCAL=false` or the
+    /// database setting `liveness.enabled` = false: workers and checks asked for go on.
     pub enabled: bool,
     pub torrents: u64,
     pub never_checked: u64,
     /// Due now (never checked included).
     pub due_now: u64,
-    /// Checked (answered or not) in the last 24 h / the last hour.
+    /// Checks (answered or not, the workers' too) in the last 24 h / the last hour. A torrent
+    /// checked twice counts twice.
     pub checked_24h: u64,
     pub checks_per_hour: u64,
-    /// Latest result: someone seeds / answered with nobody seeding / no tracker or DHT answer.
+    /// Last answer: someone seeds (or did when the metadata was fetched) / nobody seeds / there
+    /// never was one.
     pub alive: u64,
     pub dead: u64,
     pub unknown: u64,
@@ -572,13 +725,13 @@ pub struct LivenessPoint {
     pub peers_est: Option<u32>,
 }
 
-/// `GET /api/v1/torrents/{infohash}/liveness-history` (D45): oldest point first. Points are
-/// at least ~6 h apart and an unchanged value is repeated only weekly, so a chart should hold
-/// each value until the next point (step line).
+/// `GET /api/v1/torrents/{infohash}/liveness-history` (D45): oldest point first. There
+/// is at most one point a day, and only when the count moved; the last answer is always the last
+/// point. A chart should hold each value until the next point (step line).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LivenessHistory {
-    pub infohash: InfoHash,
+    pub infohash: Hex20,
     pub points: Vec<LivenessPoint>,
     /// How far back the server keeps points.
     pub keep_days: u32,
@@ -588,11 +741,17 @@ pub struct LivenessHistory {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SearchIndexStatus {
-    /// "building" (searches use Postgres meanwhile) | "ready" | "error".
+    /// "ready" | "building" (a new index; an old one may answer meanwhile) | "error" (the
+    /// build stopped, see `error`; it is tried again).
     pub state: String,
+    /// What searches cover: "all", or "part" during a first build (newest torrents first) and
+    /// for an old index that misses changes. Empty from older servers.
+    pub coverage: String,
+    /// Why a new index is needed.
+    pub reason: Option<String>,
     /// Documents (infohashes) searchable now.
     pub docs: u64,
-    /// Full build progress, infohashes done of total (while building).
+    /// Progress of the build, infohashes done of total.
     pub build_done: u64,
     pub build_total: u64,
     /// Seconds the last full build took.
@@ -889,7 +1048,7 @@ pub struct DhtRouteCount {
     pub via: String,
     /// Distinct infohashes first triaged through this route (`dht_seen` + stored rows).
     pub seen: u64,
-    /// DHT torrents stored that were discovered this way (`dht_torrents.discovered_via`).
+    /// DHT torrents stored that were discovered this way (`torrents.discovered_via`).
     pub stored: u64,
 }
 

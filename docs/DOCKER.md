@@ -1,15 +1,15 @@
 # Running the server with Docker
 
-This page installs the Magnetar server with Docker Compose, then covers updates, backups, the
-DHT crawler and crawl workers. To choose between Docker and the plain Linux binary, read
+This page installs the Magnetar server with Docker Compose, then covers updates, backups, the change from a
+version of 2026, and crawl workers. To choose between Docker and the plain Linux binary, read
 [DEPLOY.md](DEPLOY.md) first. Every setting is in [CONFIG.md](CONFIG.md).
 
 `compose.yml` runs two containers:
 
 | Service | Image | Role |
 |---|---|---|
-| `db` | `postgres:18` | the database, reachable only from the other container |
-| `magnetar` | `ghcr.io/awake-devel/magnetar` | crawler, search, API and web UI |
+| `db` | `postgres:18` | the database, reachable only from the other containers |
+| `magnetar` | `ghcr.io/awake-devel/magnetar` | Nostr crawl, seed checks, search, API and web UI |
 
 Nothing is installed on the host apart from Docker: no systemd unit, timer or udev rule. Both
 containers restart after a crash or a reboot (`restart: unless-stopped`), as long as Docker
@@ -19,10 +19,13 @@ itself starts at boot.
 
 You need Docker with the compose plugin, on a 64-bit x86 or ARM machine.
 
+> **Magnetar already runs here, in a version of 2026?** Its database is not upgraded. Go to
+> [Changing over from a version of 2026](#changing-over-from-a-version-of-2026).
+
 1. Get the files of the release:
 
    ```sh
-   git clone --branch v0.3.2-redeploy1 https://github.com/awake-devel/magnetar
+   git clone --branch v0.4.0 https://github.com/awake-devel/magnetar
    cd magnetar
    cp .env.example .env && chmod 600 .env
    ```
@@ -39,15 +42,7 @@ You need Docker with the compose plugin, on a 64-bit x86 or ARM machine.
    ```sh
    POSTGRES_PASSWORD=<the first value>
    MAGNETAR_API_TOKEN=<the second value>
-   MAGNETAR_VERSION=0.3.2-redeploy1
-   ```
-
-   On a home internet line, add these three as well ([why](#load-on-a-home-router)):
-
-   ```sh
-   MAGNETAR_DOWNLOADS=false
-   MAGNETAR_LIVENESS_DHT=false
-   MAGNETAR_LIVENESS_DHT_QPS=1
+   MAGNETAR_VERSION=0.4.0
    ```
 
 4. Start it:
@@ -59,7 +54,7 @@ You need Docker with the compose plugin, on a 64-bit x86 or ARM machine.
    curl http://127.0.0.1:8787/health
    ```
 
-   The answer starts with `{"status":"ok","version":"0.3.2","db":true`.
+   The answer starts with `{"status":"ok","version":"0.4.0","db":true`.
 
 5. Open `http://127.0.0.1:8787/` on the same machine and sign in with the API token. To use the
    phone or another computer, read [Exposure](#exposure).
@@ -67,12 +62,12 @@ You need Docker with the compose plugin, on a 64-bit x86 or ARM machine.
 If `POSTGRES_PASSWORD` or `MAGNETAR_API_TOKEN` is missing, compose stops before it creates
 anything and names the missing one.
 
-**Set `MAGNETAR_VERSION`.** This page describes `0.3.2-redeploy1`, a pre-release. The default
-tag `latest` never points at a pre-release tag like this one, so it gives you an older version.
+**Set `MAGNETAR_VERSION`**, so that an update happens when you decide it. The default tag `latest` never points
+at a pre-release.
 
 | Image tag | What it is |
 |---|---|
-| `X.Y.Z-suffix` | one pre-release, such as `0.3.2-redeploy1` |
+| `X.Y.Z-suffix` | one pre-release, such as `0.4.0-rc1` |
 | `X.Y.Z` | one release |
 | `latest` | the newest tag without a suffix |
 | `edge` | the newest build of the `main` branch |
@@ -82,6 +77,10 @@ tag `latest` never points at a pre-release tag like this one, so it gives you an
 a source change about 4.5. A Raspberry Pi takes much longer (not measured). If the pull fails,
 `docker compose up -d` also falls back to building.
 
+To run your own checkout instead of a release, first set `MAGNETAR_VERSION` to a name no release has, such as
+`0.4.0-local1`, then `docker compose build` **before** `up -d`. Without a build, `up -d` runs whatever image the tag
+names, however old.
+
 ### Load on a home router
 
 A torrent crawler contacts thousands of different addresses. A consumer router keeps an entry
@@ -89,22 +88,21 @@ for each one, and its tables can fill up long before the line is busy. The whole
 then goes down. This has been measured: see "Network load" in the
 [README](../README.md#network-load).
 
-The DHT crawler is off by default, but a default server still contacts many addresses:
+The defaults are chosen for such a line. The server never crawls the DHT, and it keeps to a limit:
 
-| Sender | Default | On a home line |
+| Sender | Default | Setting |
 |---|---|---|
-| Seed checks asking the DHT | on, up to 20 queries/s | `MAGNETAR_LIVENESS_DHT=false` |
-| Seed checks asking trackers | on, up to 20 new contacts/s | `MAGNETAR_LIVENESS_DHT_QPS=1` |
-| The download engine's own DHT node | on, with no rate limit from Magnetar | `MAGNETAR_DOWNLOADS=false` |
-| The DHT crawler | off | `MAGNETAR_DHT=off` |
+| Relays, trackers, TMDB and other servers | at most 1,024 different addresses in 300 s and 20 new connections per second | `MAGNETAR_NET_DESTS`, `MAGNETAR_NET_FLOWS` |
+| Seed checks asking trackers | at most 20 new contacts/s, inside that limit | `MAGNETAR_LIVENESS_DHT_QPS` |
+| Seed checks asking the DHT | **off**, left to the crawl workers | `MAGNETAR_LIVENESS_DHT` |
+| The download engine, with its own DHT node and **no limit** | **off** | `MAGNETAR_DOWNLOADS` |
 
-The two kinds of seed check share one limit, `MAGNETAR_LIVENESS_DHT_QPS`. With the DHT part off,
-it paces the tracker contacts alone. One torrent can list up to 30 trackers, and each contact can
-add a router entry. The value 1 is an estimate, **UNVERIFIED** on a small router.
+The effect of these defaults on a small router over many days is **UNVERIFIED**. If the network still suffers, lower
+`MAGNETAR_NET_DESTS` and `MAGNETAR_LIVENESS_DHT_QPS`.
 
-With `MAGNETAR_LIVENESS_DHT=false`, seed checks ask only trackers, so a torrent that no tracker
-knows gets no seed count. With `MAGNETAR_DOWNLOADS=false`, the server cannot download torrents
-itself. Search and magnet links work the same.
+What you miss: without a [crawl worker](#crawl-workers), torrents that no tracker knows are never checked, and no
+torrents are found in the DHT. With downloads off, the server cannot download torrents itself. Search and
+magnet links work the same.
 
 ### Exposure
 
@@ -125,6 +123,8 @@ to open it:
   for the tailnet: see [DEPLOY.md](DEPLOY.md#tailscale-recommended).
 - **A reverse proxy** you already run (Caddy, Traefik, nginx, Synology's own) in front of
   `127.0.0.1:8787`. Examples are in [DEPLOY.md](DEPLOY.md#reverse-proxy-with-tls).
+- **Never publish this port on the internet.** The server limits neither the time a client takes to send its
+  headers nor the number of connections; a proxy in front must do it ([DEPLOY.md](DEPLOY.md#reverse-proxy-with-tls)).
 - **LAN**: `MAGNETAR_PUBLISH=0.0.0.0:8787`, or the host's LAN address and port. This is plain
   HTTP: the token travels in clear, so only do it on a network you trust. The Android app works
   this way. The web UI does not: its session cookie needs HTTPS, except on the host itself.
@@ -138,7 +138,7 @@ decides what the host exposes.
 ### Environment
 
 Compose reads `.env`, but the server only receives the variables that `compose.yml` lists under
-`magnetar.environment`. So `TS_AUTHKEY` and `POSTGRES_PASSWORD` do not reach it as such (the
+`magnetar.environment`: all its settings but one ([CONFIG.md](CONFIG.md#docker-compose)). So `TS_AUTHKEY` and `POSTGRES_PASSWORD` do not reach it as such (the
 password is part of `DATABASE_URL`). To pass a variable that is not listed, create
 `compose.override.yml` next to `compose.yml`; compose reads it by itself:
 
@@ -153,13 +153,18 @@ services:
 
 | Data | Where | Back it up? |
 |---|---|---|
-| The database | volume `<project>_db-data` | yes, with `pg_dump` ([below](#backups)) |
+| The database | volume `<project>_db-v2`, or the host directory `<MAGNETAR_DB_DIR>-v2` | yes, with `pg_dump` ([below](#backups)) |
 | Downloads | `/data/downloads` | your call |
 | Download engine session | `/data/state/magnetar/downloads` | no |
-| Search index | `/data/state/magnetar/search-index` | no, rebuilt from the database |
+| Search index | `/data/state/magnetar/search-index-v2` | no, rebuilt from the database |
 | IMDb datasets, country databases | `/data/state/magnetar/datasets`, `.../geoip` | no, downloaded again |
 | Poster cache | `/data/.cache/magnetar/images` | no |
+| Report of the one-time import | `/data/state/magnetar/import-report.json` | no |
 | Tailscale sidecar state | volume `<project>_tailscale-state` | no, sign in again |
+
+The `-v2` keeps the new database and index apart from those of 2026, which were in `<project>_db-data` (or
+`MAGNETAR_DB_DIR` itself) and `search-index` (D206). **`MAGNETAR_DB_DIR` must not end in a slash**: `/fast/db/` would give
+`/fast/db/-v2`, inside the old directory, and deleting the old database would delete the new one too.
 
 `/data` is the volume `<project>_magnetar-data`. `<project>` is the directory name, unless you
 pass `-p` or set `COMPOSE_PROJECT_NAME`.
@@ -180,6 +185,14 @@ docker compose down         # removes the containers, keeps the volumes
 
 `docker compose down -v` deletes the volumes too, and the database with them.
 
+A stop takes up to 25 s for the server, whatever still runs, and longer for the database, which may first write a large
+checkpoint (compose gives it 2 minutes).
+
+**One program per database.** Only one `serve` or `import` may use a database. A second `serve` stops with exit status
+1, and so does one whose place was taken; `restart: unless-stopped` then starts it again and again. Look at
+`docker compose logs magnetar` when the container keeps restarting. Exit status 2 means that the database is refused:
+made by a version of 2026, by a newer version, or with an unfinished import. Nothing was changed then.
+
 The web UI is served on the same port as the API ([WEB.md](WEB.md)). `MAGNETAR_WEB_UI=false`
 turns it off.
 
@@ -187,7 +200,6 @@ On small hardware, these settings in `.env` reduce the work:
 
 | Setting | Effect |
 |---|---|
-| `MAGNETAR_DOWNLOADS=false` | no download engine |
 | `MAGNETAR_NIP66=false` | no discovery of new Nostr relays through monitors |
 | `MAGNETAR_CRAWL_INTERVAL_SECS=3600` | a longer pause between Nostr crawls (default 900 s, `0` = continuous) |
 | `MAGNETAR_CRAWL_MAX_RELAYS=10` | fewer relays per crawl (default 30) |
@@ -205,10 +217,10 @@ services:
     mem_limit: 2g    # killed and restarted above this
   db:
     cpus: "2.0"
-    mem_limit: 2g    # at least twice POSTGRES_SHARED_BUFFERS (below)
+    mem_limit: 4g    # at least twice POSTGRES_SHARED_BUFFERS (below)
 ```
 
-Measured on one index of about 0.5 million torrents (2026-10-26):
+Measured on one index of about 0.5 million torrents (2026-10-26, an older version):
 
 | | Server | Postgres |
 |---|---|---|
@@ -220,22 +232,31 @@ a few minutes. Leave headroom above `mem_limit: 1g`.
 
 ### Postgres settings
 
-The `db` service starts Postgres with two settings above the Postgres defaults. Change them in
-`.env`, then run `docker compose up -d`; the database is away for a few seconds.
+The `db` service starts Postgres with settings for a database that is written to all the time (D145, D205). Two can be
+changed in `.env`; then run `docker compose up -d`, and the database is away for a few seconds.
 
 | Variable | Default here | Postgres default | Meaning |
 |---|---|---|---|
 | `POSTGRES_MAX_WAL_SIZE` | `8GB` | 1 GB | disk space the write-ahead log may use between checkpoints |
-| `POSTGRES_SHARED_BUFFERS` | `1GB` | 128 MB | memory for Postgres's own cache; about a quarter of the RAM you give the database |
+| `POSTGRES_SHARED_BUFFERS` | `2GB` | 128 MB | memory for Postgres's own cache; about a quarter of the RAM you give the database |
 
-Lower both on a machine with little memory or disk. They win over `ALTER SYSTEM`, and they only
-apply to the bundled `db` service, not to an external `DATABASE_URL`.
+Lower both on a machine with little memory or disk. The others are in `compose.yml`: a checkpoint every 30 minutes instead of 5,
+a compressed log, and messages in `docker compose logs db` about lock waits over 1 s, vacuums over 30 s and
+temporary files. All of them win over `ALTER SYSTEM`, and only apply to the bundled `db` service.
 
-Why they are raised: on one server with workers inserting all the time and the database on a
-USB disk, commits took up to 25 s and a search timed out. About half of the checkpoints had
-started because the log was full. **UNVERIFIED**: that the new values remove these stalls.
+The price: after a crash, Postgres reads up to `POSTGRES_MAX_WAL_SIZE` of log before it answers. **UNVERIFIED**: how
+long that takes, and what the settings gain on a real index.
+
+To see which statements are slow, switch the statistics on once per database:
+
+```sh
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE EXTENSION pg_stat_statements"'
+```
 
 ## Updates
+
+These steps are for updates **between versions with the new database** (0.4.0 and later). From a version of 2026, read
+[the next section](#changing-over-from-a-version-of-2026) instead.
 
 `serve` applies database migrations when it starts, so an update needs no extra step. **A
 migration has no way back**: after it, an older image refuses to start. Always dump first.
@@ -247,41 +268,26 @@ migration has no way back**: after it, an older image refuses to start. Always d
      and try again.
    - Without git: see [below](#updating-without-git).
 3. Set `MAGNETAR_VERSION` in `.env` to the new version, without the `v`.
-4. On a home line, check that `.env` contains these four lines. An older `.env` may not have them,
-   and without the last three the server uses defaults that are too high
-   ([why](#load-on-a-home-router)):
-
-   ```sh
-   MAGNETAR_DHT=off
-   MAGNETAR_DOWNLOADS=false
-   MAGNETAR_LIVENESS_DHT=false
-   MAGNETAR_LIVENESS_DHT_QPS=1
-   ```
-
-5. Run:
+4. Run:
 
    ```sh
    docker compose pull          # or: docker compose build
    docker compose up -d
    ```
 
-   If you start the server with `-f compose.yml -f docker/compose.dht.yml` or with
-   `--profile tailscale`, pass the same options here and in every other `pull` and `up -d`.
-   Without the overlay, the container is recreated without the crawler's UDP ports, and the
-   crawler is off unless `.env` sets `MAGNETAR_DHT`. Without the profile, the sidecar is not
-   updated.
-6. Update every crawl worker to the same version, and check its rates:
+   If you start the server with `--profile tailscale`, pass it here and in every other `pull` and `up -d`. Otherwise the
+   sidecar is not updated.
+5. Update every crawl worker to the same version:
    [WORKERS.md](WORKERS.md#updating-a-worker).
-
-Coming from v0.3.2 or older, the first start of `0.3.2-redeploy1` migrates the database. After
-that you cannot go back to `latest` or `0.3.2` without restoring the dump.
 
 ### Updating without git
 
-Unpack the archive of the new tag over the folder you already use:
+Unpack the archive of the new tag over the folder you already use. Delete the old sources first: files that the new
+version no longer has would stay, and a build would take them in.
 
 ```sh
 cd <your magnetar folder>
+rm -rf crates docker/compose.dht.yml
 curl -fL https://github.com/awake-devel/magnetar/archive/refs/tags/<new tag>.tar.gz | tar xz --strip-components=1
 ```
 
@@ -299,13 +305,164 @@ folder, copy those three files into it and set `COMPOSE_PROJECT_NAME=<old name>`
 new major version (19) needs a dump and a restore, or `pg_upgrade`. Compose never does that by
 itself, because the tag names the major version.
 
+## Changing over from a version of 2026
+
+The database was rebuilt from scratch. **A database of 2026 (up to v0.3.2-redeploy1) is not upgraded.** You create a new,
+empty one beside it, and a command copies the torrents over, once. The old database is only read. No Magnetar
+program ever deletes it or its search index: you do that by hand, when you are satisfied.
+
+Started on an old database, the new version changes nothing, says `This database was made by Magnetar 2026 and cannot
+be upgraded`, and exits with status 2. With `restart: unless-stopped` it does so again and again. That also happens to a
+setup that follows `latest` with its old `compose.yml`: [going back](#going-back) is easy.
+
+**What is copied:** torrents from both sources with their file lists and last seed counts, the signed Nostr events, relays,
+trust scores, block lists, your settings, trust overrides, corrections and saved searches, header probes, and the title
+links you made by hand. **What is not:** the history of seed counts, the hourly charts, the list of hashes heard of in the DHT,
+waiting work, and the sign-ins of the web UI (sign in again). IMDb and anime data are downloaded and matched
+again. Some torrents may change category or disappear, because today's rules are applied to them; the report counts them.
+
+**You need** disk space for both databases, and a server that may stay off for a while. A real index of 2.5 million
+torrents (21 GB) took between 49 and 67 minutes on a laptop, and became 7.2 GB ([BASELINE.md](BASELINE.md)). That is the only
+real index copied so far.
+
+1. **Dump the old database**, with the old files and the old version still in place, and keep the dump. Its name must
+   not start with `magnetar2`, which marks dumps of the new database:
+
+   ```sh
+   docker compose exec -T db pg_dump -U magnetar -Fc magnetar > magnetar-$(date +%F).dump
+   docker compose exec -T db pg_restore -l < magnetar-$(date +%F).dump | head    # is it readable?
+   ```
+
+   The old database must have been used by `0.3.2-redeploy1`. If yours is older, start that version on it once first: the import
+   refuses anything else and says so.
+2. **Note the project name** (`docker compose ls`; usually the folder's name) and keep a copy of the old `compose.yml` and
+   `.env`: you need them to go back. Then **stop everything that writes**: every crawl worker, then the old server
+   and its database.
+
+   ```sh
+   docker compose down       # never with -v
+   ```
+3. **Get the new files** as in [Updates](#updates), step 2, into the **same** folder, and edit `.env`:
+   - `MAGNETAR_VERSION=0.4.0`. Do this first: the old program must not start on the new database;
+   - no slash at the end of `MAGNETAR_DB_DIR`, if you use it;
+   - remove `MAGNETAR_SEARCH_INDEX` and the settings of the old crawler (`MAGNETAR_DHT`, `MAGNETAR_DHT_QPS`, `MAGNETAR_DHT_NODES`, ...),
+     which do nothing here any more. `MAGNETAR_DHT_PROBE` and `MAGNETAR_DHT_FETCH_KNOWN` still work;
+   - remove `MAGNETAR_LIVENESS_DHT_QPS=1`, which the old guides told you to add: it slows the seed checks to one new tracker
+     contact a second. The default is 20, and `MAGNETAR_NET_DESTS` now limits the addresses;
+   - `MAGNETAR_DOWNLOADS` and `MAGNETAR_LIVENESS_DHT` are now off unless you set them to `true`;
+   - **memory of `db`**: Postgres now takes 2 GB for its cache instead of 1. If `compose.override.yml` limits `db` to `mem_limit: 2g`,
+     as the old guide showed, raise it to `4g` or more, or set `POSTGRES_SHARED_BUFFERS=1GB`. On a machine with less than 8 GB of
+     memory, set it to about a quarter of the memory. Otherwise Postgres can run out of memory during the copy.
+
+   From now on, leave `-f docker/compose.dht.yml` out of your commands: that file is gone, and Compose fails when it is named.
+4. **Check that the new database gets a place of its own.** This must show `db-v2`, or your directory with `-v2`:
+
+   ```sh
+   docker compose config | grep -B1 'target: /var/lib/postgresql'
+   ```
+
+   On btrfs, create that directory yourself, while it is empty, without copy-on-write: `sudo mkdir <dir>-v2 && sudo chattr +C <dir>-v2`.
+5. **Create the new, empty database**:
+
+   ```sh
+   docker compose pull       # or: docker compose build
+   docker compose run --rm magnetar migrate
+   ```
+
+6. **Start the old Postgres beside it**, on the old volume `<project>_db-data` (or the old directory), in the network
+   `<project>_default`, so that the new container can reach it. Nothing else may use that volume meanwhile.
+
+   ```sh
+   docker volume ls | grep db-data      # the exact name of the old volume
+   docker run -d --name magnetar-old-db --network <project>_default --shm-size 512m \
+     -v <project>_db-data:/var/lib/postgresql postgres:18
+   docker exec magnetar-old-db pg_isready -U magnetar     # repeat until it says "accepting connections"
+   ```
+
+   If the old installation used `MAGNETAR_DB_DIR`, write `-v <that directory, without -v2>:/var/lib/postgresql` instead. No
+   password is needed here: the old database has its own. If the container stops at once and `docker logs magnetar-old-db` asks for
+   `POSTGRES_PASSWORD`, the volume or directory is the wrong one, and empty. **UNVERIFIED**: this step has not been tried on a real
+   installation yet.
+
+7. **Copy.** Put the address of the old database in `.env`, not on the command line, where other users of the machine
+   could read the password. Use the user, password and database name of the old installation:
+
+   ```sh
+   MAGNETAR_IMPORT_FROM=postgres://magnetar:<password>@magnetar-old-db:5432/magnetar
+   ```
+
+   ```sh
+   docker compose run --rm magnetar import
+   echo $?
+   ```
+
+   | Exit status | Meaning | What to do |
+   |---|---|---|
+   | 0 | everything is copied, and every difference is explained | go on |
+   | 1 | it stopped half way (error, lost connection, Ctrl-C) | run the same command again: it goes on where it was |
+   | 2 | refused, nothing was done; the message says why | mend that first. For example: a server still runs, or the old database is too old. If the new one already holds torrents: [Started too early](#started-too-early) |
+   | 3 | everything is copied, but the check found a difference it cannot explain | read the report before you go on. The server would start |
+
+   The report is printed, and saved as `/data/state/magnetar/import-report.json`. It holds counts, and the hashes
+   and keys of some rows, but no titles or file names.
+   Read the line `Hidden as adult before, not any more`: these torrents now show without the adult filter. The line
+   after it counts the other way round. A change of category is listed with both names, old and new.
+   Until an import is finished, `serve` refuses to start (status 2). After the server has stored its first torrent, no import into this database
+   is possible any more.
+8. **Remove `MAGNETAR_IMPORT_FROM` from `.env`**, before the server starts: it holds a password, and the server's container
+   would get it. Then remove the old Postgres container, but **not its volume**:
+
+   ```sh
+   docker stop -t 120 magnetar-old-db && docker rm magnetar-old-db
+   ```
+9. **Start the server**: `docker compose up -d`. It builds the search index, which takes a few minutes, and
+   loads the IMDb data. Seed checks that were overdue are spread over two weeks.
+10. **Update the workers** ([WORKERS.md](WORKERS.md#updating-a-worker)). They do not crawl until `MAGNETAR_LINE` is set.
+
+Links to title pages and saved searches with `media:<number>` no longer find anything, because titles get new numbers. Make
+them again; `imdb:tt...` keeps working.
+
+### Started too early
+
+You ran `docker compose up -d` before the copy, and the index is empty or `import` says that the new database holds torrents. Or
+the old program started on the new files, and the new one says that the database was made by Magnetar 2026. **Your torrents are
+still in the old database**, `<project>_db-data` or your directory without `-v2`. Empty the **new** one and go on.
+Remove the old Postgres container first if it runs: it keeps the network in use, and step 6 cannot start a second
+one with its name.
+
+```sh
+docker stop -t 120 magnetar-old-db && docker rm magnetar-old-db    # only if you started it in step 6; never its volume
+docker compose down                     # never with -v
+docker volume ls | grep db-             # db-data is the old one, db-v2 the new one
+docker volume rm <project>_db-v2        # only the one that ends in -v2
+```
+
+With `MAGNETAR_DB_DIR`, delete what is in the directory **with** `-v2` instead. Then check that `.env` has `MAGNETAR_VERSION=0.4.0` and go
+on at step 3. If you have no dump yet, make it when the old Postgres runs (step 6):
+`docker exec magnetar-old-db pg_dump -U magnetar -Fc magnetar > magnetar-$(date +%F).dump`.
+
+What the new server found in the meantime is lost, and is found again by the next crawl. **UNVERIFIED**: these steps have not been
+tried on a real installation yet.
+
+### Going back
+
+The old volume and the old index are untouched. Remove `magnetar-old-db` if it still runs (step 8): two Postgres
+servers on one volume can destroy it. Stop the new server (`docker compose down`), put back the old
+`compose.yml` **and** the old `.env` with its `MAGNETAR_VERSION`, both, and run `docker compose up -d`. The old version finds its own database again. It does
+not know what the new one found since.
+
+### Deleting the old database
+
+Once you have used the new one for a while and have a dump: `docker volume rm <project>_db-data` (**without** `-v2`), or
+delete the old directory, the one **without** `-v2`. In the data volume, `/data/state/magnetar/search-index` can go too. This has no way back.
+
 ## Backups
 
 The database is what you need to keep. A dump is consistent while the server runs:
 
 ```sh
-docker compose exec -T db pg_dump -U magnetar -Fc magnetar > magnetar-$(date +%F).dump
-docker compose exec -T db pg_restore -l < magnetar-$(date +%F).dump | head    # is it readable?
+docker compose exec -T db pg_dump -U magnetar -Fc magnetar > magnetar2-$(date +%F).dump
+docker compose exec -T db pg_restore -l < magnetar2-$(date +%F).dump | head    # is it readable?
 ```
 
 To restore, or to go back to an older version, load the dump into an **empty** database. This
@@ -316,29 +473,66 @@ docker compose up -d db
 docker compose stop magnetar
 docker compose exec -T db dropdb -U magnetar --if-exists --force magnetar
 docker compose exec -T db createdb -U magnetar magnetar
-docker compose exec -T db pg_restore -U magnetar -d magnetar < magnetar-2026-11-18.dump
+docker compose exec -T db pg_restore -U magnetar -d magnetar < magnetar2-2027-01-18.dump
 docker compose up -d
 ```
 
-If you go back to an older version, set `MAGNETAR_VERSION` before the last command. If you
+A dump of a real index of 2.5 million torrents was restored this way once, in about 4 minutes, with equal row counts
+([docs/BASELINE.md](BASELINE.md)). Try your own once on a scratch database before you rely on it.
+
+If you go back to an older version, set `MAGNETAR_VERSION` before the last command. A dump made by a version of 2026
+only works with such a version. If you
 changed `POSTGRES_USER` or `POSTGRES_DB`, use your names instead of `magnetar`.
 
 **Nightly dumps.** `scripts/backup.sh` writes a dump to a local directory or to another machine
-over ssh, and keeps the newest ones. A failed dump never replaces a good one.
+over ssh, and keeps the newest ones. A failed dump never replaces a good one (D207):
+
+- It keeps the newest dumps, and the last one of each of a few earlier weeks.
+- A dump under 70 % of the size of the one before may mean lost data. It is kept as `*.dump.small`, nothing is deleted, and the script
+  exits with status 1, every night, until you accept the new size with one run with `MAGNETAR_BACKUP_ALLOW_SMALLER=1`.
+- Dumps are called `magnetar2-<date>T<time>.dump`. Those of 2026, `magnetar-...`, are counted apart and never pushed out by new
+  ones.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `MAGNETAR_BACKUP_DEST` | required | a directory, or `host:/directory` (ssh with key login) |
-| `MAGNETAR_BACKUP_KEEP` | `7` | how many dumps to keep |
+| `MAGNETAR_BACKUP_KEEP` | `7` | how many of the newest dumps to keep (at least 1) |
+| `MAGNETAR_BACKUP_KEEP_WEEKLY` | `4` | besides those, the last dump of this many earlier weeks (`0` = none) |
+| `MAGNETAR_BACKUP_ALLOW_SMALLER` | unset | `1`: accept a much smaller dump, for this run |
+| `COMPOSE_DIR` | the script's checkout | folder with `compose.yml` and `.env` |
 | `DOCKER` | `docker` | the docker command, for example `sudo -n docker` |
 
 `packaging/magnetar-backup.service` and `.timer` run it every night at 04:30 as systemd user
 units; the install steps are in the service file. User units run while you are logged out only
 after `loginctl enable-linger`. Keep the dumps on another machine than the server.
 
-Measured once: a 9.5 GB database (446,000 torrents) gave a 1.7 GB dump in 4.5 minutes over ssh.
+Measured once, with a version of 2026: a 9.5 GB database (446,000 torrents) gave a 1.7 GB dump in 4.5 minutes over ssh.
 
-Copying the `db-data` volume is also a valid backup, but only while `db` is stopped.
+Copying the `db-v2` volume is also a valid backup, but only while `db` is stopped.
+
+## Moving the database to another disk
+
+`MAGNETAR_DB_DIR` (D149) puts the Postgres files in a host directory instead of the `db-v2`
+volume, for instance on an internal SSD when `/var/lib/docker` sits on a slower USB disk. **Compose adds `-v2` to the
+name**, so copy to the directory with `-v2`, and set the variable without it and without a slash at the end. With
+the server and the database stopped:
+
+```sh
+sudo docker compose stop magnetar db
+sudo mkdir -p /fast/magnetar-db-v2
+sudo rsync -aHAX --numeric-ids /var/lib/docker/volumes/<project>_db-v2/_data/ /fast/magnetar-db-v2/
+# No output = identical (checksums of every file):
+sudo rsync -anc --itemize-changes --numeric-ids \
+  /var/lib/docker/volumes/<project>_db-v2/_data/ /fast/magnetar-db-v2/ | grep -v '^\.d'
+echo 'MAGNETAR_DB_DIR=/fast/magnetar-db' >> .env
+sudo docker compose up -d db      # then check a row count before starting magnetar
+sudo docker compose up -d magnetar
+```
+
+Keep the old volume until the new copy has run for a while; remove it with
+`sudo docker volume rm <project>_db-v2`. Removing `MAGNETAR_DB_DIR` goes back to the volume
+as it was at the copy. On a filesystem without POSIX permissions (exFAT, most network
+shares) Postgres refuses to start.
 
 ## Using an existing Postgres container or volume
 
@@ -349,13 +543,14 @@ docker compose up -d --no-deps magnetar
 ```
 
 - `POSTGRES_PASSWORD` must still have a value, because compose checks it.
-- Use Postgres 18 with the contrib extensions. The first migration creates `pg_trgm`; the owner
-  of the database may do that.
+- **Postgres 18 or later is required**, with the contrib extensions; the server refuses an older one. The first migration
+  creates `pg_trgm`, which the owner of the database may do.
 - If Postgres runs on the Docker host, its name is `host.docker.internal` on Docker Desktop. On
   Linux, add `extra_hosts: ["host.docker.internal:host-gateway"]` to the magnetar service in
   `compose.override.yml`.
 
-**An existing `postgres:18` volume.** If you ran Postgres in a plain container, for example
+**An existing `postgres:18` volume.** This is for a database made by this version. One of 2026 has to be
+[copied](#changing-over-from-a-version-of-2026). If you ran Postgres in a plain container, for example
 
 ```sh
 docker run -d --name magnetar-db -v magnetar-db-data:/var/lib/postgresql \
@@ -372,11 +567,12 @@ compose can take over its volume:
 
    ```yaml
    volumes:
-     db-data:
+     db-v2:
        external: true
        name: magnetar-db-data
    ```
 
+   Leave `MAGNETAR_DB_DIR` unset.
 4. Stop the old server process and the old container: `docker stop magnetar-db`. **Never** let
    two Postgres servers open one data directory.
 5. Run `docker compose up -d`, then `docker compose logs db`. It must say `Database directory
@@ -408,73 +604,22 @@ tailnet.
 
 ## DHT crawler
 
-The BitTorrent DHT crawler ([DHT.md](DHT.md)) is off by default.
+The server does not crawl the DHT (D156), and `compose.yml` publishes no port for it. [Crawl workers](#crawl-workers) do it, on
+another machine or beside the server. `MAGNETAR_DHT` or `MAGNETAR_LINE` in the server's `.env` only cause a warning in the log. The
+old overlay `docker/compose.dht.yml` is gone.
 
-> **Warning: this can take your home network down.** On one consumer router with 128 MB of
-> memory, a crawl at 75 queries/s with UPnP took the whole LAN down in about 20 s. At
-> 12 queries/s the same router's route cache was full after 15 minutes. The overlay below
-> starts at **200 queries/s and 100 new TCP connections/s**. No rate has been shown to be safe
-> on every router.
+> **A DHT crawl can take your home network down.** Read [WORKERS.md](WORKERS.md#before-you-start-protect-the-router) first.
+> A worker does not crawl until you tell it what kind of line it is on. Crawling also shows this host's IP address in
+> BitTorrent swarms.
 
-The query rate alone does not bound the load. Each of these adds router entries:
+**On the server's own machine**, run a worker beside it with `docker/compose.worker.yml` (steps [below](#crawl-workers)). Both then share one
+line: see [WORKERS.md](WORKERS.md#other-programs-on-the-same-line). As `MAGNETAR_WORKER_SERVER`, give it the server's HTTPS address
+([Exposure](#exposure)), port included, as from any other machine. `http://127.0.0.1:8787` does not work: inside the worker's
+container, that is the worker itself. **UNVERIFIED**: the two compose files have not been run on one host.
 
-| Source | Setting | Default in `aggressive` mode |
-|---|---|---|
-| DHT queries, shared with seed checks | `MAGNETAR_DHT_QPS` | 200 per second |
-| Seed-check lookups, each from a new local port | `MAGNETAR_LIVENESS_DHT` | `true`; inside the rate above, but known addresses add entries again |
-| Answers to other DHT nodes | none | up to 300 per second, not covered by the rate above |
-| New TCP connections to fetch metadata | `MAGNETAR_DHT_TCP_RATE` | half of the query rate, between 5 and 150 per second |
-| TCP connections open at once | `MAGNETAR_DHT_TCP_MAX` | 350 |
-| Strangers who contact you through mapped ports | `MAGNETAR_DHT_UPNP` | `true` |
-| The download engine's own DHT node | `MAGNETAR_DOWNLOADS` | `true`, not covered by the rates above |
-
-The server slows down when its connection test (`MAGNETAR_DHT_PROBE`) sees loss or delay. That
-is a brake, not a guarantee: it only reacts once the router already suffers.
-
-Crawling also shows this host's IP address in BitTorrent swarms. To turn it on:
-
-1. Run the server with the [home line settings](#load-on-a-home-router) for at least a day first.
-2. In `.env`, set the values of the cautious start in [WORKERS.md](WORKERS.md#cautious-start), which
-   explains them:
-
-   ```sh
-   MAGNETAR_DHT=polite
-   MAGNETAR_DHT_QPS=2
-   MAGNETAR_DHT_TCP_RATE=1
-   MAGNETAR_DHT_TCP_MAX=16
-   MAGNETAR_DHT_PEER_LOOKUPS=1
-   MAGNETAR_DHT_FETCH_CONCURRENCY=2
-   MAGNETAR_DHT_UPNP=false
-   MAGNETAR_LIVENESS_DHT=false
-   MAGNETAR_DOWNLOADS=false
-   ```
-
-   **UNVERIFIED:** these values are an estimate for a small router, not a tested safe setting.
-3. Run `docker compose up -d`. `polite` answers no other node and needs no open port, so it does not
-   need the overlay below.
-4. Watch the router and the line for several hours: at 12 queries/s the router above took
-   15 minutes to fail. If the network gets slow, stop at once with `docker compose stop magnetar`.
-   [WORKERS.md](WORKERS.md#what-to-watch-and-when-to-stop) lists what to look at, and
-   [how to raise the rates](WORKERS.md#raising-the-rates).
-5. To turn it off, set `MAGNETAR_DHT=off` in `.env` and run a plain `docker compose up -d`.
-
-**The overlay, for `aggressive` mode.** This mode also answers other nodes, which adds load that
-your limits do not cover. Use it only on a router you have measured. The overlay publishes UDP
-ports 6891 to 6894 and sets `MAGNETAR_DHT=aggressive`, unless `.env` sets another mode:
-
-```sh
-docker compose -f compose.yml -f docker/compose.dht.yml up -d
-```
-
-Pass both `-f` options in every later `up -d` too. A plain one removes the UDP ports, and the
-crawler stops unless `.env` sets `MAGNETAR_DHT`.
-
-If you change `MAGNETAR_DHT_PORT` or `MAGNETAR_DHT_NODES`, change both sides of the port range
-in the overlay. `MAGNETAR_DHT_PUBLISH` sets the host side.
-
-**Opening ports** (`aggressive` only). Not needed: without open ports the crawler works, but it
-hears less from other nodes. You can forward UDP 6891 to 6894 on the router by hand. UPnP from
-inside a container needs two more variables, because the container does not see your LAN:
+**Opening ports** (`aggressive` mode only). Not needed: without open ports the crawler works, but it
+hears less from other nodes. Never do it on a home line. You can forward UDP 6891 to 6894 on the router by hand. UPnP from
+inside a container needs two more variables in `docker/worker.env`, because the container does not see your LAN:
 
 ```sh
 MAGNETAR_DHT_UPNP=true
@@ -485,17 +630,18 @@ MAGNETAR_DHT_UPNP_LOCAL_IP=192.168.1.20   # example: this host's LAN address
 Only UDP is mapped; the crawler never accepts TCP connections. **UNVERIFIED** on a real router
 from a container.
 
-**Watching it.** The Stats page of the web UI and the app shows the crawler. The same numbers:
+**Watching it.** Each worker's counters ([what they mean](WORKERS.md#stats)):
 
 ```sh
-curl -H "Authorization: Bearer <API token>" http://127.0.0.1:8787/api/v1/stats | jq .dht
+curl -H "Authorization: Bearer <API token>" http://127.0.0.1:8787/api/v1/stats | jq .workers
 ```
 
-Disk use has no cap. Early runs measured 6 to 10 KB of database per stored torrent.
+Disk use has no cap. Early runs of the older version measured 6 to 10 KB of database per stored torrent.
 
 **Extra blocklist terms.** Names are checked against a built-in list of illegal content that
 cannot be turned off. To add terms, mount a file read-only in `compose.override.yml` and point
-to it. If the file is missing or malformed, the server does not start, on purpose.
+to it. If the file is missing or malformed, the server does not start, on purpose. The same works for the worker's
+compose file.
 
 ```yaml
 services:
@@ -543,7 +689,8 @@ pauses too. To reach it from a phone, use Tailscale on the host, or set
 
 - Built from `rust:1.99.0-slim-trixie`; runs on `debian:trixie-slim`. Both are pinned by digest.
 - Runs as the unprivileged user `magnetar` (uid and gid 10001), with home and volume `/data`.
-- Entry point `magnetar-server`, default command `serve`, port 8787.
+- Entry point `magnetar-server`, default command `serve`, port 8787. `compose.yml` puts a small init in front (`init: true`), which
+  passes signals on and cleans up ended processes.
 - "Healthy" means that `GET /health` answers and that the server reaches Postgres.
 - Logs are plain text. `RUST_LOG` sets the level (default `info`).
 - The first image (October 2026) was 151 MB unpacked and 40.5 MB compressed on amd64. The
@@ -556,17 +703,9 @@ A crawl worker is a second machine, usually on another internet line, that takes
 seed checks and can run the DHT crawler. It needs no database.
 [WORKERS.md](WORKERS.md) has the details; this is the short version for Docker.
 
-> **Warning: do not start a worker with the default rates behind a home router.**
-> `docker/compose.worker.yml` turns the DHT crawler on with rates far too high for one. If you
-> lower only `MAGNETAR_DHT_QPS`, the worker still opens up to 300 TCP connections per second.
-
-| Setting | Default in `docker/compose.worker.yml` |
-|---|---|
-| `MAGNETAR_DHT` | `aggressive` |
-| `MAGNETAR_DHT_QPS` | `1000` |
-| `MAGNETAR_DHT_TCP_RATE` | `300` |
-| `MAGNETAR_DHT_TCP_MAX` | `350` |
-| `MAGNETAR_DHT_UPNP` | `false` |
+A new worker only makes seed checks. It crawls the DHT once you set `MAGNETAR_LINE`. The load of the seed checks is
+**UNVERIFIED**: they were off in every measured run. On a small or unknown router, also start with `MAGNETAR_LIVENESS_DHT=false`
+([cautious start](WORKERS.md#cautious-start)).
 
 1. On the server, give the worker a name and its own token in `.env`, then run
    `docker compose up -d`:
@@ -587,22 +726,16 @@ seed checks and can run the DHT crawler. It needs no database.
 3. On the worker machine, get the same version of the files as the server:
 
    ```sh
-   git clone --branch v0.3.2-redeploy1 https://github.com/awake-devel/magnetar
+   git clone --branch v0.4.0 https://github.com/awake-devel/magnetar
    cd magnetar
    ```
 
-4. Create `docker/worker.env`. With these values the worker only does seed checks through trackers,
-   slowly, and sends no DHT traffic (**UNVERIFIED** on a small router):
+4. Create `docker/worker.env`:
 
    ```sh
-   MAGNETAR_VERSION=0.3.2-redeploy1
+   MAGNETAR_VERSION=0.4.0
    MAGNETAR_WORKER_SERVER=https://<server address, with its port>
    MAGNETAR_WORKER_TOKEN=<the token, without the name>
-   MAGNETAR_DHT=off
-   MAGNETAR_DHT_UPNP=false
-   MAGNETAR_LIVENESS_DHT=false
-   MAGNETAR_LIVENESS_DHT_QPS=1
-   MAGNETAR_WORKER_LIVENESS_BATCH=100
    ```
 
 5. Start it. Pass both options in every command, also for `logs` and `stop`:
@@ -614,8 +747,8 @@ seed checks and can run the DHT crawler. It needs no database.
    ```
 
    "Healthy" means that the server accepted a heartbeat in the last 3 minutes.
-6. To crawl the DHT as well, wait at least a day without trouble. Then add stage 2 of the
-   [cautious start](WORKERS.md#cautious-start): `polite` mode with low values for every limit.
+6. To crawl the DHT as well, wait at least a day without trouble. Then follow stage 2 of the
+   [cautious start](WORKERS.md#cautious-start): `MAGNETAR_LINE=home`.
 7. To update it later, follow [WORKERS.md](WORKERS.md#updating-a-worker).
 
-The worker publishes UDP ports 6891 to 6894 and nothing else.
+The worker publishes UDP ports 6891 to 6894 and nothing else. In `polite` mode it does not listen on them.

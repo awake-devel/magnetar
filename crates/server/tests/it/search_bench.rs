@@ -1,12 +1,12 @@
 //! Search index benchmark at production scale (D43, numbers in docs/SEARCH.md). Ignored: it
-//! needs a database made by `scripts/bench-search-db.sh` (~3.2 M infohashes) and a release build:
+//! needs a database of the current schema with production-sized content (~3.2 M torrents) and a
+//! release build. `magnetar-server import` into a test database gives the size of production:
 //!
 //!   MAGNETAR_BENCH_DATABASE_URL=postgres://magnetar:magnetar@127.0.0.1:54329/mag_night_bench \
 //!     cargo test --release -p magnetar-server --test it search_bench:: -- --ignored --nocapture
 //!
 //! `MAGNETAR_BENCH_INDEX_DIR` keeps the index between runs (default: a temporary directory,
-//! removed afterwards). `MAGNETAR_BENCH_PG=1` also times the Postgres search once for a few of
-//! the queries (seconds to minutes each at this size). Every query must stay under 100 ms server-side.
+//! removed afterwards). Every query must stay under 100 ms server-side.
 
 use crate::common;
 
@@ -18,7 +18,9 @@ use common::search_query_set;
 use magnetar_core::query::SearchQuery;
 use magnetar_core::store::Store;
 use magnetar_server::PgStore;
-use magnetar_server::search_index::{self, SearchIndex, load};
+use magnetar_server::db::pools::Pools;
+use magnetar_server::search_index::source::Source;
+use magnetar_server::search_index::{self, SearchIndex};
 
 const RUNS: usize = 25;
 const BOUND: Duration = Duration::from_millis(100);
@@ -56,9 +58,9 @@ async fn search_at_scale() {
         eprintln!("SKIPPED (no MAGNETAR_BENCH_DATABASE_URL)");
         return;
     };
-    let store = PgStore::connect(&url, 10).await.unwrap();
-    let pool = store.pool().clone();
-    let id = load::database_id(&pool).await.unwrap();
+    let store = PgStore::new(Pools::connect(&url, 10).await.unwrap());
+    let pool = store.pools().crawl.clone();
+    let feed = store.feed().clone();
     let (dir, keep) = match std::env::var_os("MAGNETAR_BENCH_INDEX_DIR") {
         Some(d) => (PathBuf::from(d), true),
         None => (
@@ -66,16 +68,13 @@ async fn search_at_scale() {
             false,
         ),
     };
-    let infohashes = load::infohash_count(&pool).await.unwrap();
-    eprintln!(
-        "database: {infohashes} infohashes; index in {}",
-        dir.display()
-    );
+    let torrents = feed.count().await.unwrap();
+    eprintln!("database: {torrents} torrents; index in {}", dir.display());
 
-    let idx = SearchIndex::open_async(dir.clone(), id).await.unwrap();
+    let idx = SearchIndex::open_for(&feed, dir.clone()).await.unwrap();
     if !idx.is_ready() {
         let t = Instant::now();
-        let docs = search_index::build(&pool, &idx).await.unwrap();
+        let docs = search_index::build(&feed, &idx).await.unwrap();
         eprintln!(
             "build: {docs} documents in {:.1} s ({:.0} docs/s)",
             t.elapsed().as_secs_f64(),
@@ -146,7 +145,7 @@ async fn search_at_scale() {
         };
         q.descending = true;
         let t = Instant::now();
-        let f = store.facets(&q, field, 20, now).await.unwrap().unwrap();
+        let f = store.facets(&q, field, 20).await.unwrap().unwrap();
         eprintln!(
             "facets {field:<10} {text:<8} {:>8.2} ms  ({} values over {})",
             ms(t.elapsed()),
@@ -193,7 +192,7 @@ async fn search_at_scale() {
         for _ in 0..5 {
             let t = Instant::now();
             total = store
-                .facet_set(&q, &fields, 50, now)
+                .facet_set(&q, &fields, 50)
                 .await
                 .unwrap()
                 .unwrap()
@@ -239,18 +238,19 @@ async fn search_at_scale() {
     );
 
     // One update through the change log, timed end to end (trigger → commit → searchable).
-    let ih: String =
-        sqlx::query_scalar("SELECT infohash FROM torrent_infohashes ORDER BY infohash LIMIT 1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (id, title): (i64, String) = sqlx::query_as(
+        "SELECT id, title FROM torrents WHERE title IS NOT NULL ORDER BY id LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let t = Instant::now();
-    sqlx::query("UPDATE torrents SET title = title || ' benchupdate' WHERE infohash = $1")
-        .bind(&ih)
+    sqlx::query("UPDATE torrents SET title = title || ' benchupdate' WHERE id = $1")
+        .bind(id)
         .execute(&pool)
         .await
         .unwrap();
-    while search_index::apply_changes(&pool, &idx).await.unwrap() > 0 {}
+    while search_index::apply_changes(&feed, &idx).await.unwrap() > 0 {}
     let q = SearchQuery {
         text: "benchupdate".into(),
         min_trust: Some(0),
@@ -261,38 +261,13 @@ async fn search_at_scale() {
         "update applied and searchable in {:.1} ms (without the 1 s poll)",
         ms(t.elapsed())
     );
-    sqlx::query(
-        "UPDATE torrents SET title = replace(title, ' benchupdate', '') WHERE infohash = $1",
-    )
-    .bind(&ih)
-    .execute(&pool)
-    .await
-    .unwrap();
-    while search_index::apply_changes(&pool, &idx).await.unwrap() > 0 {}
-
-    if std::env::var("MAGNETAR_BENCH_PG").is_ok_and(|v| v == "1") {
-        let pg = PgStore::from_pool(pool.clone());
-        eprintln!("\nPostgres search (fallback), one run each:");
-        let picked = [
-            "browse",
-            "1 letter \"a\"",
-            "common \"1080p\"",
-            "multi-word \"the lord of the rings\"",
-            "typo \"interstelar\"",
-            "sort Seeders desc \"french\"",
-        ];
-        for (name, q) in set.iter().filter(|(n, _)| picked.contains(&n.as_str())) {
-            let t = Instant::now();
-            let p = pg.search(q, now).await.unwrap();
-            eprintln!(
-                "{:<44} {:>10.0} ms {:>10}{}",
-                name,
-                ms(t.elapsed()),
-                p.total,
-                if p.total_is_lower_bound { "+" } else { "" }
-            );
-        }
-    }
+    sqlx::query("UPDATE torrents SET title = $2 WHERE id = $1")
+        .bind(id)
+        .bind(title)
+        .execute(&pool)
+        .await
+        .unwrap();
+    while search_index::apply_changes(&feed, &idx).await.unwrap() > 0 {}
 
     drop(idx);
     if !keep {

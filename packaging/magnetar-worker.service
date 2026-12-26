@@ -7,6 +7,8 @@
 # Needs: /usr/local/bin/magnetar-server (static aarch64/x86_64 build), the system user
 # `magnetar-worker`, and /etc/magnetar/worker.env (mode 600, root) with at least
 # MAGNETAR_WORKER_SERVER and MAGNETAR_WORKER_TOKEN (template: packaging/worker.env.example).
+# Without MAGNETAR_LINE there it does seed checks only: the DHT crawl does not start, and the
+# journal says so.
 
 [Unit]
 Description=Magnetar crawl worker (seed checks and DHT crawling for a Magnetar server)
@@ -31,8 +33,9 @@ KillSignal=SIGTERM
 TimeoutStopSec=45
 Restart=on-failure
 RestartSec=30
-# Exit 2 = the server refused this worker (token, incompatible version, workers disabled):
-# restarting cannot fix it. Network errors never exit (the worker retries by itself).
+# Exit 2 = the server refused this worker (token, incompatible version, workers disabled), or
+# its settings leave it nothing to do or too little of its line: restarting cannot fix it.
+# Network errors never exit (the worker retries by itself).
 RestartPreventExitStatus=2
 # Crawling keeps hundreds of TCP connections open.
 LimitNOFILE=65536

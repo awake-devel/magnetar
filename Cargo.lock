@@ -2531,7 +2531,7 @@ checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
 
 [[package]]
 name = "magnetar-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "data-encoding",
@@ -2552,6 +2552,7 @@ dependencies = [
  "sha1_smol",
  "sha2 0.10.9",
  "sniff",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -2563,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "magnetar-server"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anitomy-ng",
  "anyhow",
@@ -4027,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "sniff"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "flate2",

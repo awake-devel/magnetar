@@ -2,7 +2,7 @@
 
 Magnetar reads what a release name says about the release (resolution, source, codecs, HDR,
 audio, audio and subtitle languages, group, season/episode, year, editions, music and book
-formats), stores it per infohash and lets the app filter on it, with live counts next to every
+formats), stores it with the torrent and lets the app filter on it, with live counts next to every
 choice, the way private trackers do. A per-title page lists every release of one movie or
 series grouped by season/episode, quality and language.
 
@@ -11,12 +11,14 @@ series grouped by season/episode, quality and language.
 | Parser (no dependencies, server and phone) | `crates/core/src/release.rs` (`PARSER_VERSION`) |
 | Hand-checked sample + regression test | `crates/core/tests/data/release_sample.tsv`, `crates/core/tests/it/release_sample.rs` |
 | Try names by hand | `printf 'video\tSome.Title.2024.MULTi.1080p.WEB.x264-GRP\n' \| cargo run -q -p magnetar-core --example release_attrs` (`category<TAB>title[<TAB>files JSON]` per line, JSON out) |
-| Postgres table | `torrent_attrs` (migration `20261029000000_release_attrs.sql`) |
-| Backfill, `magnetar-server attrs` | `crates/server/src/attrs.rs` |
-| Index facets/filters | `crates/server/src/search_index/{schema,collect}.rs` (`SCHEMA_VERSION` 2) |
-| SQL fallback filters | `crates/server/src/search.rs` (`push_attr_filters`) |
-| Phone cache | none since the app rebuild (D79); the old SQLite V4 `torrent_attrs` lived in the deleted `crates/ffi` |
-| App | filter sheet and title page of the rebuilt app (docs/APP.md, search stage) |
+| Stored in | `torrents.attrs` (jsonb), written with the torrent |
+| Walk over old torrents, `magnetar-server attrs` | `crates/server/src/db/jobs.rs` (`Attrs`) |
+| Index facets/filters | `crates/server/src/search_index/{schema,collect}.rs` |
+| App | filter sheet and title page (docs/APP.md) |
+
+**When the parser changes** (`PARSER_VERSION`), the next `serve` parses every torrent again in the
+background (job `attrs`) and writes only the rows that differ. A restart goes on where it stopped.
+`magnetar-server attrs` does the same now and prints `{"scanned", "written"}`; `--force` starts it over.
 
 ## Parsing
 
@@ -41,13 +43,11 @@ files next to a video (`.mka .ac3 .eac3 .dts .thd .aac`) add audio languages whe
 none. Music torrents without a codec in the name take the most common audio file type; book
 torrents list every book format among their files.
 
-**Stored once per infohash.** `PgStore::put_torrent` parses the first event of an infohash
-(same files for every publisher; their titles differ little) into `torrent_attrs`. A row of an
-older `PARSER_VERSION` is re-parsed: by `serve` at startup (one pass over `torrent_infohashes`
-in chunks of 2000, parsing on blocking threads, 20 ms between chunks) or by
-`magnetar-server attrs [--force]`; a failed startup pass is retried every 5 minutes until it
-completes. The phone does the same in its SQLite cache (V4), at ingest and in the background
-after `Magnetar::open`, 500 infohashes per lock, walking the infohash index with a cursor.
+**Stored once per infohash**, in `torrents.attrs`: the first name known for a torrent is parsed when
+its row is written (publishers of one torrent list the same files, and their titles differ little).
+After a change of the parser (`PARSER_VERSION`) the job `attrs` parses every torrent again and writes
+the rows that differ. `serve` runs it by itself and goes on where it stopped after a restart;
+`magnetar-server attrs [--force]` runs it by hand.
 
 ## Values
 
@@ -124,10 +124,10 @@ come from `release::language_label`.
 them) gains `languages`, `subtitles`, `resolutions`, `sources`, `video_codecs`, `hdr`, `audio`,
 `genres`, `media_kinds`, `min_rating`, `min_year`, `max_year`, and `Sort::Rating`. Within one
 field any value matches, fields combine with AND. Values are the codes above (lowercased by the
-server). `genres`, `media_kinds` and `min_rating` look at the linked media (D40, links of
+server); at most 400 per field, else 400 `invalid`. `genres`, `media_kinds` and `min_rating` look at the linked media (D40, links of
 confidence ≥ 0.5); the year range at the media's year, else the year in the name; unrated or
-undated results fail those bounds. Saved searches store the whole query, so the notifier and
-the phone's local notifications apply the filters too.
+undated results fail those bounds. Saved searches store the whole query, so the notifier applies
+the filters too.
 
 | `SearchQuery` field | query string | facet |
 |---|---|---|
@@ -153,7 +153,7 @@ counted over the results of every filter **except its own**, so with `languages=
 language chips still show how many results English or VFF would give, while the resolution
 chips count only the fr-ca results. One pass over the matches serves every requested facet (a
 document failing one attribute filter counts only for that filter's facet). `GET
-/api/v1/facets?field=` (D43) uses the same rule. 503 while the index is building.
+/api/v1/facets?field=` (D43) uses the same rule. 503 while no complete index answers.
 
 **Per-title view.** `GET /api/v1/media/{id}/releases?<search parameters>` (or `POST` with a
 `SearchQuery`) returns `MediaReleases {media, total, truncated, groups}`: the releases linked to
@@ -163,24 +163,22 @@ resolution (best first), then language key; each group's releases sorted by seed
 last), then date.
 
 **Adult content (D52, D70).** `include_adult` (default false) hides adult torrents from search,
-browse, facet and Stats counts and saved-search notifications: canonical category `porn`, or a
-DHT row the classifier tagged `porn`. Selecting the `porn` category shows them (choosing it is
-consent). Older apps send nothing and get the default. The app's Settings → "Show adult
-content" (`FfiConfig.show_adult`) sets it on every query the phone makes; the phone's own
-SQLite search hides an infohash when any of its events is filed under `porn`.
+browse, facet and Stats counts and saved-search notifications: canonical category `porn`, or
+metadata from the DHT that the classifier tagged `porn`. Selecting the `porn` category shows them
+(choosing it is consent). Older apps send nothing and get the default. The app's Settings → "Show
+adult content" sets it on every query the phone makes.
 
-**Capabilities.** `GET /health` now lists `features`: `filters`, `facet_set`,
-`media_releases`, and since D70 `adult_filter` (a server without it ignores `include_adult`;
-the app then drops `porn` hits itself). The app shows the filters a server cannot apply only while they are set
-(so they can be cleared), never offers rating sort to a server without `filters`, and falls
-back to the local cache's grouping for the title page.
+**Capabilities.** `GET /health` lists `filters`, `facet_set`, `media_releases`, and since D70
+`adult_filter` (a server without it ignores `include_adult`; the app then drops `porn` hits itself).
+The app shows the filters a server cannot apply only while they are set (so they can be cleared) and
+never offers rating sort to a server without `filters`.
 
 ## Probe filters (D122)
 
 The filters above read the release **name**. Header probes (D117, docs/PROBES.md) read the
 **files**: a crawl worker fetches a few blocks of the main payload and sniff decodes its
 container. The probe filters test what that found, so only probed torrents can match them (a
-small share of the index at first: 1 924 video probes in production on 2026-11-03).
+small share of the index).
 
 | `SearchQuery` field | query string | facet | values |
 |---|---|---|---|
@@ -203,21 +201,19 @@ server that lists it.
 - **"4K and up"** is `probe_resolutions: ["2160p"]` (the top class starts at 2000 lines),
   "1080p and up" `["2160p", "1080p"]`. The class follows the main video track's height, or the
   16:9 height of its width when larger, so a 2.39:1 UHD film (3840×1606) is `2160p` and a
-  1920×800 one `1080p`, as release names count them (rows stored before D122 were re-classed by
-  the migration from `probe_files`).
+  1920×800 one `1080p`, as release names count them.
 - **`probe_hdr: ["any"]`** is any HDR format; the `probe_hdr` facet counts `any` too, so the
   chip shows how many torrents have one.
-- **Languages are only as good as the container.** Measured on the production probes
-  (2026-11-03, before D120): audio languages on 89 % of MKV probes, 39 % of MP4, 0 % of AVI and
+- **Languages are only as good as the container.** Measured on real probes (2026-11-03, before
+  D120): audio languages on 89 % of MKV probes, 39 % of MP4, 0 % of AVI and
   MPEG-TS / unknown containers. D120 reads every track of an MP4 whose `moov` is at the end
   when pieces are fetched whole and reassembles a TS PMT over several packets; how far that
   raises the MP4 and TS shares on real swarms is **UNVERIFIED**. AVI has no usable language
-  field, and many MP4 tracks are tagged `und` (docs/PROBES.md §9). A language filter therefore misses most AVI, TS and many MP4 releases; the name
-  filter (`languages`) still covers them.
+  field, and many MP4 tracks are tagged `und` (docs/PROBES.md §9). A language filter therefore
+  misses most AVI, TS and many MP4 releases; the name filter (`languages`) still covers them.
 - **Empty-query browse** (D76) is off once a probe filter is set: every probed torrent is a DHT
-  find whose peers sent pieces, and most have no seed check yet, so the rule would hide nearly
-  all of them from the app's default list (no text, no source chip). Without a probe filter
-  the rule is unchanged.
+  find whose peers sent pieces, so the rule would hide torrents that are known to work. Without a
+  probe filter the rule is unchanged.
 - Values come from the probe's main payload (largest probed file), as `TorrentDetail.probe`
   shows it; they are not merged into the name filters, so "French" from the name and `fre` from
   an audio track stay two separate choices.
@@ -252,8 +248,7 @@ them and answer unfiltered, so the app sends them only to a server that lists it
   `forced`, `signs`, `commentary` or `description` does not count as "subtitles in that
   language", and an audio track whose kinds include `commentary`, `music` or `karaoke` does not
   count as "audio in that language" (an English commentary is not English audio). Such a track
-  still matches through its kind (English + commentary), and the stored `audio_langs` /
-  `sub_langs` columns keep every language.
+  still matches through its kind (English + commentary).
 - **Version-1 probes have no kinds.** Probes stored before D123 carry no kinds (track names were
   never stored, so none can be derived): they match no kind filter and keep their old language
   tags (any French track counts as French). Kind filters therefore see only torrents probed by a
@@ -269,13 +264,10 @@ them and answer unfiltered, so the app sends them only to a server that lists it
 | French + audio description | one French audio-description track |
 | Subtitle format Image | any PGS / VobSub / DVB / XSUB track |
 
-Where they live: the search index (`SCHEMA_VERSION` 6 since D125) has one keyword facet per
-field, filled from `probe_attrs.tags` (`a:fre`, `r:2160p`, `sk:sdh`, `sp:fre:sdh`, `sf:image`, …;
-`server::probes::facet_values`), plus the two internal pair facets, and a probe
-written, replaced or removed re-indexes its torrent through the change log (triggers on
-`probe_attrs`, migration `20261108220000_probe_search.sql`). The Postgres fallback (index off or
-building) tests the same tags with `EXISTS (… probe_attrs p … p.tags && …)`. Measurements in
-ARCHITECTURE.md D122.
+Where they live: the search index has one keyword facet per field, filled from `probes.tags`
+(`a:fre`, `r:2160p`, `sk:sdh`, `sp:fre:sdh`, `sf:image`, …; `server::probes::facet_values`), plus the
+two internal pair facets. A probe written, replaced or removed re-indexes its torrent through the
+change log (triggers on `probes`). Measurements in ARCHITECTURE.md D122.
 
 ### Corrected tracks (D128–D130)
 
@@ -287,8 +279,7 @@ nowhere, and a track the user added counts like a detected one (its language and
 no codec, so it adds no `probe_audio` value). As for every probe filter, only the main payload
 (largest probed file) feeds the tags: a correction on another file (a sample, a second
 episode) shows in the detail but changes no filter. The torrent is re-indexed through the same
-change log as a re-probe, at the next pass (about a second); the Postgres fallback sees the new
-tags at once. A correction that only confirms the detection ("matches VLC") changes no tag and
+change log as a re-probe, but at once, not at the next minute. A correction that only confirms the detection ("matches VLC") changes no tag and
 re-indexes nothing.
 
 ### File kind (D137)
@@ -323,54 +314,45 @@ the planner picked; at most 16 stored files), not only the main payload, and ver
   display name and usual extensions, from sniff's registry.
 - **Normalisation.** Values are trimmed, lowercased and deduplicated; an unknown value of the
   right shape is kept, so it matches nothing. More than 400 distinct values: 400 `invalid`
-  (`probe_file_kind: at most 400 values`).
+  (`probe_file_kind: at most 400 values`), as for every filter list.
 - **Older servers.** The server lists `probe_file_kinds` in `/health` `features`; clients send
   the field, the facet, `sizes` and the catalogue call only to a server that lists it.
 - **Browse** (D76) is off with a file-kind filter, as with any probe filter.
 
 Where it lives: the tags `fk:{label}` and `fg:{group}` (the label before its first `.`) on
-`probe_attrs.tags`, written by `probes::summary_of` for every file; rows stored before D137
-got them from `probe_files` in migration `20261111000000_probe_file_kinds.sql` (D138); the
-index facet since `SCHEMA_VERSION` 7. The Postgres fallback tests `p.tags && {fg:v, fk:v}` for
-each value. `k:` (the main file's group) is unchanged. Track corrections (D128) never change a
+`probes.tags`, written by `probes::summary_of` for every file, and the index facet
+`f_probe_file_kind`. `k:` (the main file's group) is unchanged. Track corrections (D128) never change a
 file's label, so the tags survive them.
 
-## Phone, offline and older servers
-
-| | no server / unreachable | server without `filters` (older) | server with `filters` |
-|---|---|---|---|
-| language, subtitles, resolution, source, codec, HDR, audio, year | local cache (`torrent_attrs`, V4) | hidden | server |
-| genre, type, min rating, rating sort | hidden (the cache only knows media of details opened online) | hidden | server |
-| counts next to chips | no (built-in value lists) | no | yes (`facet_set`; none while the index builds) |
-| title page | cached releases linked to the media | cached releases | server |
+## Older servers
 
 A query that needs `filters` (any release/media filter or rating sort, e.g. from a saved search
 made against a newer server) is never sent to a server whose `/health` does not list it: that
-server would ignore the filters and answer unfiltered results. The rebuilt app (D79,
-docs/APP.md §4) hides those filters for such a server and says so for a saved search that uses
-them (until then the old ffi searched the local cache instead).
+server would ignore the filters and answer unfiltered results. The app (docs/APP.md §4) hides those
+filters for such a server and says so for a saved search that uses them. Counts next to the chips are
+left out while no complete index answers.
 
-## Performance (2026-10-26, this laptop: 12 threads, NVMe, Postgres 18 in docker)
+## Performance (2026-10-26, old schema)
 
-On a copy of the production database (`scripts/bench-search-db.sh 1`: 471 898 events, 467 400
-infohashes; read-only `COPY … TO STDOUT` from production), release build:
+One laptop (12 threads, NVMe, Postgres 18 in Docker), a copy of a real index (471 898 events, 467 400
+infohashes), release build:
 
 | | |
 |---|---|
-| Backfill (`magnetar-server attrs`, as `serve` does at the first start) | 467 400 infohashes parsed and written in 73.9 s (6 300/s); `torrent_attrs` 180 MB |
+| Walk over every torrent (`magnetar-server attrs`) | 467 400 infohashes parsed and written in 73.9 s (6 300/s) |
 | Coverage | audio language 65.7 %, subtitles 17.1 %, resolution 66.9 %, source 61.3 %, video codec 59.0 %, audio codec 40.0 %, group 60.1 %, year 46.4 % of infohashes |
 | Most frequent languages | fr 166 409, original 115 967, ja 95 417, multi 79 081, fr-fr 19 277, en 14 189, fr-ca 7 280, it 1 370, zh 1 275 |
 | Index build (schema 2) | 467 400 documents in 29.8 s; 387 MiB on disk (the attribute facets and the stored `attrs` add about a fifth) |
 | Queries (`tests/it/search_bench.rs`, 43 queries × 25 runs, D43's set plus 6 filtered ones) | all: p50 8.0 ms, p95 22.4 ms, max 42.7 ms; the filtered ones (`lang fr-ca`, `fr + 1080p + h265`, `fr subs "one piece"`, `remux + dv + atmos`, `drama, rating ≥ 7, 2010–2020`, rating sort over "french"): p50 2.9–16.1 ms, max 21.6 ms |
 | Filter sheet counts (9 facets in one pass) | over every document (empty query, no filter): p50 47.9 ms, max 65.2 ms; "french" + fr-ca + 1080p: p50 11.4 ms |
 | Throughput | 8 concurrent clients, 344 queries in 1.98 s (174 q/s) |
-| Update | a changed torrent is searchable 212 ms after its commit (plus up to 1 s of polling) |
 
 The full-index facet pass grows with the number of documents (each document reads 9 keyword
 columns), so at the 3.2 M of D43's benchmark it would take roughly 7× longer; that run was not
-repeated here. A first attempt with the index directory on `/tmp` failed with "an index writer
-was killed" (an I/O error in a writer thread): `/tmp` on this laptop is a tmpfs with a user quota
-that other work had nearly filled; the same build with the index on disk succeeded.
+repeated here.
+
+Keep the index on a real disk. On a `tmpfs` that is nearly full, a build stops with "an index writer was
+killed".
 
 ## Accuracy
 

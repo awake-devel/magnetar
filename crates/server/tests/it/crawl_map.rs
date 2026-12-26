@@ -1,24 +1,28 @@
-//! Crawl map (D101–D105, docs/CRAWLMAP.md) against a scratch schema: DHT counts by country and
-//! network from triage to stored torrents, relay locations, the per-route counters, the two
-//! endpoints, the worker protocol fields — and the privacy rule (D101): no IP address in any
-//! column, stored value or API answer. Addresses come from the documentation ranges
-//! (RFC 5737), resolved by a fixed table instead of the DB-IP files.
+//! Crawl map (D101–D105, docs/CRAWLMAP.md): DHT counts by country and network from triage to
+//! stored torrents, the two endpoints, the worker protocol fields — and the privacy rule (D101):
+//! no IP address in any column, stored value or API answer. The flush and the route counters are
+//! in `db_crawlmap`. Addresses come from the documentation ranges (RFC 5737),
+//! resolved by a fixed table instead of the DB-IP files.
 //! Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED).
 
 use crate::common;
-use crate::dht_fetch_pg::{info, sha1};
 
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 
+use common::fleet::{info, sha1};
 use common::*;
 use magnetar_core::api::{CrawlMap as MapAnswer, CrawlSources, Health};
 use magnetar_core::dht::Via;
-use magnetar_core::metainfo::outcome_from_raw;
+use magnetar_core::hash::InfoHash;
+use magnetar_core::metainfo::{Outcome, outcome_from_raw};
 use magnetar_core::store::Store;
 use magnetar_server::crawlmap::{CrawlMap, Layer};
-use magnetar_server::dht::persist::{FetchResult, persist_batch};
-use magnetar_server::dht::{screen, store as dstore};
+use magnetar_server::db::persist::{End, FetchResult, persist};
+use magnetar_server::db::torrents::Supply;
+use magnetar_server::db::triage::{For, Sighting, triage};
+use magnetar_server::db::{crawlmap, stats};
+use magnetar_server::dht::screen;
 use magnetar_server::fleet::proto::{AsName, GeoTally, TriageItem, TriageRequest};
 use magnetar_server::geo::{GeoCode, GeoMode, TableResolver};
 use magnetar_server::{AppState, PgStore};
@@ -132,7 +136,7 @@ fn ip_detector_works() {
 #[tokio::test]
 async fn schema_has_no_address_columns() {
     let Some(db) = test_db().await else { return };
-    let pool = db.store.pool();
+    let pool = db.pool();
     let inet: Vec<(String, String)> = sqlx::query_as(
         "SELECT table_name::text, column_name::text FROM information_schema.columns
          WHERE table_schema = current_schema() AND data_type IN ('inet', 'cidr', 'macaddr')",
@@ -145,7 +149,7 @@ async fn schema_has_no_address_columns() {
         "SELECT table_name::text, column_name::text FROM information_schema.columns
          WHERE table_schema = current_schema()
            AND table_name IN ('geo_counts_hourly', 'geo_counts_total', 'geo_as_names')
-         ORDER BY 1, ordinal_position",
+         ORDER BY 1, column_name",
     )
     .fetch_all(pool)
     .await
@@ -157,16 +161,16 @@ async fn schema_has_no_address_columns() {
             "geo_as_names.asn",
             "geo_as_names.org",
             "geo_as_names.updated_at",
+            "geo_counts_hourly.asn",
+            "geo_counts_hourly.bucket_at",
+            "geo_counts_hourly.cc",
             "geo_counts_hourly.layer",
             "geo_counts_hourly.metric",
-            "geo_counts_hourly.bucket",
-            "geo_counts_hourly.cc",
-            "geo_counts_hourly.asn",
             "geo_counts_hourly.value",
+            "geo_counts_total.asn",
+            "geo_counts_total.cc",
             "geo_counts_total.layer",
             "geo_counts_total.metric",
-            "geo_counts_total.cc",
-            "geo_counts_total.asn",
             "geo_counts_total.value",
         ]
     );
@@ -223,18 +227,32 @@ async fn assert_stored_values_clean(pool: &sqlx::PgPool) {
 
 fn verified(raw: &[u8], via: Via) -> FetchResult {
     let h = sha1(raw);
+    let Outcome::Ok(f) = outcome_from_raw(h, raw, 1 << 20).expect("valid dict") else {
+        panic!("not a dict");
+    };
     FetchResult {
-        sighted: h,
+        sighted: InfoHash(h),
         via,
         peers_seen: 2,
-        result: Ok(outcome_from_raw(h, raw, 1 << 20).expect("valid dict")),
+        end: End::Dict(f),
     }
+}
+
+fn sightings(hashes: &[[u8; 20]], vias: &[Via], geo: &[Option<GeoCode>]) -> Vec<Sighting> {
+    (hashes.iter().zip(vias).zip(geo))
+        .map(|((h, via), geo)| Sighting {
+            hash: InfoHash(*h),
+            via: *via,
+            geo: *geo,
+        })
+        .collect()
 }
 
 #[tokio::test]
 async fn dht_counts_by_country_and_network() {
+    install_test_blocklist();
     let Some(db) = test_db().await else { return };
-    let pool = db.store.pool();
+    let pool = db.pool();
     let m = map();
     let now = magnetar_core::now();
 
@@ -257,12 +275,8 @@ async fn dht_counts_by_country_and_network() {
         m.dht_node(f, now);
     }
     let geo = m.dht_hashes(from, true);
-    let batch = vec![
-        (hs[0], Via::Sample),
-        (hs[1], Via::Sample),
-        (hs[2], Via::GetPeers),
-    ];
-    let o = dstore::triage_geo(pool, &batch, &geo, now, false)
+    let vias = [Via::Sample, Via::Sample, Via::GetPeers];
+    let o = triage(pool, &sightings(&hs, &vias, &geo), For::default())
         .await
         .unwrap();
     assert_eq!(o.queued.len(), 3);
@@ -282,24 +296,21 @@ async fn dht_counts_by_country_and_network() {
 
     // Two of them are stored: the stored count follows the codes kept in dht_seen.
     let screen = screen::global_screen().expect("test blocklist installed");
-    let p = persist_batch(
-        pool,
-        &[
-            verified(&raws[0], Via::Sample),
-            verified(&raws[2], Via::GetPeers),
-        ],
-        Some(screen.as_ref()),
-        false,
-        now,
-    )
-    .await
-    .unwrap();
+    let dicts = [
+        verified(&raws[0], Via::Sample),
+        verified(&raws[2], Via::GetPeers),
+    ];
+    let p = persist(pool, &dicts, Some(screen.as_ref()), Supply::default())
+        .await
+        .unwrap();
     assert_eq!(p.stored, 2);
     assert_eq!(p.stored_geo.len(), 2);
     m.add_stored(&p.stored_geo);
-    m.flush(pool, now).await.unwrap();
+    crawlmap::flush(&m, pool, now).await.unwrap();
 
-    let a = m.map(pool, Layer::Dht, true, now).await.unwrap();
+    let a = crawlmap::map(&m, pool, Layer::Dht, true, now)
+        .await
+        .unwrap();
     assert!(a.available);
     assert_eq!(a.metrics, ["hashes", "stored", "nodes"]);
     let nz = a
@@ -325,13 +336,15 @@ async fn dht_counts_by_country_and_network() {
     assert_eq!(net.as_org.as_deref(), Some("Example Aotearoa Ltd"));
     assert_eq!(net.country.as_deref(), Some("NZ"));
     assert!(a.attribution.contains("DB-IP"));
-    let all = m.map(pool, Layer::Dht, false, now + 120).await.unwrap();
+    let all = crawlmap::map(&m, pool, Layer::Dht, false, now + 120)
+        .await
+        .unwrap();
     assert_eq!(all.totals, vec![3, 2, 2]);
 
     // A second flush adds up; a repeat node the same day is not counted again.
     m.dht_node(addr("203.0.113.9:7000"), now);
     m.dht_hashes([addr("192.0.2.1:1"), None], true);
-    m.flush(pool, now).await.unwrap();
+    crawlmap::flush(&m, pool, now).await.unwrap();
     let total: i64 = sqlx::query_scalar(
         "SELECT sum(value)::int8 FROM geo_counts_total WHERE layer = 'dht' AND metric = 'hashes'",
     )
@@ -346,24 +359,9 @@ async fn dht_counts_by_country_and_network() {
             .unwrap();
     assert_eq!(nodes, 2);
 
-    // Per-route counters (stats_series): triaged and stored, by route.
-    let series: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT metric, sum(value)::int8 FROM stats_series
-         WHERE metric LIKE 'dht_seen_%' OR metric LIKE 'dht_stored_%' GROUP BY 1 ORDER BY 1",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        series,
-        vec![
-            ("dht_seen_get_peers".into(), 1),
-            ("dht_seen_sample".into(), 2),
-            ("dht_stored_get_peers".into(), 1),
-            ("dht_stored_sample".into(), 1),
-        ]
-    );
-    let s = m.sources(pool, Vec::new(), now).await.unwrap();
+    // Per-route counters: what triage and the writer counted.
+    stats::fold(pool).await.unwrap();
+    let s = crawlmap::sources(&m, pool, Vec::new(), now).await.unwrap();
     let r = |v: &str| s.dht.routes.iter().find(|x| x.via == v).cloned().unwrap();
     assert_eq!((r("sample").seen, r("sample").stored), (2, 1));
     assert_eq!((r("get_peers").seen, r("get_peers").stored), (1, 1));
@@ -384,14 +382,14 @@ async fn dht_counts_by_country_and_network() {
 #[tokio::test]
 async fn without_a_database_nothing_is_counted() {
     let Some(db) = test_db().await else { return };
-    let pool = db.store.pool();
+    let pool = db.pool();
     let m = CrawlMap::new(GeoMode::On, 16);
     let now = magnetar_core::now();
     m.dht_node(addr("203.0.113.9:6881"), now);
     let geo = m.dht_hashes([addr("203.0.113.9:6881")], true);
     assert_eq!(geo, vec![None]);
     let h = sha1(&info("No.Geo.2024", "0"));
-    dstore::triage_geo(pool, &[(h, Via::Sample)], &geo, now, false)
+    triage(pool, &sightings(&[h], &[Via::Sample], &geo), For::default())
         .await
         .unwrap();
     let src: Option<String> = sqlx::query_scalar("SELECT src_cc FROM dht_seen")
@@ -399,104 +397,102 @@ async fn without_a_database_nothing_is_counted() {
         .await
         .unwrap();
     assert_eq!(src, None, "not resolved: NULL, not unknown");
-    assert_eq!(m.flush(pool, now).await.unwrap(), 0);
-    let a = m.map(pool, Layer::Dht, true, now).await.unwrap();
+    assert_eq!(crawlmap::flush(&m, pool, now).await.unwrap(), 0);
+    let a = crawlmap::map(&m, pool, Layer::Dht, true, now)
+        .await
+        .unwrap();
     assert!(!a.available);
     assert_eq!(a.reason.as_deref(), Some("missing"));
     assert!(a.countries.is_empty());
     let off = CrawlMap::new(GeoMode::Off, 16);
     off.set_resolver(Arc::new(table()));
     assert!(off.resolver().is_none(), "off stays off");
-    let a = off.map(pool, Layer::Nostr, false, now).await.unwrap();
+    let a = crawlmap::map(&off, pool, Layer::Nostr, false, now)
+        .await
+        .unwrap();
     assert_eq!(a.reason.as_deref(), Some("disabled"));
 }
 
+/// Relays are located by their host and counted where they are: since the baseline in the day
+/// window, their lifetime counters in "all". One named by its address is not shown by it (D101).
 #[tokio::test]
 async fn relays_are_located_without_keeping_addresses() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let pool = s.pool();
+    let store = db.serve_store().await;
+    let (pool, user) = (&store.pools().crawl, &store.pools().user);
     let m = map();
     let now = magnetar_core::now();
-    for (url, src) in [
+    for (url, source) in [
         ("wss://203.0.113.5/", "seed"),
         ("wss://198.51.100.20:7447/", "nip65"),
         ("wss://relay.invalid/", "hint"),
         ("ws://example.onion/", "nip66"),
     ] {
-        s.upsert_relay(url, src).await.unwrap();
+        store.upsert_relay(url, source).await.unwrap();
     }
-    s.record_relay_result("wss://203.0.113.5/", true, None, 50, now)
-        .await
-        .unwrap();
-    s.record_relay_torrents("wss://203.0.113.5/", 40)
-        .await
-        .unwrap();
-    s.record_relay_result("wss://198.51.100.20:7447/", true, None, 5, now)
-        .await
-        .unwrap();
-    m.snapshot_relays(pool).await.unwrap(); // baseline
-    assert_eq!(m.resolve_relays(pool, now).await.unwrap(), 4);
+    let deliver = async |url, events, torrents| {
+        store
+            .record_relay_result(url, true, None, events, now)
+            .await
+            .unwrap();
+        store.record_relay_torrents(url, torrents).await.unwrap();
+    };
+    deliver("wss://203.0.113.5/", 50, 40).await;
+    deliver("wss://198.51.100.20:7447/", 5, 0).await;
+    crawlmap::snapshot_relays(&m, pool).await.unwrap(); // baseline
+    assert_eq!(crawlmap::resolve_relays(&m, pool, now).await.unwrap(), 4);
+    // While no relay is crawled, a located one is not resolved again.
+    let quiet = Arc::into_inner(map()).unwrap().with_relay_recheck(false);
+    let later = now + 40 * 86_400;
+    assert_eq!(
+        crawlmap::resolve_relays(&quiet, pool, later).await.unwrap(),
+        0
+    );
     let geo: Vec<(String, Option<String>, Option<i32>)> =
-        sqlx::query_as("SELECT url, geo_cc, geo_asn FROM relays ORDER BY url")
+        sqlx::query_as("SELECT url, geo_cc, geo_asn FROM relays ORDER BY url COLLATE \"C\"")
             .fetch_all(pool)
             .await
             .unwrap();
+    let at = |url: &str, cc: &str, asn| (url.to_string(), Some(cc.to_string()), Some(asn));
     assert_eq!(
         geo,
-        vec![
-            ("ws://example.onion/".into(), Some("".into()), Some(0)),
-            (
-                "wss://198.51.100.20:7447/".into(),
-                Some("FR".into()),
-                Some(64501)
-            ),
-            ("wss://203.0.113.5/".into(), Some("NZ".into()), Some(64500)),
-            ("wss://relay.invalid/".into(), Some("".into()), Some(0)),
+        [
+            at("ws://example.onion/", "", 0),
+            at("wss://198.51.100.20:7447/", "FR", 64501),
+            at("wss://203.0.113.5/", "NZ", 64500),
+            at("wss://relay.invalid/", "", 0),
         ]
     );
-    // Delivered since the baseline: counted in the day window by where the relay is.
-    s.record_relay_result("wss://203.0.113.5/", true, None, 7, now)
+    deliver("wss://203.0.113.5/", 7, 3).await;
+    crawlmap::snapshot_relays(&m, pool).await.unwrap();
+    crawlmap::flush(&m, pool, now).await.unwrap();
+    let nz = |a: &MapAnswer| {
+        let c = a.countries.iter();
+        let mut c = c.filter(|c| c.country.as_deref() == Some("NZ"));
+        c.next().expect("NZ").counts.clone()
+    };
+    let day = crawlmap::map(&m, user, Layer::Nostr, true, now)
         .await
         .unwrap();
-    s.record_relay_torrents("wss://203.0.113.5/", 3)
-        .await
-        .unwrap();
-    m.snapshot_relays(pool).await.unwrap();
-    m.flush(pool, now).await.unwrap();
-    let day = m.map(pool, Layer::Nostr, true, now).await.unwrap();
     assert_eq!(day.metrics, ["relays", "events", "torrents"]);
-    let nz = day
-        .countries
-        .iter()
-        .find(|c| c.country.as_deref() == Some("NZ"))
+    assert_eq!(nz(&day), [1, 7, 3], "since the baseline");
+    // Nothing from before the baseline, wherever it would be counted.
+    assert_eq!(day.totals, [2, 7, 3]);
+    let all = crawlmap::map(&m, user, Layer::Nostr, false, now)
+        .await
         .unwrap();
-    assert_eq!(nz.counts, vec![1, 7, 3]);
-    let all = m.map(pool, Layer::Nostr, false, now).await.unwrap();
-    let nz = all
-        .countries
-        .iter()
-        .find(|c| c.country.as_deref() == Some("NZ"))
-        .unwrap();
-    assert_eq!(nz.counts, vec![1, 57, 43]);
+    assert_eq!(nz(&all), [1, 57, 43]);
     assert_eq!(all.unknown[0], 2, "onion and unresolvable relays");
 
-    let src = m.sources(pool, Vec::new(), now).await.unwrap();
-    let seed = src
-        .nostr
-        .by_source
-        .iter()
-        .find(|x| x.source == "seed")
-        .unwrap();
+    let src = crawlmap::sources(&m, user, Vec::new(), now).await.unwrap();
+    let mut sources = src.nostr.by_source.iter();
+    let seed = sources.find(|x| x.source == "seed").expect("seed");
     assert_eq!(
         (seed.relays, seed.delivered, seed.events, seed.torrents),
         (1, 1, 57, 43)
     );
     let top = &src.nostr.top_relays[0];
-    assert_eq!(
-        top.url, "wss://(IP address)",
-        "IP-literal relay URLs are not shown"
-    );
+    assert_eq!(top.url, "wss://(IP address)");
     assert_eq!((top.country.as_deref(), top.asn), (Some("NZ"), Some(64500)));
     assert_eq!(top.as_org.as_deref(), Some("Example Aotearoa Ltd"));
     for v in [
@@ -521,7 +517,7 @@ async fn spawn(store: &PgStore, m: Arc<CrawlMap>) -> String {
 async fn endpoints_and_feature() {
     let Some(db) = test_db().await else { return };
     let m = map();
-    let base = spawn(&db.store, m.clone()).await;
+    let base = spawn(&db.serve_store().await, m.clone()).await;
     let http = reqwest::Client::new();
     let h: Health = http
         .get(format!("{base}/health"))
@@ -567,7 +563,8 @@ async fn endpoints_and_feature() {
 async fn worker_triage_codes() {
     use magnetar_server::fleet::{Fleet, FleetConfig, parse_tokens};
     let Some(db) = test_db().await else { return };
-    let pool = db.store.pool();
+    let pool = db.pool();
+    let store = db.serve_store().await;
     const WT: &str = "wg-token-cccccccccccccccccccccccc";
     let fleet = Fleet::new(
         FleetConfig {
@@ -581,7 +578,7 @@ async fn worker_triage_codes() {
         screen::global_screen(),
     );
     let m = Arc::new(CrawlMap::new(GeoMode::On, 16));
-    let state = AppState::new(Arc::new(db.store.clone()), TOKEN)
+    let state = AppState::new(Arc::new(store.clone()), TOKEN)
         .with_fleet(Arc::new(fleet))
         .with_crawlmap(m.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -596,6 +593,7 @@ async fn worker_triage_codes() {
     let h2 = sha1(&info("Worker.Geo.Two", "0"));
     let h3 = sha1(&info("Worker.Geo.Three", "0"));
     let req = TriageRequest {
+        retry: false,
         items: vec![
             TriageItem {
                 h: hex::encode(h1),
@@ -647,7 +645,9 @@ async fn worker_triage_codes() {
     assert_eq!(of(h1), (Some("DE".into()), Some(64510)));
     assert_eq!(of(h2), (Some("".into()), Some(0)));
     assert_eq!(of(h3), (None, None));
-    m.flush(pool, magnetar_core::now()).await.unwrap();
+    crawlmap::flush(&m, pool, magnetar_core::now())
+        .await
+        .unwrap();
     let rows: Vec<(String, String, i32, i64)> =
         sqlx::query_as("SELECT metric, cc, asn, value FROM geo_counts_total ORDER BY 1, 2")
             .fetch_all(pool)
@@ -670,7 +670,6 @@ async fn worker_triage_codes() {
     let old: TriageRequest =
         serde_json::from_str(r#"{"items":[{"h":"00","via":"sample"}]}"#).unwrap();
     assert!(old.geo_nodes.is_empty() && old.items[0].cc.is_none());
-    let machines =
-        magnetar_server::api::crawl_machines(None, &Default::default(), &Fleet::default(), 0);
+    let machines = magnetar_server::api::crawl_machines(&Default::default(), &Fleet::default(), 0);
     assert_eq!(machines.len(), 1);
 }

@@ -310,11 +310,15 @@ Each run: the cached first page, if any, shown at once with "cached · N min ago
 server URL) → `POST /search` → the live page replaces it (scroll kept if the first hit
 is the same) and is written to the cache. Offline / timeout / index building keep the cached
 page with a banner; other errors clear it. The cache key is the query as asked (every filter,
-before dropping those the server lacks) with the date preset instead of the clock, so "7 days" hits the same entry tomorrow. Rows: media line
+before dropping those the server lacks) with the date preset instead of the clock, so "7 days" hits the same entry tomorrow. The list stops at the server's offset cap: after 10,000 hits it says
+"No more results can be listed: refine the search." (`SearchQuery.MAX_OFFSET`, D212; the footer is
+**UNVERIFIED** on a phone). Rows: media line
 "Title (year) · ★ 7.4 ›" (tap = title page), title, size · peers (tracker S/L, else "≈N peers"
 from `best_peers`) · dead · age, attribute badges (the old ffi `badges`, now `ui/common/Labels.kt`,
 checked against the Rust parser's output in `LabelsTest`), "matched in file: …", and the
-source badge (trust star / DHT / both). "1,000+" when `total_is_lower_bound`.
+source badge (trust star / DHT / both). "1,000+" when `total_is_lower_bound`. With `partial` a line above
+the list says "The search index is still being built: some torrents are missing." (D217, **UNVERIFIED** on a
+phone).
 
 **Filter sheet.** Opening it (and every draft change, 300 ms debounce) asks
 `POST /facets {query: draft, fields: category, origin?, language…media_kind?, probe_*?, size: 40}`. Chip
@@ -391,7 +395,9 @@ a device (`uitest/uitest.py` was moved to the dropdown tags but not run).
 asked once more after 4 s when the poster or overview is still missing, D42), attributes line,
 *Open magnet* / *Copy magnet*, swarm card (*Check now* = `POST …/liveness`, then the history is
 reloaded; seeders step chart drawn with Canvas from `liveness-history?days=90`, seeders =
-max(tracker, DHT estimate), unanswered points skipped), DHT card or trust card, *Detected*
+max(tracker, DHT estimate), unanswered points skipped; when only the number of peers met while the
+metadata was fetched is known, it says "3 peers known when its metadata was fetched; no seed check
+has answered yet", D179), DHT card or trust card, *Detected*
 card (D121: `TorrentDetail.probe`, hidden when absent; one block per probed file, named from
 the shown file list by `index`: sniff description, confidence, verified / unverified, container,
 duration, bitrate, video codec and profile, resolution, fps, bit depth, HDR10 / HDR10+ / HLG /
@@ -408,7 +414,7 @@ probes carry no kinds (tests: `ProbeFormatTest`, `SearchModelTest`,
 `SearchViewModelTest`, `ScreensViewModelTest`; UNVERIFIED on a device); console platform, title, title / content id, region, version, warnings for
 `suspicious_executable` and `extension_mismatch`; then status, hash-check and probe age;
 ISO 639-2 names from a built-in table, `ui/detail/ProbeFormat.kt`), file tree, trackers, tags,
-description, comments, other publishers. Cached for offline viewing.
+description, comments (the newest 500, with the number of older ones that are not shown, D216), other publishers. Cached for offline viewing.
 
 **Track corrections** (D128–D131, docs/PROBES.md §12, docs/API.md; `ui/detail/ProbeCorrection.kt`
 pure, `ProbeCard.kt` UI). Only with `probe_corrections` in `/health`; without it the card is the
@@ -508,7 +514,9 @@ bundled `fake_server.py`; `--production URL` adds read-only flows and the timing
   counts in flight. The adult switch goes into every breakdown body. Activity: one metric at a
   time (`GET /stats/timeseries`), days or hours, the DHT metrics (`dht_torrents_added`,
   `dht_hashes_seen`, `dht_fetch_ok`, `dht_fetch_fail`, `dht_blocked` as a count) when the server
-  runs the crawler.
+  lists feature `dht`. No current server lists it, because the server itself never crawls the DHT
+  (D156), so the DHT metrics and the health card's DHT crawler lines are not shown (docs/ROADMAP.md
+  "DHT activity charts from worker data").
   **File kinds** (D139, with `probe_file_kinds`; tag `breakdown_file_group`): one more
   `POST /stats/breakdown {query, fields: ["file_group"], top: 50}` in a flow of its own (cached
   like the others, a newer request cancels it), bars per group (`bar_file_group_{g}`, catalogue
@@ -652,12 +660,12 @@ offline cache per request, 404.
 **"Header probes"** (D117, D118, docs/PROBES.md §10; `GET /api/v1/stats`, asked only when
 `/health` lists `workers`): a card at the end of the Status tab (`ui/stats/ProbesCard.kt`,
 helpers in `ProbesModel.kt`), left out when the answer has no `probe_backfill` (older server,
-no workers) or the request fails. It shows the backfill progress as a bar and a percent, probed
-against what is left to try (`probed / (probed + remaining)`, never "100 %" while something is
-left, "<1 %" once something is probed); then *Probed*, *Remaining*, *Waiting / leased /
-retrying*, *Closed* with one line per outcome (`closed` pairs, most first; the blank outcome the server
+no workers) or the request fails. It shows *Probed*, *In the queue*, *Waiting / leased /
+retrying* and *Closed* with one line per outcome (`closed` pairs, most first; the blank outcome the server
 sends for rows closed without one shows as *unknown*), when the queue was
-last filled and when the counts were taken. One block per worker follows: connected or not,
+last filled and when the counts were taken. There is no percentage: the server keeps only the best
+200,000 or so candidates in the queue (D181), which says nothing about how much is left to probe.
+One block per worker follows: connected or not,
 badges *discovery off* (`dht.discover: false`; an older worker sends none and discovers),
 *backfill on* (`dht.backfill` present), *probes on* (`dht.probe`), the server's
 `backfill_*_total` counters and the heartbeat's in-worker / fetched / no peers / failed / lease

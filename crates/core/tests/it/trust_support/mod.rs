@@ -153,6 +153,7 @@ impl Store for MemStore {
             total,
             source: "local".into(),
             total_is_lower_bound: false,
+            partial: false,
         })
     }
     async fn torrent_detail(&self, _: &str, _: i64) -> Result<Option<TorrentDetail>> {

@@ -29,6 +29,8 @@ while [ $# -gt 0 ]; do
 done
 
 step() { printf '\n==> %s\n' "$*"; }
+skipped=()
+skip() { echo "skipped: $*"; skipped+=("$*"); }
 started=$(date +%s)
 
 ensure_postgres() {
@@ -43,10 +45,15 @@ ensure_postgres() {
     docker start "$name" >/dev/null
     echo "started $name"
   else
-    docker run -d --name "$name" -p 127.0.0.1:54329:5432 \
+    # Throwaway data: no fsync. MAGNETAR_TEST_PG_DIR puts it on a fast disk (a bind mount)
+    # instead of a docker volume under /var/lib/docker.
+    local data=()
+    [ -n "${MAGNETAR_TEST_PG_DIR:-}" ] && mkdir -p "$MAGNETAR_TEST_PG_DIR" \
+      && data=(-v "$MAGNETAR_TEST_PG_DIR:/var/lib/postgresql")
+    docker run -d --name "$name" -p 127.0.0.1:54329:5432 "${data[@]}" \
       -e POSTGRES_USER=magnetar -e POSTGRES_PASSWORD=magnetar -e POSTGRES_DB=magnetar \
-      postgres:18 >/dev/null
-    echo "created $name (postgres:18 on 127.0.0.1:54329)"
+      postgres:18 -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
+    echo "created $name (postgres:18 on 127.0.0.1:54329${MAGNETAR_TEST_PG_DIR:+, data in $MAGNETAR_TEST_PG_DIR})"
   fi
   for _ in $(seq 60); do
     docker exec "$name" pg_isready -q -U magnetar -d magnetar && break
@@ -63,12 +70,18 @@ cargo fmt --all --check
 step "cargo clippy --workspace --all-targets --all-features -D warnings"
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+step "scripts/backup.sh against stub commands"
+sh "$root/scripts/backup_test.sh"
+
+step "scripts/release.sh against stub commands"
+sh "$root/scripts/release_test.sh"
+
 step "web UI: deno lint, check, test (crates/server/web, docs/WEB.md)"
 web="$root/crates/server/web"
 if ! command -v deno >/dev/null 2>&1; then
-  echo "skipped: deno is not installed (the web UI's checks need deno 2)"
+  skip "deno is not installed (the web UI's checks need deno 2)"
 elif [ ! -f "$web/deno.json" ]; then
-  echo "skipped: $web/deno.json does not exist"
+  skip "$web/deno.json does not exist"
 else
   (cd "$web" && export DENO_NO_UPDATE_CHECK=1 && deno lint && deno task check && deno task test)
 fi
@@ -89,8 +102,15 @@ if [ "$android" = 1 ]; then
   if [ -x "$root/scripts/build-android.sh" ] || [ -f "$root/scripts/build-android.sh" ]; then
     bash "$root/scripts/build-android.sh"
   else
-    echo "skipped: scripts/build-android.sh does not exist yet"
+    skip "scripts/build-android.sh does not exist yet"
   fi
+else
+  skip "Android build (--no-android)"
 fi
 
-printf '\nALL GREEN in %ss\n' "$(($(date +%s) - started))"
+if [ "${#skipped[@]}" -gt 0 ]; then
+  printf '\nPARTIAL in %ss: what ran passed; skipped:\n' "$(($(date +%s) - started))"
+  printf '  - %s\n' "${skipped[@]}"
+else
+  printf '\nALL GREEN in %ss\n' "$(($(date +%s) - started))"
+fi

@@ -1,14 +1,17 @@
 # Roadmap
 
-What the published version already has, what is being rebuilt, and what is agreed but not started.
-Finished work is described in the release notes (docs/release-notes/) and in ARCHITECTURE.md.
+What this version has, and what is agreed but not started. Finished work is described in the release
+notes (docs/release-notes/) and in ARCHITECTURE.md.
 
-## In the published version (v0.3.2-redeploy1)
+## In this version (0.4.0)
 
 These items were on this roadmap and are built. What is still missing from them is under "Planned".
 
 | Item | State | More |
 |---|---|---|
+| A limit on the number of different addresses contacted, by kind of line | built; clean for 2 hours on one line and 30 minutes on another, other routers **UNVERIFIED** | D158-D161, docs/WORKERS.md, docs/BASELINE.md |
+| A new database schema, and a command that copies an older database into it | built; measured on generated data, **UNVERIFIED** on a real index | D163-D213, docs/SCHEMA.md |
+| No DHT crawl on the main server | built | D156 |
 | Crawl workers: seed checks and DHT crawl on other machines | built, run on two machines | docs/WORKERS.md |
 | File type detector (`crates/sniff`) | built | D116, crates/sniff/README.md |
 | Header probes on workers, off by default, and their backfill | built, run on two workers; load on the line **UNVERIFIED** | D117, D118, docs/PROBES.md |
@@ -19,22 +22,15 @@ These items were on this roadmap and are built. What is still missing from them 
 | Peer exchange for probes, receive only | built; its gain is **UNVERIFIED** | D143, docs/PROBES.md §13 |
 | Web UI | built | D132-D135, docs/WEB.md |
 
-## In progress, not released: the rebuild
-
-**Nothing in this section is in a version you can download.** No date is promised.
-
-- **A limit on the number of addresses contacted.** The published version limits queries per second,
-  which does not bound what a router has to remember (docs/WORKERS.md "What sends traffic"). The
-  rebuild counts the distinct addresses instead. One 30-minute run on a home fibre line, with at most
-  1,024 addresses per 5 minutes: latency unchanged at 5.2 ms, at most 890 addresses held, 374 torrents
-  stored. This is one run on one line. Runs of several hours are not tested.
-- **A new database schema.** An older database will not be upgraded in place. A command that copies its
-  torrents once into the new database is being written.
-- **No DHT crawl on the main server.** Only workers will crawl the DHT.
-
-Part of this work is in the open pull request #19 (D147-D156).
-
 ## Planned
+
+### Measure this version on real data and more lines
+- The new schema on an index of several million torrents: import time, search, seed checks, disk space.
+- The line limits with probes and seed checks on, beside a torrent client, on a busy evening, for
+  days, and behind other routers. No router's own counters have been read yet.
+- Seed checks with two workers and the server at once.
+- The pace of the retries in the probe queue: a torrent whose probe failed can wait a long time, and
+  nothing removes it.
 
 ### Find more Nostr relays through certificate transparency
 Search the public certificate transparency logs (crt.sh or a log mirror) for new hostnames that
@@ -73,7 +69,7 @@ dub, …) from bytes a probe already fetches (docs/PROBES.md §11). Deferred, wi
   visually impaired) and **Blu-ray clpi / mpls** languages plus the secondary-audio hint: new
   parsers.
 - **ASS style names** ("Sign", "Song", "OP", "ED") as a signs heuristic.
-- **Torrent-name and external sidecar-file kinds** in `release.rs` / `torrent_attrs` (D44):
+- **Torrent-name and external sidecar-file kinds** in `release.rs` / `torrents.attrs` (D44):
   hardsub / SUBBED / HC, DUBBED, Lektor, MVO / DVO, AD / DVS, `.sdh.srt`, `.forced.srt`,
   `Subs/N_English.srt`, the missing sidecar extensions, German DL / ML, NORDiC / SWESUB…; new
   name facets and a `PARSER_VERSION` bump. The classifier (`sniff::video::classify_name`) is
@@ -101,21 +97,29 @@ dub, …) from bytes a probe already fetches (docs/PROBES.md §11). Deferred, wi
 
 - A "verified files only" toggle for the file-kind filter: today every probed file counts,
   verified or not (about 45 % of sampled torrents get no verified result, **UNVERIFIED** on
-  real swarms); `probe_attrs.files_verified` and each file's `verified` are stored, so a
+  real swarms); `probes.files_verified` and each file's `verified` are stored, so a
   second tag family (`fkv:` / `fgv:`) or a facet of its own would do it.
 - A "main file only" toggle (the largest probed file's kind, today the `k:` tag no client
   offers as a filter).
 - Kinds of files the probe did not target: the filter sees probed files only (up to 8 targets).
 
+### DHT activity charts from worker data
+The server does not crawl the DHT (D156), so it never lists feature `dht` and `stats.dht` is always
+null: the web UI and the app do not offer the DHT activity charts or the crawler lines. The numbers
+partly exist: the series `dht_torrents_added`, `dht_seen_<route>` and `dht_stored_<route>` are
+counted from what workers send. `dht_hashes_seen`, `dht_fetch_ok`, `dht_fetch_fail` and `dht_blocked`
+have no writer. To do: list the feature when workers feed DHT torrents, and count the missing series
+from the server's answers to workers. Not designed yet.
+
+### Say when search is incomplete
+While the index is built the first time, the server's answers carry `partial: true` (docs/API.md). The
+web UI and the app do not show it yet, so a search then looks complete when it is not.
+
+### Screen stored Nostr torrents again when the blocklist changes
+A new blocklist version screens what arrives from then on, and torrents found on the DHT are
+classified again. No pass goes over the stored Nostr events (docs/DHT.md §7).
+
 ### DHT engine: collapse at extreme settings
 At 8 nodes, 10,000 q/s and 8,192 lookups, both the D106 engine and the code before it sometimes
 fall to about 20 % of their query cap, with the transaction map full (`busy`). Find out why before
 raising limits further (docs/DHT.md §20.5). A home line never gets near these rates.
-
-## Low priority
-
-### App: stop infinite scroll at the search offset cap
-Since D110 the server answers 400 above `offset` 10 000 (`query::MAX_OFFSET`). The app's
-infinite scroll asks for `offset = hits shown`, so a list scrolled past 10 000 hits (200 pages
-of 50) shows an error message instead of more hits. The app should stop loading at the cap and
-say "refine the search" instead, as the web UI does.

@@ -12,33 +12,40 @@ responses from its own server, and never contacts IMDb or TMDB.
 
 ---
 
-## 1. Tables (migration `20261026000000_enrich_imdb.sql`)
+## 1. Tables
 
-| Table | Owner | What |
-|---|---|---|
-| `media` | shared | One identified title: `kind` (`movie`/`series`/`anime`), external ids (`imdb` unique, partial unique indexes on `tmdb_movie`, `tmdb_tv`, `tvdb`, `mal`, `anilist`, `anidb`), title, year, genres, rating, votes, runtime. Created lazily, only for titles a torrent links to |
-| `torrent_media` | shared | One link per infohash: `media_id`, `season`/`episode` of this torrent, `method`, `confidence`, `matcher_version`, `matched_at` |
-| `enrich_checked` | imdb | Infohashes looked at, by matcher version; `pending_title` = title matching found nothing yet (retried after each dataset import). `PgStore::put_torrent` deletes the row when a new event arrives for the infohash, so links in a later description are picked up |
-| `enrich_due` | imdb | Work queue (D144): infohashes that may have no current check, filled by triggers (new `torrent_infohashes` row; `enrich_checked` DELETE of an existing torrent) and by the matcher-version sync (`meta.enrich_queue_version`), emptied by the enrich transaction. A superset: `enrich::due` re-checks each row against the old rule (current matcher version, not a pending retry before the last import) and drops the stale ones. Pending-title retries are not queued; they come from `enrich_checked_pending` (at least a quarter of each batch while any are due) |
-| `enrich_id_pairs` | imdb | (kind, value, infohash) → IMDb id: the non-IMDb ids each IMDb-linked torrent carries, to tell agreed pairs from template links (§1 ownership rules) |
-| `imdb_titles`, `imdb_names`, `imdb_episodes` | imdb | The dataset, UNLOGGED (rebuilt from files, no WAL). `imdb_names` = normalised primary/original titles (+ akas) with a btree and a trigram index; `imdb_episodes` packs ~9.7M episodes into 168k rows (`tconst >> 8` → 9-byte records) |
-| `imdb_datasets` | imdb | `Last-Modified`, size and row count of each imported file |
+docs/SCHEMA.md has the columns.
+
+| Table | What |
+|---|---|
+| `media` | One identified title: `kind` (`movie`/`series`/`anime`), external ids (each unique), title, year, genres, rating, votes, runtime. Made only for titles a torrent links to |
+| `torrent_media` | One link per torrent: `media_id`, `season`/`episode` of this torrent, `method`, `confidence`, `matcher_version`, `matched_at`. Matcher versions from 1000 up are the anime matcher's |
+| `enrich_retry` | Torrents a matcher must look at **again**: a title that was not found, or a torrent that got another listing, its info dict or another category. `matcher` 1 is this one, 2 anime |
+| `jobs` | How far each matcher has followed the new torrents (`enrich.imdb`, `enrich.anime`) |
+| `enrich_id_pairs` | (kind, value, torrent) → IMDb id: the non-IMDb ids each IMDb-linked torrent carries, to tell agreed pairs from template links (ownership rules below) |
+| `imdb_titles`, `imdb_names`, `imdb_episodes` | The dataset, private. `imdb_names` has the normalised primary and original titles (+ akas) with a btree and a trigram index; `imdb_episodes` packs ~9.7M episodes into 168k rows (`id >> 8` → 9-byte records). Ordinary logged tables: a crash of Postgres does not empty them |
+| `imdb_datasets` | `Last-Modified`, size and row count of each imported file |
+
+IMDb ids are numbers here (`tt0133093` is 133093), from 1 to 2,147,483,647. Ids outside that range, of
+any site, are treated as absent: they occur in real events.
 
 `method` values: `itag`, `desc_link`, `offline_title`, `api_search`, `manual`.
 
 ### Ownership rules (all enrichers)
 - `manual` is never overwritten or deleted.
-- Non-anime torrents: this enricher replaces or deletes its own methods (`itag`, `desc_link`,
-  `offline_title`). Another enricher's link (`api_search`) is replaced only by an equally or more
-  confident one, and never deleted.
-- Anime torrents (category `anime`): only strong IDs are written here, and only when their
-  confidence is ≥ the existing link's; nothing is deleted. Title matching is D41's.
+- This matcher replaces and removes the links it wrote itself. A link of another one is replaced only by
+  one at least as confident.
+- Links of the anime matcher are never removed here, and never replaced by a link to a row of kind
+  `anime`: there the anime matcher decides (D193).
+- An equal link is not written again: every write indexes the torrent again.
+- Anime torrents (category `anime`): only strong IDs are matched here; titles are D41's. When one matcher
+  removes its link from an anime torrent, it asks the other one to look.
 - A strong ID for a title without an IMDb row (TMDB-, MAL-, AniList- or AniDB-only) creates a
   media row with the torrent's parsed title and year; D41/D42 fill the details later.
 - Ids that choose, create or extend a row: `i` tags (deliberate) and each description's *main
   link* (its IMDb link, else its earliest link). A description's other links are only
   *evidence*, because a template link sits next to other films' own IMDb links: YGG's
-  `themoviedb.org/movie/324544` (In the Lost Lands, ~750 production descriptions) under Holy
+  `themoviedb.org/movie/324544` (In the Lost Lands, ~750 descriptions) under Holy
   Ghost releases, and `themoviedb.org/movie/1530875` next to two IMDb ids.
 - Pairs (`enrich_id_pairs`, private): every non-IMDb id of a torrent linked to an IMDb title is
   recorded with that title (the series for an episode id). A pair is *agreed* when the id was
@@ -55,8 +62,8 @@ responses from its own server, and never contacts IMDb or TMDB.
   to through pairs, their torrents are requeued and relinked without it, and it is never adopted
   again. When one of a torrent's ids sits on a row with another
   IMDb id (e.g. set by D42 from TMDB's external ids), the link gets confidence 0.9.
-- Rows of kind `anime` are D41's: a torrent whose MAL/AniList/AniDB id is on such a row links to
-  it as is (nothing is attached to it), whatever its IMDb id. A new IMDb row created for an anime
+- Rows of kind `anime` are D41's. A torrent whose MAL/AniList/AniDB id is on such a row links to it
+  as is (nothing is attached to it), whatever its IMDb id. A new IMDb row created for an anime
   torrent (category `anime`, or an anime id) gets kind `anime`; D41 adopts it.
 - `enrich::imdb::refresh_media` rewrites title/year/genres/rating/votes/runtime of every row with
   an `imdb` id after an import (kind too, unless it is `anime`), except rows of kind `anime` that
@@ -66,7 +73,8 @@ responses from its own server, and never contacts IMDb or TMDB.
 
 ## 2. Pipeline per infohash
 
-All events of the infohash are read, canonical first (highest trust, then earliest).
+All listings of the torrent are read, the shown one first (highest trust, then earliest), and the name
+from its info dict.
 
 1. **Strong IDs, every category** (`core::enrich::ids`), confidence 1.0:
    - `i` tags: `imdb:tt…` (also a full URL in the legacy top-level `imdb` tag), `tmdb:movie:N`,
@@ -107,12 +115,13 @@ All events of the infohash are read, canonical first (highest trust, then earlie
    - Fallbacks when nothing matched exactly and the name has a year: longest word prefix (≥ 2
      words) with exactly one same-type, same-year title (0.55; "Wake Up Dead Man A Knives Out
      Mystery" → "Wake Up Dead Man"), then pg_trgm similarity ≥ 0.6 with type and exact year
-     (≤ 0.55).
+     (≤ 0.55). This lookup takes up to 20 names per statement and keeps Postgres from reading the whole
+     title table for it (D195).
 3. **Anime** without a strong ID is left to D41. Other categories without a strong ID are not
    matched (book/audio/software names produce false film hits).
 
-`MATCHER_VERSION` (`core::enrich::imdb_match`) is stored per link and per check; bumping it makes
-the loop recheck every non-manual link.
+`MATCHER_VERSION` (`core::enrich::imdb_match`) is stored with each link. A new version sends the
+follower back to the first torrent, so every link but the manual ones is checked again.
 
 ### Display threshold
 Links below `MIN_DISPLAY_CONFIDENCE` = **0.5** are stored (rematching and debugging use them) but
@@ -128,25 +137,27 @@ above 0.5 about 97–98%.
 |---|---|
 | Files | `title.basics` 229 MB, `title.episode` 55 MB, `title.ratings` 8.7 MB (+ `title.akas` 519 MB with `MAGNETAR_IMDB_AKAS=true`), from `https://datasets.imdbws.com/` |
 | Download | `If-Modified-Since` from the stored `Last-Modified` (sidecar `<file>.last-modified`, else the file mtime); an unchanged file is one 304. A failed download keeps the local copy |
-| Import | ratings into memory, then title.basics streamed (gzip → TSV → COPY) into `imdb_*_new` through two concurrent COPYs (titles, names), then episodes (and akas); indexes built on the staging tables, one transaction swaps them in. Readers never see a mix. An advisory lock keeps two processes from importing at once (held on the import's own
-connection, closed if the import is cancelled); the import uses at most 2 of the server's 5 pool
-connections (the lock connection + one more while the names COPY runs, akas included); fewer than 500,000 titles is refused (truncated file) |
+| Import | ratings into memory, then title.basics streamed (gzip → TSV → COPY) into `imdb_*_new`, then episodes (and akas); indexes built there; one transaction swaps the names in. Readers never see a mix. It uses connections of its own, not the server's pools, and an advisory lock keeps two imports apart. Fewer than 500,000 titles is refused (truncated file) |
 | Kept | movie, tvMovie, video, tvSeries, tvMiniSeries, tvSpecial, non-adult: 1,563,990 titles, 1,776,289 names, 9,692,697 episodes |
-| Refresh | `MAGNETAR_IMDB_REFRESH_HOURS` (168). Re-import only when a file changed, the akas setting changed, or the UNLOGGED tables are empty (crash) |
-| Loop (`serve`) | drain what is due in batches of 200 → refresh check → sleep 60 s. New torrents are linked within about a minute; a fresh install links strong IDs before the first download finishes, title matches right after the import |
-| CLI | `magnetar-server enrich [--reimport] [--rematch]`: refresh, drain everything due, print a JSON report with coverage per category and method |
+| Refresh | `MAGNETAR_IMDB_REFRESH_HOURS` (168) after the last import; at once when the tables are empty; 1 h after a failure. Imports only when a file changed, the akas setting changed or the tables are empty |
+| Loop (`serve`) | refresh check → what is due, in batches of 200 → sleep 60 s when there is nothing to do. **Nothing is matched before the first import**, not even strong IDs (D192): the torrents wait, and links that exist stay |
+| New torrents | the follower `enrich.imdb` takes them in order of arrival, 2 minutes after they were stored |
+| No title found | looked at again after 7, 14, 28, 56 and 112 days: six looks in all. A new dataset does not shorten that. Retries get at least a quarter of each batch |
+| CLI | `magnetar-server enrich [--reimport] [--rematch]`: refresh, drain everything due, print a JSON report with coverage per category and method. `--reimport` imports even when nothing changed, `--rematch` looks at every torrent again |
 
-With `MAGNETAR_IMDB=false` nothing is downloaded; strong IDs are still linked (media rows from
+With `MAGNETAR_IMDB=false` nothing is downloaded; strong IDs are linked at once (media rows from
 torrent titles).
 
 ---
 
-## 4. Measurements (2026-10-25, laptop, Postgres 18 in docker)
+## 4. Measurements (2026-10-25, a laptop, Postgres 18 in Docker)
+
+Measured on the older schema and matching loop. The matching rules have not changed since, so the
+accuracy holds; times and sizes may differ (**UNVERIFIED** on the new schema).
 
 Scripts: `crates/server/examples/imdb_eval.rs` (accuracy) and `magnetar-server enrich`
-(import + backfill). Ground truth came from read-only SELECTs on the production database; the
-test databases held the datasets and a copy of the production `torrents` table, nothing was
-written to production.
+(import + backfill). Ground truth came from read-only SELECTs on a real index; the test databases
+held the datasets and a copy of its torrents.
 
 ### 4.1 Title matching accuracy (title path only, strong IDs ignored)
 "Correct" also counts a hit on the series of a tagged episode, as in the research script.
@@ -189,7 +200,7 @@ and 3 more minutes per import, so they stay opt-in. The pg_trgm fallback adds 0.
 Peak memory of the import: ratings map (1.7M entries) + kept-title map (1.6M) + episode buckets
 (~90 MB), freed after the import.
 
-### 4.3 Full backfill on a copy of production (366,687 events, 368,283 infohashes)
+### 4.3 Full backfill on a copy of a real index (366,687 events, 368,283 infohashes)
 
 `magnetar-server enrich` on an empty `torrent_media`, datasets already imported: **20.5 min**
 (1,228 s; 621 s of it in the prefix/pg_trgm fallbacks for the ~14,000 unmatched video names,

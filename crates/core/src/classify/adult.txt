@@ -246,3 +246,39 @@ cjkweak 白嫩
 cjkweak 制服
 cjkweak 玉足
 cjkweak 母狗
+# Sites, boards and studios that only post adult releases: their name in a title or a file name
+# (D196: checked on the catalogue against the other signals and by eye).
+strong sis001
+strong 3xplanet
+strong hhd800 com
+strong 489155 com
+strong 4k688 com
+strong madoubt com
+strong kss55 cc
+strong hjd2048 com
+strong sex8 cc
+strong 44x me
+strong 7sht me
+strong 22sht me
+strong 168x me
+strong thz la
+strong thzu cc
+strong 98t la
+strong 98t tv
+strong t66y com
+strong h0930
+strong c0930
+strong h4610
+strong caribpr
+strong heydouga
+weak sexinsex
+weak 18p2p
+cjk 第一會所
+cjk 第一会所
+cjk 麻豆传媒
+cjk 麻豆傳媒
+cjk 香蕉视频传媒
+cjk av番号
+cjk av女優
+cjk 有碼
+cjkweak 有码

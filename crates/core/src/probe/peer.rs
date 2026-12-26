@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::io::{AsyncReadExt, BufReader};
+use tokio::net::tcp::OwnedReadHalf;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::msg::{Block, MAX_FRAME, MsgError, PeerMsg, ProbeMsg};
 use super::serve::ServeMsg;
-use crate::metainfo::{PeerConn, PeerState, wire};
+use crate::metainfo::{ConnPlace, PeerConn, PeerState, WriteHalf, wire};
 
 /// Bytes of messages a probe skips per peer (unknown ids, extensions, keep-alives).
 const DISCARD: u64 = 1024 * 1024;
@@ -43,7 +43,7 @@ impl Drop for ReaderGuard {
 
 /// The write half of a probe connection: only whitelisted messages go out.
 pub(crate) struct Out {
-    wr: OwnedWriteHalf,
+    wr: WriteHalf,
     bytes_out: Arc<AtomicU64>,
 }
 
@@ -151,7 +151,7 @@ pub(crate) struct Peer {
     pub(crate) fast: bool,
     pub(crate) out: Out,
     _reader: ReaderGuard,
-    _permit: OwnedSemaphorePermit,
+    _place: ConnPlace,
     pub(crate) ut_metadata: Option<u8>,
     /// The peer advertised `ut_pex` (BEP 11): a message may come (D143).
     pub(crate) ut_pex: bool,
@@ -200,7 +200,7 @@ impl Peer {
             state,
             rd,
             wr,
-            _permit,
+            place,
             ..
         } = conn;
         let (avail, dead) = match avail_from(&state, pieces) {
@@ -214,7 +214,7 @@ impl Peer {
             fast,
             out: Out { wr, bytes_out },
             _reader: ReaderGuard(reader),
-            _permit,
+            _place: place,
             ut_metadata: ext.ut_metadata,
             ut_pex: ext.ut_pex.is_some(),
             pex_msgs: 0,

@@ -55,6 +55,19 @@ impl PerIp {
         })
     }
 
+    /// How long until [`available`](Self::available) (zero = now).
+    pub fn ready_in(&self, ip: &Ipv4Addr, now: Instant) -> Duration {
+        self.buckets.get(ip).map_or(Duration::ZERO, |(tokens, at)| {
+            let since = now.saturating_duration_since(*at).as_secs_f64();
+            let missing = 1.0 - (tokens + since * self.rate);
+            if missing <= 0.0 {
+                return Duration::ZERO;
+            }
+            // Never rounded to a time at which the token is still missing.
+            Duration::from_secs_f64(missing / self.rate) + Duration::from_micros(1)
+        })
+    }
+
     /// Take one token for `ip` if available.
     pub fn try_take(&mut self, ip: Ipv4Addr, now: Instant) -> bool {
         if !self.buckets.contains_key(&ip) && self.buckets.len() >= self.cap {
@@ -175,7 +188,7 @@ impl Brake {
             .fold((0u64, 0u64), |(s, a), (x, y)| {
                 (s + u64::from(*x), a + u64::from(*y))
             });
-        (s > 0 && n > 0).then(|| (a as f64 / s as f64, s as f64 / n as f64))
+        (s > 0 && n > 0).then_some((a as f64 / s as f64, s as f64 / n as f64))
     }
 
     /// Close the current second (called once per second). Returns true when the brake engages.
@@ -236,42 +249,16 @@ impl IpLimits {
         self.shard(ip).available(ip, now)
     }
 
+    pub fn ready_in(&self, ip: &Ipv4Addr, now: Instant) -> Duration {
+        self.shard(ip).ready_in(ip, now)
+    }
+
     pub fn len(&self) -> usize {
         self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-/// A GCRA schedule: `reserve` hands out instants `1/rate` apart, waiters served in order. Used by
-/// the metadata fetcher's TCP connection rate; KRPC queries use [`Pacer`] (D106), because a
-/// reserved instant whose caller is cancelled is lost.
-#[derive(Debug)]
-pub struct Pace {
-    interval: Duration,
-    next: Instant,
-}
-
-impl Pace {
-    pub fn new(qps: u32, now: Instant) -> Self {
-        Self {
-            interval: Duration::from_secs_f64(1.0 / f64::from(qps.max(1))),
-            next: now,
-        }
-    }
-
-    /// The instant the caller may send at; twice as far apart while `braked`.
-    pub fn reserve(&mut self, now: Instant, braked: bool) -> Instant {
-        self.reserve_slowed(now, if braked { 2 } else { 1 })
-    }
-
-    /// The instant the caller may send at, `divisor` times as far apart (a brake level, D109).
-    pub fn reserve_slowed(&mut self, now: Instant, divisor: u32) -> Instant {
-        let at = self.next.max(now);
-        self.next = at + self.interval * divisor.max(1);
-        at
     }
 }
 
@@ -301,7 +288,8 @@ pub fn brake_divisor(braked: bool, level: u8) -> u32 {
 /// unused at a time, so an idle pacer does not bank a burst.
 ///
 /// One pacer can be shared by every DHT sender of the process (the crawler's engine and the
-/// seed checker's walks, D109): `MAGNETAR_DHT_QPS` is then the total the router sees.
+/// seed checker's walks, D109): `MAGNETAR_DHT_QPS` is then the total the router sees. The metadata
+/// fetcher has one of its own for TCP attempts, refilled by the attempt whose turn is next.
 #[derive(Debug)]
 pub struct Pacer {
     sem: tokio::sync::Semaphore,
@@ -443,9 +431,105 @@ impl crate::liveness::dht::WalkPacer for Pacer {
     }
 }
 
+/// A sender's own rate inside a shared [`Pacer`]: at most `qps` of it, and a turn there for each.
+#[derive(Debug)]
+pub struct SubPacer {
+    whole: std::sync::Arc<Pacer>,
+    rate: f64,
+    /// When the next turn at `rate` is due.
+    next: std::sync::Mutex<Instant>,
+}
+
+/// A turn at the sub-rate; given back when the wait is dropped before the send.
+struct SubTurn<'a> {
+    of: &'a SubPacer,
+    used: bool,
+}
+
+impl Drop for SubTurn<'_> {
+    fn drop(&mut self) {
+        if !self.used {
+            let mut next = self.of.next.lock().unwrap();
+            *next = next.checked_sub(self.of.interval()).unwrap_or(*next);
+        }
+    }
+}
+
+impl SubPacer {
+    pub fn new(whole: std::sync::Arc<Pacer>, qps: u32, now: Instant) -> Self {
+        Self {
+            whole,
+            rate: f64::from(qps.max(1)),
+            next: std::sync::Mutex::new(now),
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.rate)
+    }
+
+    pub async fn acquire(&self) {
+        let at = {
+            let mut next = self.next.lock().unwrap();
+            let at = (*next).max(Instant::now());
+            *next = at + self.interval();
+            at
+        };
+        let mut turn = SubTurn {
+            of: self,
+            used: false,
+        };
+        tokio::time::sleep_until(at).await;
+        self.whole.acquire().await;
+        turn.used = true;
+    }
+}
+
+impl crate::liveness::dht::WalkPacer for SubPacer {
+    fn acquire(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(SubPacer::acquire(self))
+    }
+
+    fn rate(&self) -> Option<f64> {
+        Some(self.rate.min(self.whole.effective_rate()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The seed checker's walks get their own rate of the shared one, no more, whatever is free;
+    /// a wait that is dropped costs no turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_sub_rate_stays_within_the_shared_one() {
+        use crate::liveness::dht::WalkPacer;
+        let whole = std::sync::Arc::new(Pacer::new(200, Instant::now()));
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let run = whole.clone();
+        tokio::spawn(async move { run.run(rx).await });
+        let sub = SubPacer::new(whole.clone(), 20, Instant::now());
+        assert_eq!(WalkPacer::rate(&sub), Some(20.0));
+        let t = Instant::now();
+        for _ in 0..100 {
+            let short = Duration::from_millis(1);
+            let _ = tokio::time::timeout(short, sub.acquire()).await;
+        }
+        for _ in 0..200 {
+            sub.acquire().await;
+        }
+        let secs = t.elapsed().as_secs_f64();
+        assert!((9.0..=11.5).contains(&secs), "{secs}");
+        // Slower than its own rate: the shared one decides.
+        whole.set_level(MAX_BRAKE_LEVEL);
+        let sub = SubPacer::new(whole.clone(), 100, Instant::now());
+        assert_eq!(WalkPacer::rate(&sub), Some(25.0));
+        let t = Instant::now();
+        for _ in 0..100 {
+            sub.acquire().await;
+        }
+        assert!(t.elapsed() >= Duration::from_millis(3900));
+    }
 
     #[test]
     fn brake_levels_divide_the_rate() {
@@ -477,14 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn pace_slowed_spaces_by_the_divisor() {
-        let t = Instant::now();
-        let mut p = Pace::new(100, t);
-        assert_eq!(p.reserve_slowed(t, 4), t);
-        assert_eq!(p.reserve_slowed(t, 1), t + Duration::from_millis(40));
-    }
-
-    #[test]
     fn per_ip_burst_two_then_one_per_second() {
         let mut l = PerIp::new(1.0, 2.0, 4);
         let ip = Ipv4Addr::new(1, 2, 3, 4);
@@ -501,6 +577,20 @@ mod tests {
     }
 
     #[test]
+    fn per_ip_tells_when_the_next_token_comes() {
+        let now = Instant::now();
+        let mut p = PerIp::new(1.0, 2.0, 10);
+        let ip = Ipv4Addr::new(9, 9, 9, 9);
+        assert_eq!(p.ready_in(&ip, now), Duration::ZERO);
+        assert!(p.try_take(ip, now) && p.try_take(ip, now));
+        let at = now + Duration::from_millis(300);
+        let wait = p.ready_in(&ip, at);
+        assert!(wait >= Duration::from_millis(700) && wait < Duration::from_millis(701));
+        assert!(!p.available(&ip, at + wait - Duration::from_millis(1)));
+        assert!(p.try_take(ip, at + wait), "nothing left to wait for");
+    }
+
+    #[test]
     fn per_ip_map_is_capped() {
         let mut l = PerIp::new(1.0, 2.0, 3);
         let t = Instant::now();
@@ -513,21 +603,6 @@ mod tests {
         // Once the old buckets have refilled they are forgotten.
         assert!(l.try_take(Ipv4Addr::new(9, 0, 0, 9), t + Duration::from_secs(3)));
         assert_eq!(l.len(), 1);
-    }
-
-    #[test]
-    fn pace_spaces_reservations() {
-        let t = Instant::now();
-        let mut p = Pace::new(100, t);
-        let a = p.reserve(t, false);
-        let b = p.reserve(t, false);
-        let c = p.reserve(t, true);
-        let d = p.reserve(t, false);
-        assert_eq!(a, t);
-        assert_eq!(b - a, Duration::from_millis(10));
-        assert_eq!(d - c, Duration::from_millis(20));
-        let later = t + Duration::from_secs(5);
-        assert_eq!(p.reserve(later, false), later);
     }
 
     #[test]

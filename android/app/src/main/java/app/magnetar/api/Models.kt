@@ -2,8 +2,14 @@ package app.magnetar.api
 
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 /*
  * Mirrors of the server's JSON (magnetar_core::{api, model, query}; docs/API.md). Field names
@@ -80,12 +86,33 @@ enum class MediaKind {
     @SerialName("anime") ANIME,
 }
 
-/** Where an infohash is known from (D51). Older servers send none (= Nostr). */
-@Serializable
+/**
+ * Where an infohash is known from (D51). Older servers send none (= Nostr). A value this app
+ * does not know is a source added by a newer server (D152): [OTHER], never Nostr, so it gets no
+ * trust badge and no publisher card.
+ */
+@Serializable(with = OriginSerializer::class)
 enum class Origin {
-    @SerialName("nostr") NOSTR,
-    @SerialName("dht") DHT,
-    @SerialName("both") BOTH,
+    NOSTR,
+    DHT,
+    BOTH,
+    OTHER;
+
+    /** A Nostr publisher exists: trust score and publisher card apply. */
+    val hasPublisher: Boolean get() = this == NOSTR || this == BOTH
+}
+
+object OriginSerializer : KSerializer<Origin> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("Origin", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): Origin = when (decoder.decodeString()) {
+        "nostr" -> Origin.NOSTR
+        "dht" -> Origin.DHT
+        "both" -> Origin.BOTH
+        else -> Origin.OTHER
+    }
+
+    override fun serialize(encoder: Encoder, value: Origin) = encoder.encodeString(value.name.lowercase())
 }
 
 @Serializable
@@ -165,6 +192,9 @@ data class SearchQuery(
     companion object {
         const val DEFAULT_LIMIT = 50
         const val MAX_LIMIT = 200
+
+        /** `magnetar_core::query::MAX_OFFSET`: the server refuses a larger offset (D110). */
+        const val MAX_OFFSET = 10_000
     }
 }
 
@@ -239,6 +269,8 @@ data class SearchPage(
     val source: String = "",
     /** `total` is a lower bound ("1,000+", D43). */
     @SerialName("total_is_lower_bound") val totalIsLowerBound: Boolean = false,
+    /** The server's search index is still being built: torrents are missing. */
+    val partial: Boolean = false,
 )
 
 /** A saved search stored on the server (D77). `id` 0 = create. */
@@ -355,7 +387,10 @@ data class EventRef(
     val trust: Int = 0,
 )
 
-/** A seed check's answer (D17/D45); `source` is `udp`, `http`, `dht`, `dht_values` or `none`. */
+/**
+ * A seed check's answer (D17/D45); `source` is `udp`, `http`, `dht`, `dht_values` or `none`. With
+ * `discovery` it is no check: [dhtPeersEst] peers were known when the metadata was fetched.
+ */
 @Serializable
 data class Liveness(
     val infohash: String = "",
@@ -449,7 +484,10 @@ data class TorrentDetail(
     val liveness: Liveness? = null,
     val trust: TrustScore = TrustScore(),
     val events: List<EventRef> = emptyList(),
+    /** The newest 500 at most, oldest first. */
     val comments: List<Comment> = emptyList(),
+    /** All comments of the torrent; null from an older server, which sends every one. */
+    @SerialName("comments_total") val commentsTotal: Long? = null,
     val media: MediaInfo? = null,
     val dht: DhtInfo? = null,
     /** Header-probe results (D117, D121); null when never probed or from an older server. */

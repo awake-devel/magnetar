@@ -5,8 +5,12 @@
 
 pub mod client;
 pub mod crawl;
+pub mod dns_probe;
 pub mod governor;
+pub mod link;
+pub mod restart;
 pub mod seeds;
+pub mod spare;
 pub mod state;
 
 use std::path::PathBuf;
@@ -14,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use magnetar_core::api::WorkerNetState;
 use magnetar_core::dht::EngineConfig;
 use magnetar_core::liveness::LivenessConfig;
 use serde::Serialize;
@@ -26,6 +31,7 @@ use crate::dht::DhtOptions;
 use crate::fleet::proto::*;
 use client::{Client, ClientError};
 use governor::{Governor, Limits};
+use link::Ask;
 use seeds::{SeedCounters, SeedReport};
 
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
@@ -57,6 +63,8 @@ pub struct WorkerOptions {
     pub pacer: Option<Arc<magnetar_core::dht::limiter::Pacer>>,
     /// Router health probe targets (`MAGNETAR_DHT_PROBE`, D109). Not the header probes.
     pub health_targets: Vec<std::net::SocketAddr>,
+    /// DNS resolvers the packet-loss probe asks (`MAGNETAR_DNS_PROBE`). Empty = off.
+    pub dns_targets: Vec<std::net::SocketAddr>,
     /// Header probes (D117, `MAGNETAR_PROBE`): None = off. They follow the crawler's
     /// metadata fetches, so they need `MAGNETAR_DHT` too.
     pub probe: Option<magnetar_core::probe::ProbeConfig>,
@@ -65,6 +73,8 @@ pub struct WorkerOptions {
     pub discover: bool,
     /// `MAGNETAR_PROBE_BACKFILL` (D118): lease indexed torrents and probe them. Needs `probe`.
     pub backfill: bool,
+    /// What it may cost its line (`MAGNETAR_LINE`). None = no limit (as `direct`).
+    pub line: Option<magnetar_core::linebudget::Limits>,
 }
 
 /// The header-probe settings of a worker (D117): None unless `MAGNETAR_PROBE=true`.
@@ -79,6 +89,7 @@ pub fn probe_config(cfg: &Config) -> Option<magnetar_core::probe::ProbeConfig> {
         whole_piece_max: cfg.probe_whole_piece_max.min(max_bytes),
         max_bytes,
         peers: cfg.probe_peers as usize,
+        connect_attempts: cfg.probe_connect_attempts as usize,
         parallel: cfg.probe_parallel as usize,
         per_min: cfg.probe_per_min,
         ..magnetar_core::probe::ProbeConfig::default()
@@ -86,7 +97,12 @@ pub fn probe_config(cfg: &Config) -> Option<magnetar_core::probe::ProbeConfig> {
 }
 
 impl WorkerOptions {
-    pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+    pub fn from_config(asked: &Config) -> anyhow::Result<Self> {
+        let cfg = &crate::line::resolve(asked);
+        // First: what follows may refuse the settings.
+        crate::line::log_no_crawl(asked);
+        let line = crate::line::limits(asked, cfg)?;
+        crate::line::log(asked, cfg, line);
         let server = cfg
             .worker_server
             .clone()
@@ -116,13 +132,24 @@ impl WorkerOptions {
             }
             o
         });
-        let liveness = cfg
+        let mut liveness = cfg
             .worker_liveness
             .then(|| crate::liveness::liveness_config(cfg, pacer.clone()));
-        anyhow::ensure!(
-            liveness.is_some() || dht.is_some(),
-            "worker: nothing to do (MAGNETAR_WORKER_LIVENESS=false and MAGNETAR_DHT=off)"
-        );
+        if let (Some(l), Some(p), true) = (&mut liveness, &pacer, dht.is_some()) {
+            // The walks keep to their own rate inside the crawler's.
+            let qps = cfg.liveness_dht_qps;
+            let sub = magnetar_core::dht::limiter::SubPacer::new(p.clone(), qps, Instant::now());
+            l.dht_pacer = Some(Arc::new(sub));
+        }
+        if liveness.is_none() && dht.is_none() {
+            // No restart can change that.
+            return Err(Fatal(format!(
+                "worker: nothing to do (MAGNETAR_WORKER_LIVENESS=false, and MAGNETAR_DHT=off or \
+                 no line to crawl from: MAGNETAR_LINE is {})",
+                asked.line.as_str()
+            ))
+            .into());
+        }
         let probe = probe_config(cfg);
         if probe.is_some() && dht.is_none() {
             tracing::warn!(
@@ -157,6 +184,7 @@ impl WorkerOptions {
             limits: Limits {
                 min_free_mb: cfg.worker_min_free_mb,
                 rss_max_mb: cfg.worker_rss_max_mb,
+                conntrack_ceiling: cfg.conntrack_ceiling,
             },
             upload_buffer: (cfg.worker_upload_buffer_mb as usize) << 20,
             heartbeat_every: HEARTBEAT_EVERY,
@@ -170,9 +198,11 @@ impl WorkerOptions {
             }),
             pacer,
             health_targets: crate::dht::health::parse_targets(&cfg.dht_probe),
+            dns_targets: crate::dht::health::parse_targets(&cfg.dns_probe),
             probe,
             discover: cfg.dht_discover,
             backfill,
+            line,
         })
     }
 }
@@ -240,6 +270,8 @@ pub struct WorkerReport {
     pub rss_peak_mb: Option<f64>,
     pub rss_mb: Option<f64>,
     pub cpu_seconds: Option<f64>,
+    /// What it cost its line, and the pauses.
+    pub net: Option<WorkerNetState>,
     /// Set when the worker stopped on a fatal error.
     pub error: Option<String>,
 }
@@ -320,6 +352,20 @@ pub async fn run(
     let started = Instant::now();
     state::ensure_dir(&opts.state_dir)
         .with_context(|| format!("worker state dir {}", opts.state_dir.display()))?;
+    // Before anything is sent: the limits, and what the run before leaves of its window.
+    let ledger = magnetar_core::netledger::global();
+    let (keeper, left) = restart::Keeper::open(&opts.state_dir, ledger);
+    if opts.line.is_some() {
+        ledger.set_limits(opts.line);
+        ledger.hold_for(left.wait);
+        if !left.wait.is_zero() {
+            tracing::info!(
+                "worker: no DHT queries, fetches, probes or seed checks for {} s: the router still \
+                 remembers the addresses that this worker contacted before it was restarted",
+                left.wait.as_secs()
+            );
+        }
+    }
     let client = Client::new(&opts.server, &opts.token)?;
     let (abort, int_rx) = Abort::new();
     {
@@ -378,19 +424,40 @@ pub async fn run(
     // One router health probe for the process (D109): the crawl attaches to it while it runs.
     let health = opts.pacer.clone().map(|p| {
         let hub = crate::dht::health::HealthHub::new(Some(p));
+        // (Without a probe nothing would ever lower it.)
+        if left.level > 0 && !opts.health_targets.is_empty() {
+            tracing::info!(
+                "worker: the router was slow before the restart: brake level {} again (1/{} of the \
+                 rate)",
+                left.level,
+                1u32 << left.level
+            );
+            hub.resume(left.level);
+        }
         tokio::spawn(crate::dht::health::health_loop(
             opts.health_targets.clone(),
             hub.clone(),
+            crate::dht::health::ProbeWhen::Always,
             int_rx.clone(),
         ));
         hub
     });
 
+    let keep_task = tokio::spawn(keeper.clone().run(health.clone()));
+
     let governor = Arc::new(Governor::default());
+    // Before anything starts: a table already over the ceiling gets no first lease either.
+    governor.update(opts.limits, governor::read(), Instant::now());
     let gov_task = tokio::spawn(governor::run(governor.clone(), opts.limits, int_rx.clone()));
+    // Before anything that crawls: it holds new work until it knows the line's own loss.
+    dns_probe::start(opts.dns_targets.clone(), governor.clone(), int_rx.clone());
 
     let seed_counters = Arc::new(SeedCounters::default());
-    let seed_task = opts.liveness.clone().map(|cfg| {
+    let seed_task = opts.liveness.clone().map(|mut cfg| {
+        // Long enough for the first walks' addresses to leave the window (300 s), and well within
+        // the lease (900 s by default).
+        let lease_time = Duration::from_secs(welcome.lease_secs);
+        cfg.dht_room_wait = lease_time / 2;
         let batch = opts.liveness_batch.min(welcome.max_lease.max(1));
         let (client, gov, c, rx, abort) = (
             client.clone(),
@@ -400,13 +467,14 @@ pub async fn run(
             abort.clone(),
         );
         tokio::spawn(async move {
-            if let Err(e) = seeds::run(client, cfg, batch, gov, c, rx).await {
+            if let Err(e) = seeds::run(client, cfg, batch, lease_time, gov, c, rx).await {
                 abort.fatal(&e);
             }
         })
     });
 
-    let crawl = match opts.dht.clone() {
+    // Polled with the heartbeats: it may wait for the names of the bootstrap nodes for long.
+    let mut starting = match opts.dht.clone() {
         Some(mut d) => {
             d.health = health.clone();
             // D105: the worker's own geo database (downloaded into its state dir), loaded in
@@ -450,32 +518,27 @@ pub async fn run(
                 state_dir: opts.state_dir.clone(),
                 upload_buffer: opts.upload_buffer,
                 max_results: welcome.max_results as usize,
+                max_triage: welcome.max_triage,
+                link_grace: opts.heartbeat_every / 3,
                 probe: opts.probe.clone(),
                 discover: opts.discover,
                 backfill: opts.backfill && opts.probe.is_some(),
                 lease_secs: welcome.lease_secs,
             };
-            match crawl::start(
+            Some(Box::pin(crawl::start(
                 setup,
                 client.clone(),
                 governor.clone(),
                 abort.clone(),
                 int_rx.clone(),
                 engine_tweak,
-            )
-            .await
-            {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    abort.stop();
-                    return Err(e);
-                }
-            }
+            )))
         }
         None => None,
     };
 
     // Heartbeats until the stop.
+    let mut crawl = None;
     let mut heartbeats = 0u64;
     let mut heartbeat_errors = 0u64;
     let mut need_hello = false;
@@ -485,8 +548,23 @@ pub async fn run(
     let mut last_tick = Instant::now();
     loop {
         tokio::select! {
-            _ = tick.tick() => {}
+            biased;
             _ = stop_requested(&mut stop_rx) => break,
+            r = async { starting.as_mut().expect("polled while it is there").await },
+                if starting.is_some() =>
+            {
+                starting = None;
+                match r {
+                    Ok(c) => crawl = Some(c),
+                    Err(e) => {
+                        abort.stop();
+                        keeper.save(restart::level_of(&health), true);
+                        return Err(e);
+                    }
+                }
+                continue;
+            }
+            _ = tick.tick() => {}
         }
         if governor.pressure() {
             pressure_ms += last_tick.elapsed().as_millis() as u64;
@@ -497,20 +575,31 @@ pub async fn run(
             uptime_secs: started.elapsed().as_secs(),
             rss_mb: g.rss_mb,
             mem_available_mb: g.mem_available_mb,
-            pressure: governor.pressure() || governor.conntrack_full(),
+            pressure: governor.slowed(),
             dht: crawl.as_ref().and_then(|(c, _)| c.state()),
+            net: Some(governor.net_state()),
         };
+        if let Some((c, _)) = &crawl {
+            c.link.asking(Ask::Heartbeat, Instant::now());
+        }
         match client.post::<_, HeartbeatAnswer>(HEARTBEAT, &hb).await {
             Ok(a) => {
                 heartbeats += 1;
+                if let Some((c, _)) = &crawl {
+                    c.link.answered(Ask::Heartbeat);
+                }
                 state::touch_heartbeat(&opts.state_dir);
                 // A restarted server forgets who we are (D146): it says so, and a failed
                 // heartbeat means it may have restarted; hello until one gets through.
                 need_hello |= a.hello_needed;
                 if need_hello {
                     match client.post::<_, HelloResponse>(HELLO, &hello).await {
-                        Ok(_) => {
+                        Ok(w) => {
                             need_hello = false;
+                            // Perhaps another version now, with another limit.
+                            if let Some((c, _)) = &crawl {
+                                c.set_max_triage(w.max_triage);
+                            }
                             tracing::info!("worker: said hello again to the server");
                         }
                         Err(e) if e.is_fatal() => {
@@ -541,6 +630,9 @@ pub async fn run(
         let _ = tokio::time::timeout(Duration::from_secs(30), t).await;
     }
     gov_task.abort();
+    keep_task.abort();
+    let _ = keep_task.await;
+    keeper.save(restart::level_of(&health), true);
     let report = WorkerReport {
         name: welcome.name,
         server_version: welcome.server_version,
@@ -553,6 +645,7 @@ pub async fn run(
         rss_peak_mb: proc_status_kb("VmHWM:").map(|k| k / 1024.0),
         rss_mb: proc_status_kb("VmRSS:").map(|k| k / 1024.0),
         cpu_seconds: proc_cpu_seconds(),
+        net: Some(governor.net_state()),
         error: abort.error(),
     };
     Ok(report)
@@ -561,6 +654,10 @@ pub async fn run(
 /// `magnetar-server worker [--seconds N]`: run, print the JSON report, fail on a fatal error.
 pub async fn run_from_config(cfg: &Config, seconds: Option<u64>) -> anyhow::Result<()> {
     let opts = WorkerOptions::from_config(cfg)?;
+    let cfg = &crate::line::resolve(cfg);
+    // The worker's trackers, DB-IP and other first-party calls share one destination budget
+    // (D150), the part its line keeps for them.
+    let budget = crate::netbudget::install(cfg);
     if cfg.dht != DhtMode::Off && opts.dht.is_none() {
         anyhow::bail!("worker: DHT options did not resolve");
     }
@@ -570,10 +667,77 @@ pub async fn run_from_config(cfg: &Config, seconds: Option<u64>) -> anyhow::Resu
         tracing::info!("worker: stopping");
         let _ = stop_tx.send(true);
     });
+    if let Some(b) = budget {
+        tokio::spawn(crate::netbudget::report_loop(b, stop_rx.clone()));
+    }
     let report = run(opts, stop_rx, seconds.map(Duration::from_secs), |_| {}).await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     if let Some(e) = report.error {
         return Err(Fatal(e).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Cli;
+    use clap::Parser;
+
+    fn options(args: &[&str]) -> anyhow::Result<WorkerOptions> {
+        let mut v = vec![
+            "magnetar-server",
+            "--worker-server=http://127.0.0.1:1",
+            "--worker-token=w1-token-aaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        v.extend(args);
+        v.push("worker");
+        WorkerOptions::from_config(&Cli::try_parse_from(v).unwrap().config)
+    }
+
+    /// What is safe depends on the router, which the worker cannot see: no crawl until somebody
+    /// says what it is. Seed checks still run, within the smallest line's limits.
+    #[test]
+    fn no_crawl_without_a_line() {
+        let o = options(&["--dht=aggressive"]).unwrap();
+        assert!(o.dht.is_none() && o.liveness.is_some());
+        assert_eq!(o.line.unwrap().dests, Some(1024));
+        let e = options(&["--dht=aggressive", "--worker-liveness=false"]).unwrap_err();
+        assert!(e.to_string().contains("MAGNETAR_LINE is unset"), "{e}");
+        assert!(e.downcast_ref::<Fatal>().is_some(), "no restart helps");
+        let o = options(&["--dht=polite", "--line=home"]).unwrap();
+        let d = o.dht.unwrap();
+        assert_eq!((d.qps, d.tcp_rate, d.tcp_max), (10, 3, 50));
+        assert_eq!((d.fetch_concurrency, d.ports.len()), (8, 1));
+        let o = options(&["--dht=aggressive", "--line=direct"]).unwrap();
+        assert!(o.dht.is_some() && o.line.is_none());
+    }
+
+    /// The former defaults, written out in an env file: seed checks go on without a line, and a
+    /// crawl that cannot have them ends with the exit code that stops the restarts.
+    #[test]
+    fn the_former_defaults_do_not_stop_the_seed_checks() {
+        let old = ["--net-dests=1024", "--net-flows=20", "--dht=polite"];
+        let o = options(&old).unwrap();
+        assert!(o.dht.is_none() && o.liveness.is_some());
+        assert_eq!(o.line.unwrap().service_dests, 136);
+        let e = options(&[&old[..], &["--line=home"]].concat()).unwrap_err();
+        assert!(e.downcast_ref::<Fatal>().is_some(), "{e}");
+    }
+
+    /// DHT-UDP-6: with the crawler on, `MAGNETAR_LIVENESS_DHT_QPS` still bounds the walks.
+    #[tokio::test]
+    async fn the_walks_keep_their_own_rate_beside_a_crawl() {
+        let rate = |args: &[&str]| {
+            let o = options(args).unwrap();
+            let whole = o.pacer.unwrap().rate();
+            (whole, o.liveness.unwrap().dht_pacer.unwrap().rate())
+        };
+        let on = ["--dht=polite", "--line=shared"];
+        assert_eq!(rate(&on), (40.0, Some(20.0)));
+        let slow = ["--dht=polite", "--line=shared", "--liveness-dht-qps=5"];
+        assert_eq!(rate(&slow), (40.0, Some(5.0)));
+        assert_eq!(rate(&["--dht=polite", "--line=home"]), (10.0, Some(10.0)));
+        assert_eq!(rate(&[]), (20.0, Some(20.0)));
+    }
 }

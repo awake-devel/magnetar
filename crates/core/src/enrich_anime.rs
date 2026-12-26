@@ -354,7 +354,7 @@ pub fn is_imdb_id(s: &str) -> bool {
     s.len() >= 9
         && s.len() <= 12
         && s.starts_with("tt")
-        && s[2..].bytes().all(|b| b.is_ascii_digit())
+        && crate::enrich::ids::imdb_num(s).is_some()
 }
 
 /// What we could read from a release name.

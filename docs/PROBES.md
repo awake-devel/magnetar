@@ -17,8 +17,9 @@ and shows it in the detail API (`TorrentDetail.probe`, docs/API.md).
 ## 1. Where they run, and where they never run
 
 - **Crawl workers only** (`magnetar-server worker`, docs/WORKERS.md), with `MAGNETAR_PROBE=true`
-  and the DHT crawler on (`MAGNETAR_DHT`). Off by default everywhere.
-- **Never the main server.** `serve`, `dht` and every other command never build a prober; with
+  and the DHT crawler on (`MAGNETAR_DHT` and a line profile, `MAGNETAR_LINE`). Off by default
+  everywhere.
+- **Never the main server.** `serve` and every other command never build a prober; with
   `MAGNETAR_PROBE=true` they log a warning and ignore it. `compose.yml` pins `MAGNETAR_PROBE`
   and `MAGNETAR_PROBE_UPLOAD` to `false`. Test: `probes::tests::only_the_worker_crawler_builds_a_prober`.
 - **Never on a torrent the worker's blocklist stops, or with no blocklist loaded** (the
@@ -30,13 +31,13 @@ and shows it in the detail API (`TorrentDetail.probe`, docs/API.md).
   in the backfill, and neither is `private = 1` in the info dict. For a private torrent the
   peers come from the DHT, against what the BEP 27 flag asks (the user's choice), and with
   `MAGNETAR_PROBE_UPLOAD=true` the worker also serves verified pieces to peers of that private
-  swarm. The DHT row keeps no private flag (`dht_torrents` has no column for it), so the
-  detail does not say a torrent is private.
+  swarm. No private flag is stored, so the detail does not say that a torrent is private.
 - Not while a brake is on (router health probe, answered-share brake, pressure brake) or the
   governor reports memory / conntrack pressure; not on dicts over 2 MiB; not without a free
-  slot (`MAGNETAR_PROBE_PARALLEL`) and a turn of the per-minute pace (`MAGNETAR_PROBE_PER_MIN`,
-  no burst). A torrent that misses its chance is queued for the backfill (§10) at the
-  server's next fill pass, when a worker runs it.
+  slot (`MAGNETAR_PROBE_PARALLEL`) and a turn of the per-minute pace (`MAGNETAR_PROBE_PER_MIN`; after
+  a quiet time up to 4 may start at once); not when the line's budget (`MAGNETAR_LINE`, D161) has
+  no room for the peers it may dial (skip reason `line`). A torrent that misses its chance is queued for the backfill (§10) at the
+  server's next fill pass, when a worker runs it, if its rank is among the best 200,000.
   Every skip is counted by reason in the heartbeat (`skipped`).
 - At worker start with probes on, a warning says that probes connect to peers from this
   machine's address and download file data. There is no VPN detection.
@@ -136,37 +137,40 @@ negative control), `probe::upload_mode_shares_only_verified_pieces_within_caps`.
 drop. The worker process turns core dumps off (`PR_SET_DUMPABLE` 0; `LimitCORE=0` in
 `packaging/magnetar-worker.service`, `ulimits: core: 0` in `docker/compose.worker.yml`). That
 is "not dumped and not stored on purpose", not "never anywhere": socket and reader buffers hold
-copies for a while, and swap is the machine's choice (check1 #1).
+copies for a while, and swap is the machine's choice.
 
 ## 5. Settings
 
 Worker only (docs/CONFIG.md "Header probes"):
 
-| Variable | Default | EEE | RPI |
-|---|---|---|---|
-| `MAGNETAR_PROBE` | `false` | `false` | `false` |
-| `MAGNETAR_PROBE_UPLOAD` | `false` | `false` | `false` |
-| `MAGNETAR_PROBE_WHOLE_PIECE_MAX` | `1048576` | same | same |
-| `MAGNETAR_PROBE_PER_MIN` | `30` | `120` | `12` |
-| `MAGNETAR_PROBE_PARALLEL` | `8` | `32` | `4` |
-| `MAGNETAR_PROBE_PEERS` | `2` | same | same |
-| `MAGNETAR_PROBE_MAX_BYTES` | `8388608` | same | same |
+| Variable | Default | |
+|---|---|---|
+| `MAGNETAR_PROBE` | `false` | probe new finds |
+| `MAGNETAR_PROBE_BACKFILL` | `false` | also probe older torrents (§10) |
+| `MAGNETAR_PROBE_UPLOAD` | `false` | share verified pieces while probing (§4) |
+| `MAGNETAR_PROBE_WHOLE_PIECE_MAX` | `1048576` | largest piece fetched whole, so that its hash can be checked |
+| `MAGNETAR_PROBE_PER_MIN` | `30` | probes started per minute |
+| `MAGNETAR_PROBE_PARALLEL` | `8` | probes at once |
+| `MAGNETAR_PROBE_PEERS` | `2` | live peers per probe |
+| `MAGNETAR_PROBE_CONNECT_ATTEMPTS` | `8` | connections a probe may try beyond the one it was handed (0–1000) |
+| `MAGNETAR_PROBE_MAX_BYTES` | `8388608` | bytes per torrent |
 
-Why these numbers (planner cost simulation on real torrents and the check reports; all rates
-**UNVERIFIED** on real swarms until the eee trial):
+Why these numbers (a cost simulation on real torrents; all rates are **UNVERIFIED** on real
+swarms):
 
 - 1 MiB whole-piece line: 55 % of sampled torrents get verified results; 1.23 MiB per torrent on
   average (policy D′), p99 10.7 MiB; blocks only would be 0.44 MiB.
 - 8 MiB per torrent: blocks p99 3.1 MiB, so it only cuts whole-piece outliers (~1–2 %).
-- Pi 12/min: its router knee is ~3 000 packets/s out (4 500 total) and the crawl already runs
-  at ~⅔ of it; 0.2 probe/s × 1.23 MiB is ~260 packets/s. EEE 120/min ≈ 2.5 MB/s in.
-- Parallel: memory ≤ parallel × max bytes (Pi 32 MiB, under its 200 MB RSS cap).
+- Rate: 30 per minute at 1.23 MiB each is about 0.6 MB/s in. On a small router use less: 12 per
+  minute is about 260 packets/s.
+- Parallel: memory is at most parallel × max bytes. On a machine with little memory use 4.
 - 2 peers: the metadata peer and one for the agreement read or a choke fallback.
 
 Constants (code, `probe::ProbeConfig::default`): 15 s unchoke wait, 10 s stall, 45 s session,
 64 requests in flight, second peer after 3 s, 8 targets, minimum
 confidence 80, agreement slack 15, upload 4 MiB / 256 KiB/s and a 5 s linger, dicts ≤ 2 MiB,
-connection attempts (D142: `connect_attempts` unbounded, so every candidate address is tried until `peers` are alive or the session ends; `connect_parallel` 4 attempts in flight at once, each through the shared fetcher), peer exchange (D143): `pex_per_peer` 200, `pex_msgs_per_peer` 16, `pex_candidates_max` 1024, `pex_total` 400, `ports_per_ip` 3, `pex_wait` 3 s (see §13), sniff caps per file of 10 rounds (6 before D120: an MP4 asks its track skeleton before its
+connection attempts (`connect_parallel` 4 in flight at once, each through the shared fetcher; at most
+`MAGNETAR_PROBE_CONNECT_ATTEMPTS` in all, D159), peer exchange (D143): `pex_per_peer` 200, `pex_msgs_per_peer` 16, `pex_candidates_max` 1024, `pex_total` 400, `ports_per_ip` 3, `pex_wait` 3 s (see §13), sniff caps per file of 10 rounds (6 before D120: an MP4 asks its track skeleton before its
 sample tables, a 2 h film with four tracks takes 9), 16 ranges and 4 MiB (a video payload in whole
 pieces: the torrent's budget less the other targets' first reads).
 
@@ -204,17 +208,19 @@ The server (`server::probes`):
   fit its label (`video` only on `video.*` / `audio.*` labels; `game` only on `game`, `gamedata`,
   `package`, `disc`, `archive`, `exe` and `misc` labels); the worker drops the same values
   before sending;
-- writes it only when the `dht_torrents` row exists and the hash is not blocked (adult rows
-  included, D119), one savepoint per row (D110); a re-probe replaces it only when it is of a
-  newer version or verifies at least as many files;
+- leaves out the entries that do not fit, and stores the rest with status `partial` (D182). The
+  check runs against all files of the dict that came with the report, not only the 5,000 that are
+  stored. A report without one good entry is refused (`probe_refused:<reason>`);
+- writes it only when the torrent has its dict and the hash is not blocked (adult ones included,
+  D119). A new probe replaces the old one only when it is of a newer version or verifies at least
+  as many files;
 - answers `probe_stored` / `probe_rejected` in `DhtAck`. A refused probe never costs its dict.
 
-Tables (migration `20261105000000_probes.sql`):
+Tables (docs/SCHEMA.md):
 
-- `probe_attrs` (one row per torrent, references `dht_torrents`, cascade): version, time,
-  `supplied_by` (the worker), status, files probed / verified, bytes, and a summary of the main
-  payload (largest probed file): kind, platform, title id, container, video codec, height, HDR,
-  bit depth, duration, audio codecs and languages, subtitle languages, flags, and `tags`
+- `probes`, one row per torrent, deleted with it: version, time, `supplied_by` (the worker), status
+  `ok` or `partial`, files probed and verified, bytes, `files` (the detection of at most 16 files,
+  always as it came) and `tags`. The tags are the main payload's (the largest probed file)
   (`k:video`, `r:2160p`, `v:hevc`, `h:dolby_vision`, `a:fre`, `s:eng`, `ac:eac3`, `p:ps5`,
   `x:atmos`; since D124 also `ak:{kind}` / `sk:{kind}` per audio / subtitle kind, the
   same-track pairs `ap:{lang}:{kind}` / `sp:{lang}:{kind}`, and the subtitle format class
@@ -223,25 +229,21 @@ Tables (migration `20261105000000_probes.sql`):
   "File kind"). On version 2 rows `a:{lang}` leaves out audio tracks
   whose kinds include `commentary`, `music` or `karaoke`, and `s:{lang}` leaves out subtitle
   tracks whose kinds include `forced`, `signs`, `commentary` or `description`, so "French
-  subtitles" means a French track to read the film with. The `audio_langs` / `sub_langs`
-  columns keep every language. Since D129 the summary columns and `tags` are built from the
+  subtitles" means a French track to read the film with. Since D129 the tags are built from the
   **effective** tracks: the user's track corrections (§12) applied over the detection, so
-  filters and facets count corrected values. About 1 GB per million probes (storage report,
-  S4).
-- `probe_files`: the per-file JSON (`[ProbeFile]`), always the raw detection (never corrected
-  values).
+  filters and facets count corrected values.
+- `probe_queue` (§10): older torrents still to probe.
 - `probe_corrections` (D128, §12): the user's track corrections, never written by a probe.
 
-No GIN index on `tags`: with `ORDER BY probed_at LIMIT` a tags GIN collapses to a full scan on
-rare mixes (check1 #3). Since D122 the tags are search-index facets (`probe_language`,
+`tags` has no index in Postgres: the tags are search-index facets (`probe_language`,
 `probe_subtitles`, `probe_resolution`, `probe_codec`, `probe_hdr`, `probe_audio`; filters in
-docs/FILTERS.md "Probe filters"), and `probe_attrs` writes re-index their torrent through the
-change log (migration `20261108220000_probe_search.sql`, which also re-classed `r:` from the
-width: a 3840×1606 film is `r:2160p`). Detail API: `TorrentDetail.probe` with each file's path from the server's own
+docs/FILTERS.md "Probe filters"), and a changed row of `probes` re-indexes its torrent through the
+change log. `r:` goes by the width: a 3840×1606 film is `r:2160p`. Detail API: `TorrentDetail.probe` with each file's path from the server's own
 list and the label's description (docs/API.md), adult torrents included (D119). File indexes point into the `files` the detail returns: on a torrent with a Nostr
 event that is the event's list, so each probed file is matched to it by path (with or without
-the torrent's root folder) and size; a file not in that list is left out. After a worker token leak: `DELETE FROM probe_attrs WHERE supplied_by = '<name>'`
-(docs/WORKERS.md §7). The server cannot re-check a probe's bytes, the same gap as a dict (D113).
+the torrent's root folder) and size; a file not in that list is left out. A file beyond the 5,000 stored ones counts for the tags but
+has no path to show. The "Detected" card says "Partial" for a probe with status `partial`. After a worker token leak:
+`magnetar-server forget-worker <name>` (docs/WORKERS.md §7). The server cannot re-check a probe's bytes, the same gap as a dict (D113).
 
 ## 7. Legal note
 
@@ -263,67 +265,39 @@ file data. Probes download pieces of the files themselves, so the legal position
 
 **UNVERIFIED legal reading, not legal advice.**
 
-## 8. Production (eee, rpi)
+## 8. Turning probes on
 
-The user's decision (2026-11-02): "for the opt-in, off by default yes, but in our prod, put it
-on". Upstream defaults stay off (`MAGNETAR_PROBE=false`, `MAGNETAR_PROBE_UPLOAD=false`);
-production, the user's crawl workers eee and rpi, runs with both on.
-
-**Status: not switched on yet.** The switch lives in the workers' private env files, which are
-not in the repository (`docker/*.env` is gitignored; the Pi's file is on the Pi). No agent
-turned it on: it starts peer traffic on the workers' lines, and the agents that built this
-change were not allowed any live network traffic (CLAUDE.md "Network safety": peer traffic only
-under the router watchdog, stop at the first fault). The order below (eee first, upload off then
-on, under the watchdog, then rpi) is the agents' recommendation for switching it on, not a
-condition the user set.
-
-eee, `docker/worker.env` (then `sudo docker compose -f docker/compose.worker.yml --env-file
-docker/worker.env up -d --build`):
+Everything here is off by default. Turning it on starts connections to peers from the worker's own
+address and downloads parts of files: read §7 and docs/WORKERS.md "What sends traffic" first. Start
+low, with upload off, and watch the line.
 
 ```sh
 MAGNETAR_PROBE=true
-MAGNETAR_PROBE_UPLOAD=true
-MAGNETAR_PROBE_PER_MIN=120
-MAGNETAR_PROBE_PARALLEL=32
-```
-
-rpi, `/etc/magnetar/worker.env` (then `sudo systemctl restart magnetar-worker`):
-
-```sh
-MAGNETAR_PROBE=true
-MAGNETAR_PROBE_UPLOAD=true
 MAGNETAR_PROBE_PER_MIN=12
 MAGNETAR_PROBE_PARALLEL=4
 ```
 
-For the backfill of past finds with no new crawling (user, 2026-11-02: "disable dht and nostr
-crawl tho, so it can read every past finds"; §10), add to both workers' files
+To probe torrents that are already in the index and look for no new ones (§10), add:
 
 ```sh
 MAGNETAR_PROBE_BACKFILL=true
 MAGNETAR_DHT_DISCOVER=false
 ```
 
-and to the main server's `.env` `MAGNETAR_NOSTR_CRAWL=false` (then rebuild and restart it from
-the checkout: `sudo docker compose build && sudo docker compose up -d`; the published image may
-lag `main`). Not switched on either, for the same reasons; the server side needs no other
-setting.
+**Update the server before the workers** whenever `PROBE_VERSION` moves (2 since D123): an older
+server refuses newer reports (`probe_rejected`, reason `version`). The reverse is safe.
 
-**Deploy the server before the workers** whenever `PROBE_VERSION` moves (2 since D123): a
-server older than its workers refuses their reports (`probe_rejected`, reason "version")
-instead of storing them without the new fields. The reverse is safe: a newer server takes
-version 1 reports as before.
-
-What to watch: `workers[].dht.probe` in `GET /api/v1/stats` (started, ok / partial / choked /
-no_pieces / failed, skipped by reason, bytes in, uploaded, verified files, surprises),
-`probe_backfill` and `workers[].dht.backfill` (§10), and the router health brakes.
+What to watch: `workers[].dht.probe` in `GET /api/v1/stats` (started; ok, partial, choked, no_pieces,
+failed; skipped by reason; bytes in; uploaded; verified files; surprises; `connects`, where
+`attempts / started` is the cost of a probe in connections), `probe_backfill` and
+`workers[].dht.backfill` (§10), and the brakes of docs/DHT.md §3.4.
 
 ## 9. Not done / UNVERIFIED
 
 - **Not run on real swarms.** Every test uses loopback fake peers (`fake_seeder`). Unverified:
   how often real clients unchoke a peer that has nothing (`HAVE_NONE`), anti-leech bans,
   whether clients accept `HAVE_NONE` before the extended handshake, whether the Fast bit changes
-  metadata success, real bytes and packets per probe on eee and the Pi, Pi SHA-1 speed.
+  metadata success, real bytes and packets per probe, SHA-1 speed on a small ARM machine.
 - Search filters and filter-sheet chips on probe results are built (D122); the Android detail
   shows the probe as a "Detected" card (D121, docs/APP.md).
 - v2-only piece checks (BEP 52 Merkle proofs) are not built: hybrid torrents are checked with
@@ -339,7 +313,7 @@ no_pieces / failed, skipped by reason, bytes in, uploaded, verified files, surpr
   DVD languages are in the `.IFO`, not parsed either. An MP4 track tagged `und` (FFmpeg's
   default when the source has no tag) has no language by design. How the 61 % of MP4 probes
   without audio languages split between `und` tracks, whole-piece budget cuts (fixed by D120)
-  and peers that lack the tail pieces is **UNVERIFIED** (production rows not re-read here).
+  and peers that lack the tail pieces is **UNVERIFIED**.
 - **Track kinds (D123), UNVERIFIED:** every non-English and non-French term of the name
   classifier; how often real releases set the Matroska v4 flags (0x55AB–0x55AF) or a non-zero
   AC-3 / E-AC-3 bsmod; how often captions are signalled in a first access unit; the hit rate
@@ -352,111 +326,84 @@ no_pieces / failed, skipped by reason, bytes in, uploaded, verified files, surpr
   CEA-608 / 708 readers have only synthetic vectors. Version 1 rows have no kinds and cannot
   get any without a re-probe (names were never stored).
 
-## 10. Backfill (D118)
+## 10. Backfill (D118, D127, D181)
 
-Probes only follow fresh metadata fetches, so torrents indexed before them (~1.35 M DHT rows)
-and Nostr-only torrents (~470 k, never fetched from the DHT) had none. The backfill probes
-them. The server stores no info dict for them that a probe could use (the DHT rows keep only
-the display file list), so the worker fetches the dict again from the swarm; the fetcher
-verifies it against the infohash, so it cannot be made up.
+A probe follows a fresh metadata fetch. Torrents that were indexed before, and those known only from
+Nostr, get theirs from the backfill. A probe needs the whole info dict, which the server does not
+keep, so the worker fetches it from the swarm again and checks it against the infohash.
 
-**Setting** (worker): `MAGNETAR_PROBE_BACKFILL=true`, with `MAGNETAR_PROBE=true` and
-`MAGNETAR_DHT`. To read only past finds, turn discovery off on the worker
-(`MAGNETAR_DHT_DISCOVER=false`: no BEP 51 sampler, nothing it hears is triaged; the node only
-looks peers up) and, if wanted, the Nostr crawl on the server (`MAGNETAR_NOSTR_CRAWL=false`:
-no relay is contacted; phone sync, seed checks, enrichment, notifications and the worker
-endpoints keep running). `polite` is the quieter DHT mode then: a read-only node that answers
-nobody.
+**Setting** (worker): `MAGNETAR_PROBE_BACKFILL=true`, with `MAGNETAR_PROBE=true`, `MAGNETAR_DHT` and
+`MAGNETAR_LINE`. To look for no new torrents, also `MAGNETAR_DHT_DISCOVER=false`: no sampling, and
+nothing the node hears is triaged. `MAGNETAR_DHT=polite` is the quieter mode for that.
 
-**Queue** (server, table `probe_backfill`, migration `20261106000000`). Filled in the background
-by a keyset walk over `torrent_infohashes` (5 000 per step, ~180 ms each on 1.8 M seeded rows,
-about a minute a pass), started by the first `probe/lease` and again at most every 6 h (to
-queue torrents indexed since). Skipped at fill time: torrents with a probe of the current
-probe version, blocked hashes,
-and Nostr-only torrents that no default search shows (every event
-from a blocked publisher, or below the trust threshold and not from a trusted publisher): a
-DHT row would bring them back as DHT torrents, since a DHT row passes every trust threshold
-(D51) and a publisher block only hides that publisher's events. They are queued by a later
-pass once shown (block lifted, threshold lowered in Settings). Checked again at lease time: a
-probe stored meanwhile deletes the row, and so does a torrent no longer shown; blocked or gone
-closes it. **Re-probes (D127):** a torrent whose stored probe is older than `PROBE_VERSION`
-(version 1, before track kinds, D123) is queued again with rank and first `due_at` 1: after
-every never-tried row (negative) and before the retries (unix times). Its old probe stays
-shown until a newer one replaces it (§8 store rule); a re-probe that gets no probe is retried
-like any attempt, and the row is closed after the last one with the old probe kept. Probes
-are "probed" for the queue only at the current version (fill, lease, `dht/results`, a new
-find's probe). Adult torrents (category `porn` or the adult signal) are queued and leased like any
-other since D119; migration `20261107000000` reopened the rows earlier closed as `adult` or
-`private` (due again in their never-tried place), and the first fill pass after an upgrade
-queues the `porn` torrents earlier fills skipped. A lease whose rows were all
-closed or dropped reads the next due rows (up to 8 rounds), so a run of them does not send the
-worker idle. Order (value first, fixed when queued): known seeders (or DHT peers) in power-of-two tiers,
-most first; then torrents never seed-checked; known dead last; newest (`born`) first within a
-tier. One ordering key (`due_at`, as the seed-check schedule, D45): negative for never-tried
-rows, the lease end while leased, the retry time after an attempt, NULL when closed. The lease
-reads the partial index `probe_backfill (due_at)` in order with `FOR UPDATE SKIP LOCKED` (0.35
-ms for 256 rows on 1.8 M rows, then primary-key lookups in `probe_attrs`, `blocked_infohashes`,
-`dht_torrents`, `torrents`), so two workers never share a hash. Lease length: the fleet's
-`MAGNETAR_WORKER_LEASE_SECS`; an unanswered lease is due again at its end; `probe/release`
-gives unworked ones back (never-tried rows in their first place).
+**The queue** (server, table `probe_queue`) holds the best 200,000 torrents, not the catalogue. The
+job `probe.fill` reads all torrents, 5,000 a step, and ranks them by today's seed counts. It starts
+only when a worker asks for work, fewer than 50,000 rows wait and the last pass ended 6 h ago, or when
+`PROBE_VERSION` changed; after a restart it goes on where it stopped. Order:
 
-**Worker.** A feeder leases while fewer than half of 2 × `MAGNETAR_PROBE_PARALLEL` leased
-torrents are in the worker (none under a brake or memory / conntrack pressure), and queues
-them for peer collection like triaged hashes: the crawler's DHT lookup (`collect_peers`, the
-shared D109 pace), the metadata fetcher (TCP pace, brake, address policy D112, identity D115),
-the worker's blocklist, then the probe gates (no adult or private check, D119). A backfill dict waits up to 30 s
-for a probe slot and turn (`Prober::slot`, paced like the others, no burst) instead of being
-skipped. Results go up on `dht/results` (`via: get_peers`); hashes still in the worker at a
-stop are released.
+1. known seeders or DHT peers, in powers of two, most first; the newest first among equals;
+2. never checked;
+3. known to be dead;
+4. torrents with a probe of an older version. The old probe stays until a newer one replaces it.
 
-**Server.** On `dht/results`, a hash leased to that worker (and not answered yet) counts as
-held, as a triaged one does (D113). Its verified dict goes through the server crawler's writer
-(classify, screen, store) with the "known from Nostr" check off: a Nostr-only torrent gets its
-DHT row (`origin: both`, `supplied_by` = the worker), an existing DHT row is `not_new` and
-never rewritten (`ON CONFLICT DO NOTHING`). The new row's `first_seen` is the oldest Nostr
-event's `created_at` (not the upload time), so `since`, date sorts and the saved-search poll
-do not see an old torrent as new. It is not a discovery: it is counted in the ack's
-`backfill_stored` and the `probe_backfill_dht_rows` series, not in `stored`, the worker's
-`stored_total`, `dht_torrents_added` or `dht_stored_<via>` (the writer marks its transaction,
-`magnetar.origin = 'backfill'`, for the insert triggers). A dict for a torrent hidden since its
-lease (publisher blocked meanwhile) is not stored and its row leaves the queue. The probe is checked and stored as any other (§6),
-against the server's own file list; the detail maps its indexes into the list it shows (the
-Nostr list on `origin: both`). Then the lease is consumed (`worker` cleared, so a second answer
-is ignored):
+Left out: torrents with a current probe, blocked ones, and Nostr-only torrents that no search shows
+(every publisher blocked or below the trust threshold): a dict would bring them back, because it
+passes every threshold (D51).
 
-| Answer | Queue row |
+| State | Meaning |
 |---|---|
-| dict + probe stored | deleted |
-| dict without a stored probe (skipped, choked, nothing found, refused) | retried (`no_probe`) |
-| `failed` (`no_peers`, `connect`, `timeout`, …), or `oversize` from a worker whose `MAGNETAR_DHT_METADATA_MAX` is below the server's | retried with that code (a worker with room gets it later) |
-| `v2_only`, `invalid`, `oversize` (worker limit ≥ the server's), worker `blocked` | closed with that outcome |
-| `private`, sent only by a worker older than D119 (an updated one uploads the private dict) | retried (`private`), so an updated worker probes it |
-| dict for a torrent no default search shows any more | deleted (not stored) |
+| 0 | waiting, never tried |
+| 1 | leased to a worker until `due_at` (`MAGNETAR_WORKER_LEASE_SECS`) |
+| 2 | to be tried again at `due_at` |
+| 3 | closed; deleted after 90 days |
 
-Retries come after 6 h, 3 days and 14 days; the 4th unsuccessful attempt closes the row. A
-worker's block report closes the lease and never blocks the hash (the server never saw the
-dict); a dict the server's own screen blocks is blocked as usual. Backfill statuses never
-touch `dht_seen`. To try closed rows again:
-`UPDATE probe_backfill SET due_at = rank, attempts = 0 WHERE due_at IS NULL AND last_outcome = 'no_peers'`.
+**A lease** is at most 256 torrents, best rank first. Up to a quarter of it goes to due torrents that
+nobody could try (`not_tried`) or whose lease ran out. Retries after a failed try take only the places
+that state 0 leaves free, so on a large catalogue they may wait for very long.
 
-**Progress.** `GET /api/v1/stats` → `probe_backfill {waiting, leased, retrying, remaining,
-closed [[outcome, n]], probed, filling, filled_at, at}` (one scan of the narrow queue table,
-~230 ms on 1.8 M rows, recomputed at most once a minute), `workers[].backfill_*_total`, and the
-worker's heartbeat `workers[].dht.backfill {leased, released, outstanding, no_peers, failed,
-fetched, probed, unprobed, lease_errors}` and `workers[].dht.discover`.
+**The worker** leases while fewer than half of 2 × `MAGNETAR_PROBE_PARALLEL` such torrents are in it,
+and none under a brake or pressure. No node named these hashes, so each needs a DHT lookup; they have
+a lane of their own before the other lookups, inside the lookups' share of the query rate. Then come
+the fetcher, the worker's blocklist and the gates of §1. A backfill dict waits up to 30 s for a probe
+slot instead of being skipped. At a stop, open leases are given back.
 
-**UNVERIFIED** on real swarms: how many past finds still have reachable peers (old DHT finds
-and Nostr releases may have none: those cost one DHT lookup each, then the backoff), the
-probes per hour eee and the Pi reach, and their line load. The traffic per torrent is the shape
-of a new find (one lookup, metadata TCP attempts, one probe), paced by the same settings; the
-D109 router rules apply unchanged (CLAUDE.md "Network safety": not run here without the
-watchdog). Tests: loopback fake seeders on a fake DHT only (`probe_backfill_pg`).
+**The server** treats a leased hash as held by that worker (D113). A verified dict is classified,
+screened and stored like any other: a Nostr-only torrent becomes `both`, an existing dict is not
+rewritten. Its first sighting is the oldest listing's date, so it does not look new. It is not a
+discovery: it counts in `backfill_stored` and `probe_backfill_dht_rows`, not in the crawl's numbers.
+
+| Answer | The row |
+|---|---|
+| dict and probe stored | deleted |
+| dict, no probe stored (skipped, choked, nothing found) | tried again (`no_probe`) |
+| dict, probe refused | closed (`probe_refused:<reason>`); reason `version`: tried again |
+| no peers, connect, timeout and other failures; too large for the worker but not for the server | tried again, with that code |
+| `private`, from a worker older than D119 | tried again |
+| `not_tried`: no packet was sent | due in 6 h, costs no try |
+| `v2_only`, `invalid`, too large for the server, stopped by the worker's blocklist | closed |
+| dict for a torrent that no search shows any more | deleted, the dict is not stored |
+
+Tries come again after 6 h, 3 days and 14 days; the 4th failure closes the row. A worker's block
+report closes the row but does not block the hash. To try closed rows again:
+
+```sql
+UPDATE probe_queue SET state = 0, attempts = 0 WHERE state = 3 AND last_outcome = 'no_peers';
+```
+
+**Progress**: `probe_backfill` in `GET /api/v1/stats` has `waiting`, `leased`, `retrying`,
+`remaining` (their sum, the queue only), `closed` by outcome, `probed`, `filling`, `filled_at`. There
+is no percentage: the server does not count how much of the catalogue is left.
+`workers[].dht.backfill` has the worker's side.
+
+Measured on 1 million generated torrents: a pass 30 s of work plus its pauses, a lease of 256 about
+7 ms. **UNVERIFIED** on real swarms: how many older torrents still have reachable peers, probes per
+hour, and the load on the line. Tests use fake peers on a loopback DHT only (`it::db_probes`,
+`it::workers`).
 
 ## 11. Track kinds (D123)
 
 What a subtitle or audio track is for, read from bytes a probe already fetches: no new peer
-reads. On the 78 sample videos under `~/sniff-samples/video` and the 53 files of the local
-recon corpora, the bytes fetched and the rounds are identical before and after D123.
+reads. On 78 sample videos and 53 files of local test corpora, the bytes fetched and the rounds are identical before and after D123.
 
 ### Taxonomy (closed sets)
 
@@ -563,15 +510,15 @@ wrong: the **language**, the **kinds** (forced, SDH, audio description, commenta
 and HDR are not correctable (machines detect them better). The app edits them from the detail's
 Detected card (docs/APP.md "Detail"); the API is docs/API.md "Track corrections".
 
-### Storage (`probe_corrections`, migration `20261109000000_probe_corrections.sql`)
+### Storage (`probe_corrections`)
 
-Corrections live apart from the detection: `probe_files` always holds what the worker sent, and
-**no probe ever writes a correction**, D127's re-probes included. The table references
-`dht_torrents` (cascade), not `probe_attrs`, so a probe deleted after a worker token leak
-(docs/WORKERS.md §7) and stored again gets its corrections back. One row per correction:
+Corrections live apart from the detection: `probes.files` always holds what the worker sent, and
+**no probe ever writes a correction**, D127's re-probes included. The table is keyed by infohash and
+refers to no other table: corrections survive a new probe, a deleted probe and even a deleted
+torrent, and apply again when it comes back (D182). One row per correction:
 
-- `(infohash, file_i, track, pos)`: `file_i` is `ProbeFile.i`, the file's index in the DHT
-  row's list (`ProbeFileInfo.dht_index` in the detail; the shown `index` is not used, since the
+- `(infohash, file_i, track, pos)`: `file_i` is `ProbeFile.i`, the file's index in the info
+  dict's list (`ProbeFileInfo.dht_index` in the detail; the shown `index` is not used, since the
   shown list changes when a Nostr event arrives); `track` is `audio` or `sub`; `pos` the 0-based
   index in that file's stored `video.audio` / `video.subs` (the app shows "Track {pos+1}"),
   NULL for a track the user added;
@@ -588,7 +535,7 @@ Corrections live apart from the detection: `probe_files` always holds what the w
 
 Undo deletes the row (back to the detection). An edit updates it in place (same id and
 `created_at`, new snapshot and `updated_at`). No history table: the detection stays in
-`probe_files` and in the snapshot. At most 256 rows per torrent and 96 items per request.
+`probes.files` and in the snapshot. At most 256 rows per torrent and 96 items per request.
 
 ### Anchoring (`probe_fix::anchor`): computed on every read
 
@@ -644,20 +591,18 @@ The effective track is the detection with each `set_*` field replaced, plus `pos
 in the list, marked; added tracks have no codec. One function serves every reader:
 
 - the **detail** (`probes::probe_for`): effective files, `dht_index`, `unplaced` (path from the
-  shown list, else the DHT list);
-- the **probe store path** (`probes::store`, D127 re-probes included): the `probe_attrs` row is
-  locked `FOR UPDATE`, the corrections read, and the summary and tags written from
-  `summary_of(apply(report))`; `probe_files` stores the raw report. A refused weaker re-probe
+  shown list, else the dict's list);
+- the **probe store path** (`db::probes::finish`, D127 re-probes included): the row of the torrent is
+  locked, the corrections read, and the tags written from `summary_of(apply(report))`; `probes.files`
+  stores the raw report. A refused weaker re-probe
   changes nothing;
-- the **correction write**: recomputes `audio_codecs`, `audio_langs`, `sub_langs` and `tags`
-  and writes them only when they changed, which fires the D122 trigger, so the torrent is
-  re-indexed at the next change-log pass (D43). A pure confirmation writes nothing.
+- the **correction write**: computes the tags again and writes them only when they changed, which
+  re-indexes the torrent through the change log. A pure confirmation writes nothing.
 
 `summary_of` skips removed tracks and gives no `ac:` tag for an added track's empty codec;
 every other rule (§6, D124 language rules on the effective kinds, main file = largest probed
 file) is unchanged, so corrections on another file show in the detail and change no tag. Both
-write paths lock `probe_attrs` before reading `probe_corrections`: no deadlock, no lost update;
-a correction needs a probe row, so it cannot race a first probe's INSERT.
+write paths lock the torrent first, so neither misses the other.
 
 Worker reports never carry corrections: `pos` and `fix` are left out when None, and the server
 refuses a report track that carries either (`audio_track` / `sub_track`). The report format and
@@ -724,7 +669,7 @@ kind=skip why=slot_wait        # backfill dict not probed: slot_wait, no_handoff
 | `connects` | further connections by outcome: `ok`, the peer error code, `surplus` (connected after `peers` were already alive, closed) or `cancelled` (in flight when `peers` became alive, D142) |
 | `drops` | peers closed, by reason (`stall`, `closed`, `write`, `unrequested`, `hash_mismatch`, ...) |
 | `choke_expired` | peers that had a wanted piece and still choked us after `unchoke_wait` |
-| `cap_blocked` | a further peer was wanted with fewer than `peers` alive and candidates left, refused because `connect_attempts` was used up (D142; before, dead slots counted toward `peers`, a bug: two dropped peers blocked every further connection) |
+| `cap_blocked` | a further peer was wanted with fewer than `peers` alive and candidates left, refused because `MAGNETAR_PROBE_CONNECT_ATTEMPTS` was used up |
 | `cand_left` | candidate addresses never tried (attempts cancelled in flight count as tried) |
 | `pex_msgs` | `ut_pex` messages received from peers, all of them (D143) |
 | `pex_added` | new candidate addresses learned from them: not already known (candidate, connected, tried or struck), within the bounds below |
@@ -734,22 +679,24 @@ Codes and counts only: no hash, name, path or address.
 
 ### Connections and partial pieces (D142)
 
-Measured on rpi, 688 backfill probes (2026-11-04): 190 ended with nothing; 102 of them had used
+Measured on one worker, 688 backfill probes (2026-11-04): 190 ended with nothing; 102 of them had used
 all 4 connection attempts with candidates left (median 12), 13 were `cap_blocked`, 20 got part of
 a whole piece from a slow peer and threw it away. Now:
 
 - `peers` (`MAGNETAR_PROBE_PEERS`) bounds the **live** peers; dead slots (a dropped peer keeps its
   slot index for the session) do not count. A further connection starts only while fewer than
   `peers` are alive.
-- Every candidate address is tried: `ProbeConfig::connect_attempts` defaults to `usize::MAX`
-  (a code constant, no `MAGNETAR_` setting). Attempts run `ProbeConfig::connect_parallel` (default
+- At most `MAGNETAR_PROBE_CONNECT_ATTEMPTS` (8) addresses are tried. D142 tried every candidate; D159
+  limits them, because each is one more router entry. The best ones go first: peers that already
+  answered for this torrent, then those that most DHT nodes named. An address that did not answer in
+  the last 30 min, for a probe or a fetch, is not dialled. Attempts run `ProbeConfig::connect_parallel` (default
   4, constant) at a time; each goes through `Fetcher::connect_for_probe`, so the address filter,
   attempt pace, brake and open-connection cap still apply. In-flight attempts are not counted
   toward `peers` (with `peers = 2` that would allow one attempt at a time and no parallelism):
   a connection that succeeds when `peers` are already alive is closed (`surplus`), and once
   `peers` are alive the attempts still in flight are cancelled (`cancelled`). No attempt starts
-  after the session deadline. `connect_parallel` 0 is treated as 1. The worst case of the parallelism is `connect_parallel - 1` connections that succeed at the same moment and are closed as `surplus` (counted in `connects`, so the router cost can be measured; UNVERIFIED on the router). The bounds on connections are therefore: `peers` live, `connect_parallel`
-  in flight, `connect_attempts` in all, `session` in time, plus the fetcher's own.
+  after the session deadline. `connect_parallel` 0 is treated as 1. The worst case of the parallelism is `connect_parallel - 1` connections that succeed at the same moment and are closed as `surplus` (counted in `connects`). The bounds on connections are therefore: `peers` live, `connect_parallel`
+  in flight, `MAGNETAR_PROBE_CONNECT_ATTEMPTS` in all, `session` in time, plus the fetcher's own.
 - Whole-piece mode (`piece length <= whole_piece_max`): a piece that completes is verified as
   before. Blocks of a piece that does not complete (the peer stalled, was dropped, or the session
   ended) are used as **unverified** data, as in block mode (`insert_unverified`, the sending peer
@@ -759,7 +706,7 @@ a whole piece from a slow peer and threw it away. Now:
 
 ### Peer exchange, receive-only (D143)
 
-Measured on eee after D142 (657 probes): 28.5 % ended with nothing; the empty ones tried a
+Measured on another worker after D142 (657 probes): 28.5 % ended with nothing; the empty ones tried a
 median of 4 candidate addresses and 153 of 187 had none left; 92 % of connection attempts fail
 (stale DHT peer lists). Connected peers know fresh peers, so probe connections speak BEP 11
 (`ut_pex`), receive-only:
@@ -801,9 +748,7 @@ stop abuse only):
 | `PEX_HANDOFF_MSGS` | 8 messages kept from the metadata phase | the hand-off connection reads the peer's messages before the probe starts; this bound (not `pex_msgs_per_peer`) governs that phase, and those messages count against `pex_msgs_per_peer` afterwards |
 
 Not measured on real swarms (**UNVERIFIED**): the gain in results, and the cost on the line and
-the router: every PEX address is one more connection attempt, so the number of attempts per probe
-goes up. Worst case per probe: the job's addresses (at most `ports_per_ip` per IP) plus at most
-`pex_total` 400 from PEX, each tried once; with `connect_parallel` 4 and a 3 s connect timeout
-about 60 attempts fit in a 45 s session, more when attempts fail fast, always paced and braked
-by the fetcher (before D143: at most 16). Watch `connects`,
-`pex_added` and `pex_ok` on a worker before trusting it on the Pi's router.
+the router. An address from PEX takes one of the `MAGNETAR_PROBE_CONNECT_ATTEMPTS` (8), so PEX
+improves the choice and does not raise the number of connections. The percentages above were
+measured before that limit. Watch `connects`, `pex_added` and `pex_ok` on a worker before you raise
+it.

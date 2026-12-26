@@ -3,7 +3,7 @@
 Magnetar is a self-hosted torrent index. It finds torrents, records what they contain, checks whether
 anyone still seeds them, and lets you search them from a browser or an Android app. It has two sources:
 [Nostr](https://nostr.com), where people publish torrents as signed events (NIP-35), and the BitTorrent
-DHT, the network torrent clients use to find peers. The DHT crawler is off by default.
+DHT, the network torrent clients use to find peers. Crawling the DHT is optional and off by default.
 
 | Part | What it does | Needed? |
 |---|---|---|
@@ -15,18 +15,18 @@ There are no accounts, no analytics and no Google services.
 
 ## Status
 
-This is a **pre-release**, tag `v0.3.2-redeploy1`. Automated tests cover most features;
+This is version **0.4.0**. Its database was rebuilt from scratch, so it does not upgrade a database of 2026: it copies the torrents
+over ([Upgrading](#upgrading-from-a-version-of-2026)). Automated tests cover most features;
 [docs/FEATURES.md](docs/FEATURES.md) gives the status of each. **UNVERIFIED** marks what nobody has checked on
-real hardware or on the real network. The app has been tested on an Android emulator; on a real phone only
-installing it and connecting to a server were checked, and its screens are **UNVERIFIED**.
+real hardware, on the real network or on a real index. The app's screens are **UNVERIFIED** on a real phone.
 [ARCHITECTURE.md](ARCHITECTURE.md) is the contract; marks such as D109 are its decisions.
 
 ## Before you install: router load
 
-> **Warning: this version can take down a home network.** Its DHT traffic can fill the connection tables of
-> a consumer router long before the internet line is busy. Seed checks and the download engine use the DHT
-> by default, even with the DHT crawler off: the quick start below turns both off. Do not start the DHT
-> crawler or a crawl worker on a home line with its default settings. Read [Network load](#network-load) first.
+> **A DHT crawl can take down a home network.** It can fill the connection tables of a consumer router long before the
+> internet line is busy. The server therefore never crawls the DHT, and its defaults keep the DHT and the download engine
+> off. A crawl worker does not crawl until you say what kind of line it is on. Read [Network load](#network-load)
+> before you set that, or turn downloads on.
 
 ## Quick start with Docker Compose
 
@@ -35,19 +35,16 @@ You need git and Docker with the compose plugin. [docs/DEPLOY.md](docs/DEPLOY.md
 
 1. Get this version and create your settings file:
    ```sh
-   git clone --branch v0.3.2-redeploy1 https://github.com/awake-devel/magnetar && cd magnetar
+   git clone --branch v0.4.0 https://github.com/awake-devel/magnetar && cd magnetar
    cp .env.example .env && chmod 600 .env
    ```
-2. In `.env`, fill in the two empty lines and add the other four. The default version, `latest`, never
-   points to a pre-release. The last three lines protect a home router.
+2. In `.env`, fill in the two empty lines, and set the version so that an update happens when you decide it.
    ```sh
    POSTGRES_PASSWORD=<output of: openssl rand -hex 24>
    MAGNETAR_API_TOKEN=<output of: openssl rand -hex 32>
-   MAGNETAR_VERSION=0.3.2-redeploy1
-   MAGNETAR_DOWNLOADS=false
-   MAGNETAR_LIVENESS_DHT=false
-   MAGNETAR_LIVENESS_DHT_QPS=1
+   MAGNETAR_VERSION=0.4.0
    ```
+   With less than 8 GB of memory, also set `POSTGRES_SHARED_BUFFERS` to about a quarter of it (default `2GB`), such as `1GB` for 4 GB.
 3. Start it. The first start also downloads about 293 MB of IMDb data (`MAGNETAR_IMDB=false` skips it).
    ```sh
    docker compose pull && docker compose up -d
@@ -55,9 +52,13 @@ You need git and Docker with the compose plugin. [docs/DEPLOY.md](docs/DEPLOY.md
    curl http://127.0.0.1:8787/health    # contains "db":true
    ```
 
-**Upgrading?** The first start changes the database, and older versions then refuse to start on it. Make a
-dump first, follow [docs/DOCKER.md](docs/DOCKER.md#updates), and update the server before its workers. On a
-home line, also add the last three lines above: an old `.env` may not have them, and their defaults are not safe.
+### Upgrading from a version of 2026
+
+**There is no upgrade, there is a copy.** You create a new, empty database, and `magnetar-server import` copies the torrents
+from the old one, which it only reads. Nothing deletes the old database, so you can go back. The server refuses to
+start on an old database (exit status 2) and changes nothing in it. The steps:
+[docs/DOCKER.md](docs/DOCKER.md#changing-over-from-a-version-of-2026), or [docs/LINUX.md](docs/LINUX.md#changing-over-from-a-version-of-2026)
+without Docker. The import was tried on one real index of 2.5 million torrents: make a dump first.
 
 ## First steps
 
@@ -94,7 +95,8 @@ page files do not. Workers have separate tokens, which open only the worker endp
 
 ## Settings most people touch
 
-They go in `.env`; run `docker compose up -d` after a change. [docs/CONFIG.md](docs/CONFIG.md) lists them all.
+The server's go in `.env`; run `docker compose up -d` after a change. A worker's go in `docker/worker.env`, and it has
+[its own command](docs/WORKERS.md#cautious-start). [docs/CONFIG.md](docs/CONFIG.md) lists them all.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -102,48 +104,36 @@ They go in `.env`; run `docker compose up -d` after a change. [docs/CONFIG.md](d
 | `MAGNETAR_PUBLISH` | `127.0.0.1:8787` | Host address and port of the API, which is plain HTTP |
 | `MAGNETAR_ROOT_NPUB` | unset | Trust root; can also be set in the app or web UI |
 | `MAGNETAR_CRAWL_INTERVAL_SECS` | `900` | Pause between Nostr crawls |
-| `MAGNETAR_DOWNLOADS` | `true` | Download engine on the server, with its own DHT node |
-| `MAGNETAR_LIVENESS_DHT` | `true` | Ask the DHT when no tracker answers a seed check |
-| `MAGNETAR_LIVENESS_DHT_QPS` | `20` | Pace of the seed checks per second, tracker contacts included, while the crawler is off |
-| `MAGNETAR_DHT` | `off` | DHT crawler on the server: `off`, `polite` or `aggressive` |
+| `MAGNETAR_DOWNLOADS` | `false` | Download engine on the server, with its own DHT node and no limit |
+| `MAGNETAR_LIVENESS_DHT` | `false` | The server itself asks the DHT when no tracker answers a seed check. Workers do so by default |
 | `MAGNETAR_WORKER_TOKENS` | unset | Workers allowed to connect: `name:token,name:token` |
+| `MAGNETAR_LINE` (worker) | unset: no DHT crawl | What the worker crawls from: `home`, `shared` or `direct` |
 | `MAGNETAR_TMDB_TOKEN` | unset | Your TMDB token, for posters and overviews |
 | `MAGNETAR_NTFY_URL`, `MAGNETAR_NTFY_TOPIC` | unset | Push alerts for saved searches; keep the topic secret |
 
 ## Network load
 
 A router keeps an entry for every address your machines talk to, and the DHT means thousands of addresses.
-On one home router with 128 MB of memory, 75 DHT queries/s with UPnP took the whole network down in about
-20 s. At 12 queries/s the route cache was full in 15 min, and a watchdog that looked for packet loss noticed
-nothing. **The query rate alone does not bound the load**: metadata connections and seed-check lookups add
-entries of their own. No rate is known to be safe on every router.
+On one consumer router with 128 MB of memory, an older version at 75 DHT queries/s with UPnP took the whole network down in about
+20 s; at 12 queries/s the route cache was full in 15 min. So a worker now limits **how many different addresses** it
+contacts, whatever it does, and the kind of line decides how many:
 
-| Part | Defaults, far too high for a consumer router |
-|---|---|
-| Worker (`docker/compose.worker.yml`) | 1,000 queries/s, 300 new TCP connections/s, 350 open at once |
-| Crawler on the server (`docker/compose.dht.yml`) | 200 queries/s, 100 new TCP connections/s, UPnP on |
-| Seed checks on the server | DHT queries and new tracker contacts, together up to 20/s |
+| `MAGNETAR_LINE` | For | Addresses per 5 min | DHT queries/s | New TCP connections/s |
+|---|---|---:|---:|---:|
+| `home` | a small consumer router | 1,024 | 10 | 3 |
+| `shared` | a router that holds more, shared with other services | 4,096 | 40 | 12 |
+| `direct` | a server with its own address, no router | no limit | 50 to 200 | 25 to 100 |
 
-On a home line:
+Measured, in `polite` mode:
 
-- On the server, keep `MAGNETAR_DHT=off`, `MAGNETAR_DOWNLOADS=false`, `MAGNETAR_LIVENESS_DHT=false` and
-  `MAGNETAR_LIVENESS_DHT_QPS=1`. The last one paces the tracker contacts: each can add a router entry, and one
-  torrent can list up to 30 trackers. These values are an estimate, **UNVERIFIED** on a small router.
-- For a worker that checks seeds through trackers only, set `MAGNETAR_DHT=off`, `MAGNETAR_LIVENESS_DHT=false`
-  and `MAGNETAR_LIVENESS_DHT_QPS=1` in `docker/worker.env`.
-- If you do crawl, on a worker or on the server, use the values of
-  [docs/WORKERS.md](docs/WORKERS.md#cautious-start). Lowering the query rate alone is not enough: the worker file
-  sets the TCP limits separately. Stop at the first sign of trouble.
+- on a home line with `home`, 30 minutes: latency unchanged at 5.2 ms, 374 torrents stored;
+- on a second line with a server, with `shared`, 2 hours: no loss, latency unchanged at 5.2 ms, about 2,740 torrents an hour. The
+  crawl was paused 28 % of that time by a ceiling set by hand (7,000 connections on the machine), and averaged 11 queries/s;
+- on the home line with `shared`, 2 hours: no loss, latency unchanged at 5.3 ms, about 3,470 torrents an hour, never paused.
 
-## What is next
-
-A rebuild is in progress. It is not released and no date is promised. Other plans: [docs/ROADMAP.md](docs/ROADMAP.md).
-
-- It limits how many different addresses are contacted. In one 30-minute run on a home fibre line, with at
-  most 1,024 addresses per 5 minutes, latency stayed at 5.2 ms, at most 890 addresses were held and 374
-  torrents were stored. Runs of several hours are not tested.
-- It starts from a new database schema and will not upgrade an older database in place. A command that
-  copies the old data once is being written.
+**UNVERIFIED:** other routers, longer runs, a torrent client on the same line, and `direct`. No rate is known to be safe on every
+router. The server alone keeps to 1,024 addresses per 5 minutes, without the DHT. Without a worker, torrents that no
+tracker knows are never checked. More: [docs/WORKERS.md](docs/WORKERS.md#before-you-start-protect-the-router).
 
 ## Limits to know about
 
@@ -151,6 +141,7 @@ A rebuild is in progress. It is not released and no date is promised. Other plan
 - **The API token is the only lock.** Anyone who has it, or can read `.env`, has full access.
 - **Bots publish most of the Nostr torrents**: mirrors of sites such as Nyaa, TPB and YGG.
 - **DHT swarm sizes are estimates**, and "unknown" does not mean "dead".
+- **Search needs its index.** While it is built the first time, searches find only the part that is ready, newest torrents first.
 - **On arm64, the full server and the Docker image are UNVERIFIED.** The arm64 binary has run only as a crawl
   worker, on a Raspberry Pi 3B.
 

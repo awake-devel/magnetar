@@ -1,6 +1,9 @@
 //! Shared test harness: one throwaway schema per test against MAGNETAR_TEST_DATABASE_URL.
 #![allow(dead_code)]
 
+pub mod fixtures;
+pub mod fleet;
+
 use std::time::Duration;
 
 use magnetar_core::model::{Category, ParsedTorrent, RawEvent, TorrentFile};
@@ -16,12 +19,40 @@ pub struct TestDb {
     schema: String,
 }
 
-/// None (and a SKIPPED line) when no test database is configured.
+/// None (and a SKIPPED line) when no test database is configured. A schema of its own holding the
+/// database schema (`crates/server/migrations`). The connections of `db.store` and [`TestDb::pool`]
+/// have the defaults of the test server; [`TestDb::pools`] and [`TestDb::serve_store`] give those
+/// of `serve`.
 pub async fn test_db() -> Option<TestDb> {
     let db = bare_db().await?;
-    contract_media_tables(&db.store).await;
-    db.store.migrate().await.expect("migrate");
+    let mut conn = db.pool().acquire().await.expect("connection");
+    magnetar_server::db::migrate::run(&mut conn)
+        .await
+        .expect("migrate");
+    drop(conn);
     Some(db)
+}
+
+/// Wait until the backend `pid` waits for a lock another one holds.
+pub async fn until_blocked(pool: &sqlx::PgPool, pid: i32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !sqlx::query_scalar::<_, bool>("SELECT cardinality(pg_blocking_pids($1)) > 0")
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    {
+        assert!(std::time::Instant::now() < deadline, "{pid} never waited");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Backend process of a connection, for [`until_blocked`].
+pub async fn backend_pid(conn: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .unwrap()
 }
 
 /// Neutral placeholder terms added to the built-in blocklist for tests (`zorblax` hard,
@@ -88,24 +119,12 @@ pub async fn bare_db() -> Option<TestDb> {
         )
         .await
         .unwrap();
-    let store = PgStore::from_pool(pool);
+    // One pool for both roles: a test that needs the limits of `serve` takes [`TestDb::pools`].
+    let store = PgStore::new(magnetar_server::db::pools::Pools {
+        user: pool.clone(),
+        crawl: pool,
+    });
     Some(TestDb { store, url, schema })
-}
-
-/// TEST-ONLY: the enrichment contract tables (`media`, `torrent_media`) belong to the
-/// enrich/imdb migration, which this branch does not have yet. Create a mirror of the contract
-/// before migrating, unless a migration in this build already creates `media`.
-async fn contract_media_tables(store: &PgStore) {
-    let owned = magnetar_server::store::MIGRATOR
-        .iter()
-        .any(|m| m.sql.as_str().contains("CREATE TABLE media "));
-    if !owned {
-        store
-            .pool()
-            .execute(include_str!("contract_media.sql"))
-            .await
-            .expect("contract media tables");
-    }
 }
 
 impl Drop for TestDb {
@@ -239,13 +258,6 @@ impl T {
     }
 }
 
-pub async fn put(store: &PgStore, t: T) -> (ParsedTorrent, RawEvent) {
-    use magnetar_core::store::Store;
-    let (p, raw) = t.build();
-    assert!(store.put_torrent(&p, &raw).await.unwrap());
-    (p, raw)
-}
-
 /// Loads the real relay fixtures (one NIP-01 event per line).
 pub fn fixture_events(name: &str) -> Vec<RawEvent> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/fixtures/");
@@ -289,6 +301,51 @@ pub fn signed(
 }
 
 impl TestDb {
+    pub fn pool(&self) -> &sqlx::PgPool {
+        &self.store.pools().crawl
+    }
+
+    /// Wait until some connection of this test waits for a lock another one holds: for code that
+    /// takes its connection from the pool, where [`until_blocked`] has no pid to look at.
+    pub async fn until_someone_blocked(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                            WHERE application_name = $1 AND cardinality(pg_blocking_pids(pid)) > 0)",
+        )
+        .bind(&self.schema)
+        .fetch_one(self.pool())
+        .await
+        .unwrap()
+        {
+            assert!(std::time::Instant::now() < deadline, "nobody waited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The `user` and `crawl` pools as `serve` opens them, in this test's schema.
+    pub async fn pools(&self) -> magnetar_server::db::pools::Pools {
+        magnetar_server::db::pools::Pools::connect(&self.scoped_url(), 4)
+            .await
+            .unwrap()
+    }
+
+    /// The store as `serve` builds it, on pools of its own ([`Self::pools`]).
+    pub async fn serve_store(&self) -> PgStore {
+        PgStore::new(self.pools().await)
+    }
+
+    /// The `crawl` pool with a single connection: its backend counts the work of this pool only, and
+    /// keeps the plans of every statement.
+    pub async fn one_crawl_connection(&self) -> sqlx::PgPool {
+        let crawl = self.pools().await.crawl;
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*crawl.connect_options()).clone())
+            .await
+            .unwrap()
+    }
+
     /// DATABASE_URL for a child process confined to this test's schema.
     pub fn scoped_url(&self) -> String {
         let sep = if self.url.contains('?') { '&' } else { '?' };
@@ -419,4 +476,83 @@ pub fn search_query_set(now: i64) -> Vec<(String, magnetar_core::query::SearchQu
         },
     ));
     out
+}
+
+/// The search index of a feed in a directory of its own, built. The directory goes when this is
+/// dropped.
+pub struct TestIndex {
+    feed: magnetar_server::db::feed::Feed,
+    /// The store it is attached to ([`TestIndex::of`]).
+    store: Option<PgStore>,
+    pub idx: std::sync::Arc<magnetar_server::search_index::SearchIndex>,
+    dir: std::path::PathBuf,
+}
+
+impl TestIndex {
+    /// The index of a feed, attached to no store: for tests of the index itself.
+    pub async fn on(feed: &magnetar_server::db::feed::Feed) -> Self {
+        use magnetar_server::search_index::{SearchIndex, build};
+        let dir = std::env::temp_dir().join(format!("magnetar-ix-{:016x}", rand::random::<u64>()));
+        let idx = SearchIndex::open_for(feed, dir.clone()).await.unwrap();
+        build(feed, &idx).await.unwrap();
+        Self {
+            feed: feed.clone(),
+            store: None,
+            idx,
+            dir,
+        }
+    }
+
+    /// The index of a store's feed, attached to it: its searches and facets read this index.
+    pub async fn of(store: &PgStore) -> Self {
+        let mut ix = Self::on(store.feed()).await;
+        store.attach_search_index(ix.idx.clone());
+        ix.store = Some(store.clone());
+        ix
+    }
+
+    /// Apply every queued change.
+    pub async fn sync(&self) {
+        use magnetar_server::search_index::apply_changes;
+        while apply_changes(&self.feed, &self.idx).await.unwrap() > 0 {}
+    }
+
+    /// Search everything that was written before, through the store of [`TestIndex::of`].
+    pub async fn search(
+        &self,
+        q: &magnetar_core::query::SearchQuery,
+        now: i64,
+    ) -> magnetar_core::Result<magnetar_core::query::SearchPage> {
+        use magnetar_core::store::Store;
+        self.sync().await;
+        let store = self.store.as_ref().expect("an index made by TestIndex::of");
+        store.search(q, now).await
+    }
+}
+
+impl Drop for TestIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Log capture for one test's own runtime (every target).
+#[derive(Clone, Default)]
+pub struct Capture(pub std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
 }

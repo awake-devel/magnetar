@@ -2,8 +2,7 @@
 import assert from "node:assert/strict";
 import {
   backfillLines,
-  backfillPercent,
-  backfillProgress,
+  backfillQueued,
   correctionLines,
   hasCorrections,
   named,
@@ -42,26 +41,23 @@ Deno.test("malformed closed pairs are dropped, a blank outcome counts as unknown
   assert.deepEqual(named("nope"), []);
 });
 
-Deno.test("progress is probed against what is left to try", () => {
-  const p = backfillProgress({ waiting: 10, leased: 5, retrying: 5, remaining: 20, probed: 60 });
-  assert.equal(p.probed, 60);
-  assert.equal(p.remaining, 20);
-  assert.equal(p.total, 80);
-  assert.equal(p.fraction, 0.75);
-  assert.equal(backfillPercent(p, en), "75% probed");
-  assert.equal(backfillProgress({}).fraction, 0);
-  assert.equal(backfillPercent(backfillProgress({}), en), "nothing queued");
-  assert.equal(backfillPercent(backfillProgress({ probed: 9_999, remaining: 1 }), en), "99% probed");
-  assert.equal(backfillPercent(backfillProgress({ probed: 1, remaining: 9_999 }), en), "<1% probed");
-  assert.equal(backfillPercent(backfillProgress({ probed: 5, remaining: 0 }), en), "100% probed");
-  assert.equal(backfillProgress({ waiting: 7, leased: 3, remaining: 0, probed: 10 }).remaining, 10);
+Deno.test("the queue is counted, and no share of the catalogue is derived from it", () => {
+  assert.equal(backfillQueued({ waiting: 10, leased: 5, retrying: 5, remaining: 20, probed: 60 }), 20);
+  assert.equal(backfillQueued({}), 0);
+  assert.equal(backfillQueued({ waiting: 7, leased: 3, remaining: 0 }), 10);
+  assert.equal(backfillQueued({ remaining: -4 }), 0);
+  // A full queue beside many probes is not "almost done".
+  const m = new Map(backfillLines({ probed: 2_000_000, waiting: 200_000, remaining: 200_000 }, en));
+  assert.equal(m.get("Probed"), "2,000,000");
+  assert.equal(m.get("In the queue"), "200,000");
+  assert.ok(![...m.values()].some((v) => v.includes("%")));
 });
 
 Deno.test("backfill lines list the states and the closed outcomes", () => {
   const lines = backfillLines(newer.probe_backfill, en, 1793000160);
   const m = new Map(lines);
-  assert.equal(m.get("Probed"), "770 of 2,000");
-  assert.equal(m.get("Remaining"), "1,230");
+  assert.equal(m.get("Probed"), "770");
+  assert.equal(m.get("In the queue"), "1,230");
   assert.equal(m.get("Waiting / leased / retrying"), "1,000 / 30 / 200");
   assert.equal(m.get("Closed"), "415");
   assert.equal(m.get("  no peers"), "400");

@@ -3,7 +3,7 @@
 //! languages (French scene tags included), release group, season/episode, year, editions, and
 //! for music and books the format, bit depth, sample rate and bitrate.
 //!
-//! No dependencies: the server stores the result per infohash (`torrent_attrs`) and indexes it,
+//! No dependencies: the server stores the result per torrent (`torrents.attrs`) and indexes it,
 //! the phone parses its own cache the same way, so filters mean the same thing on both.
 //! docs/FILTERS.md has the language mapping table and the measured accuracy.
 //!

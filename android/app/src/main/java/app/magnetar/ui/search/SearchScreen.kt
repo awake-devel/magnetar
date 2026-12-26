@@ -135,6 +135,14 @@ fun SearchScreen(
             if (state.offline && state.hits.isNotEmpty()) {
                 Banner("Offline: ${state.error}. Showing the cached page.", error = true)
             }
+            // Above the list and also above "No results": both can be wrong for this reason.
+            if (state.partial) {
+                Text(
+                    "The search index is still being built: some torrents are missing.",
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("index_partial"),
+                )
+            }
             when {
                 state.notConfigured -> CenteredMessage("Set your server in Settings", "Settings", onAction = onOpenSettings)
                 state.error != null && state.hits.isEmpty() -> CenteredMessage(state.error!!, "Retry", onAction = vm::submit)
@@ -222,6 +230,16 @@ private fun ResultList(
         if (state.loadingMore) {
             item {
                 Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            }
+        }
+        if (state.atOffsetLimit) {
+            item {
+                Text(
+                    "No more results can be listed: refine the search.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
             }
         }
     }

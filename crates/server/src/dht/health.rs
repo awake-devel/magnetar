@@ -3,7 +3,8 @@
 //! loss on **every** flow. Public ICMP is blocked on the user's line and the gateway rate-limits
 //! ICMP, so the probe is a plain TCP connect (SYN → SYN-ACK, then closed) to public anycast
 //! targets (`MAGNETAR_DHT_PROBE`, default `1.1.1.1:443,9.9.9.9:443`), all of them every 2 s;
-//! a sample is the fastest answer, a failure only when every target failed.
+//! a sample is the fastest answer, a failure only when every target failed. A server that does
+//! not touch the DHT probes less, and not at all while it sends nothing ([`ProbeWhen::Sending`]).
 //!
 //! Decision ([`Health::push`], pure): baseline = 10th percentile of the successful samples of
 //! the last 10 min taken while no brake was on (a saturated router must not raise its own
@@ -29,6 +30,7 @@ use std::time::Duration;
 use magnetar_core::dht::Dht;
 use magnetar_core::dht::limiter::{MAX_BRAKE_LEVEL, Pacer};
 use magnetar_core::metainfo::Fetcher;
+use magnetar_core::netledger::{self, Class, Ledger};
 use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -38,6 +40,10 @@ use crate::daemons::stop_requested;
 
 pub const PROBE_EVERY: Duration = Duration::from_secs(2);
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Between samples with [`ProbeWhen::Sending`], once the router is known to be calm.
+pub const RELAXED_EVERY: Duration = Duration::from_secs(10);
+/// With [`ProbeWhen::Sending`], a process that sent nothing for this long has nothing to brake.
+pub const QUIET_AFTER: Duration = Duration::from_secs(30);
 /// Calm time before the first step down of the brake level.
 pub const BRAKE_FOR: Duration = Duration::from_secs(300);
 /// Calm time between further steps down.
@@ -52,6 +58,31 @@ const MIN_FAILED: usize = 3;
 const MIN_BASELINE: usize = 12;
 /// A raised level gets this long to show its effect before the next raise (one judged window).
 const RAISE_EVERY: Duration = Duration::from_secs(PROBE_EVERY.as_secs() * SHORT as u64);
+
+/// When the probe takes a sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeWhen {
+    /// Every [`PROBE_EVERY`]: the DHT is used, which can fill a router within seconds.
+    Always,
+    /// For a server that only talks to trackers, relays and web sites, a few new connections per
+    /// minute: the probe itself was most of what it opened. No sample while there is nothing to
+    /// brake ([`QUIET_AFTER`]), one per [`RELAXED_EVERY`] while the router is calm, and one per
+    /// [`PROBE_EVERY`] until that is known, from the first bad sample on, and under a brake.
+    Sending,
+}
+
+impl ProbeWhen {
+    /// Whether to take a sample at this tick. `sent`: time since the process last sent anything
+    /// else; `sampled`: since the last sample. None: never.
+    fn due(self, sent: Option<Duration>, sampled: Option<Duration>, calm: bool, level: u8) -> bool {
+        if self == ProbeWhen::Always || level > 0 {
+            return true;
+        }
+        // Half a tick of slack, or a tick that comes a little early waits for the next one.
+        let pause = RELAXED_EVERY - PROBE_EVERY / 2;
+        sent.is_some_and(|d| d < QUIET_AFTER) && (!calm || sampled.is_none_or(|d| d >= pause))
+    }
+}
 
 /// One probe result: connect time, None = failed or timed out.
 pub type Sample = Option<Duration>;
@@ -123,9 +154,33 @@ impl Health {
             // No baseline yet: only a run of failures counts.
             return false;
         };
-        let limit = (base * 3).max(base + Duration::from_millis(40));
-        self.recent_median().is_some_and(|m| m > limit)
+        self.recent_median().is_some_and(|m| m > slow(base))
     }
+
+    /// The baseline is known and none of the samples judged was lost or slow.
+    fn calm(&self) -> bool {
+        self.recent.len() == SHORT
+            && (self.baseline())
+                .is_some_and(|b| self.recent.iter().all(|s| s.is_some_and(|d| d <= slow(b))))
+    }
+
+    /// What the last samples said, for the log.
+    fn describe(&self) -> String {
+        let ms =
+            |d: Option<Duration>| d.map_or("unknown".into(), |d| format!("{} ms", d.as_millis()));
+        format!(
+            "{} of the last {} probes failed, median {}, usually {}",
+            self.recent.iter().filter(|s| s.is_none()).count(),
+            self.recent.len(),
+            ms(self.recent_median()),
+            ms(self.baseline())
+        )
+    }
+}
+
+/// Slower than this is a sign of a saturated router.
+fn slow(baseline: Duration) -> Duration {
+    (baseline * 3).max(baseline + Duration::from_millis(40))
 }
 
 /// The brake level over time (pure): raised by one per saturation, at most once per
@@ -142,6 +197,15 @@ pub struct Escalation {
 }
 
 impl Escalation {
+    /// Go on from `level`: it falls after [`BRAKE_FOR`] without a saturation, as after a raise.
+    fn from_level(level: u8, now: Instant) -> Self {
+        Self {
+            level: level.min(MAX_BRAKE_LEVEL),
+            last_event: (level > 0).then_some(now),
+            ..Self::default()
+        }
+    }
+
     pub fn level(&self) -> u8 {
         self.level
     }
@@ -184,18 +248,25 @@ pub fn parse_targets(s: &str) -> Vec<SocketAddr> {
     s.split(',').filter_map(|t| t.trim().parse().ok()).collect()
 }
 
-async fn probe_one(target: SocketAddr) -> Sample {
+async fn probe_one(target: SocketAddr, ledger: &Arc<Ledger>) -> Sample {
     let t0 = Instant::now();
+    let mut flow = ledger.tcp(Class::Other, target.ip());
     match tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(target)).await {
-        Ok(Ok(_)) => Some(t0.elapsed()),
+        Ok(Ok(s)) => {
+            let took = t0.elapsed();
+            flow.connected();
+            // Ends with a reset: the router can drop the entry at once (metadata fetches do so).
+            flow.resets(s.set_zero_linger().is_ok());
+            Some(took)
+        }
         _ => None,
     }
 }
 
 /// One sample from every target at once: the fastest answer, None only when all failed. One
 /// dead target (or a slow one) then reads as neither loss nor latency (D109 review).
-async fn probe(targets: &[SocketAddr]) -> Sample {
-    futures::future::join_all(targets.iter().map(|t| probe_one(*t)))
+async fn probe(targets: &[SocketAddr], ledger: &Arc<Ledger>) -> Sample {
+    futures::future::join_all(targets.iter().map(|t| probe_one(*t, ledger)))
         .await
         .into_iter()
         .flatten()
@@ -232,10 +303,21 @@ impl HealthHub {
         if let Some(p) = &self.pacer {
             p.set_level(level);
         }
+        // The destination budget (D150) brakes with the same level.
+        if let Some(b) = magnetar_core::netbudget::global() {
+            b.set_level(level);
+        }
         if let Some((d, f)) = &*self.attached.lock().unwrap() {
             d.set_brake_level(level);
             f.set_brake_level(level);
         }
+    }
+
+    /// The level a run before this one ended with. Before [`health_loop`], which goes on from it
+    /// and is the only one to lower it: not without a probe.
+    pub fn resume(&self, level: u8) {
+        self.stats.lock().unwrap().level = level;
+        self.set_level(level);
     }
 
     fn brake_until(&self, until: Instant) {
@@ -279,13 +361,28 @@ impl Drop for Attached {
 pub async fn health_loop(
     targets: Vec<SocketAddr>,
     hub: Arc<HealthHub>,
+    when: ProbeWhen,
+    stop: watch::Receiver<bool>,
+) {
+    probe_loop(targets, hub, when, netledger::global(), stop).await;
+}
+
+async fn probe_loop(
+    targets: Vec<SocketAddr>,
+    hub: Arc<HealthHub>,
+    when: ProbeWhen,
+    ledger: &Arc<Ledger>,
     mut stop: watch::Receiver<bool>,
 ) {
     if targets.is_empty() {
         return;
     }
     let mut h = Health::default();
-    let mut esc = Escalation::default();
+    let mut esc = Escalation::from_level(hub.level(), Instant::now());
+    // What the process had sent at the last look, and when that last grew.
+    let mut contacts = 0;
+    let mut last_sent: Option<Instant> = None;
+    let mut last_sample: Option<Instant> = None;
     let mut tick = tokio::time::interval(PROBE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -293,9 +390,22 @@ pub async fn health_loop(
             _ = tick.tick() => {}
             _ = stop_requested(&mut stop) => break,
         }
-        let calm = esc.level() == 0;
-        let s = probe(&targets).await;
-        let saturated = h.push(s, calm);
+        let now = Instant::now();
+        if ledger.contacts() != contacts {
+            contacts = ledger.contacts();
+            last_sent = Some(now);
+        }
+        let since = |at: Option<Instant>| at.map(|t| now.saturating_duration_since(t));
+        if !when.due(since(last_sent), since(last_sample), h.calm(), esc.level()) {
+            continue;
+        }
+        last_sample = Some(now);
+        // While a restarted worker waits, nothing of ours is on the line whatever the level.
+        let unbraked = esc.level() == 0 || ledger.held().is_some();
+        let s = probe(&targets, ledger).await;
+        // The probe's own connections are no reason to probe.
+        contacts = ledger.contacts();
+        let saturated = h.push(s, unbraked);
         let changed = esc.update(saturated, Instant::now());
         if let Some(level) = changed {
             hub.set_level(level);
@@ -315,12 +425,13 @@ pub async fn health_loop(
         }
         match changed {
             Some(level) if saturated => tracing::warn!(
-                "DHT: router looks saturated (probe latency/loss), brake level {level}: DHT queries and TCP attempts at 1/{} of their rate",
+                "router looks saturated ({}), brake level {level}: new connections and DHT queries at 1/{} of their rate",
+                h.describe(),
                 1u32 << level
             ),
-            Some(0) => tracing::info!("DHT: router calm, brake released"),
+            Some(0) => tracing::info!("router calm, brake released"),
             Some(level) => tracing::info!(
-                "DHT: router calm, brake level {level} (1/{} of the rate)",
+                "router calm, brake level {level} (1/{} of the rate)",
                 1u32 << level
             ),
             None => {}
@@ -332,6 +443,40 @@ pub async fn health_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D150: the router health level brakes the process destination budget too. The budget is
+    /// process-wide; it is installed here with limits no unit test can reach.
+    #[test]
+    fn health_level_brakes_the_destination_budget() {
+        use magnetar_core::netbudget::{self, BudgetConfig, DestBudget};
+        netbudget::install(Arc::new(DestBudget::new(BudgetConfig::new(
+            1_000_000, 100_000.0,
+        ))));
+        let b = netbudget::global().unwrap();
+        let hub = HealthHub::new(None);
+        hub.set_level(2);
+        assert_eq!(b.level(), 2);
+        hub.set_level(0);
+        assert_eq!(b.level(), 0);
+    }
+
+    /// A level taken over from the run before brakes at once and falls as any other.
+    #[test]
+    fn a_resumed_level_brakes_and_falls() {
+        let hub = HealthHub::new(None);
+        hub.resume(2);
+        assert_eq!((hub.level(), hub.stats.lock().unwrap().level), (2, 2));
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut e = Escalation::from_level(2, t);
+        assert_eq!(e.update(false, t + s(299)), None);
+        assert_eq!(e.update(false, t + s(300)), Some(1));
+        assert_eq!(e.update(false, t + s(360)), Some(0));
+        let mut e = Escalation::from_level(2, t);
+        assert_eq!(e.update(true, t), Some(3));
+        assert_eq!(Escalation::from_level(9, t).level(), MAX_BRAKE_LEVEL);
+        assert_eq!(Escalation::from_level(0, t).update(false, t + s(999)), None);
+    }
 
     fn ms(n: u64) -> Sample {
         Some(Duration::from_millis(n))
@@ -442,6 +587,97 @@ mod tests {
         assert_eq!(e.update(false, s(36 + 370 + 300)), Some(1));
         assert_eq!(e.update(false, s(36 + 370 + 360)), Some(0));
         assert_eq!(e.update(false, s(10_000)), None);
+    }
+
+    /// Samples taken in `secs` seconds of ticks, for a process that sends something every
+    /// `sends_every` seconds, and when each was.
+    fn sampled(secs: u64, sends_every: Option<u64>, sample: impl Fn(u64) -> Sample) -> Vec<u64> {
+        let mut h = Health::default();
+        let (mut sent, mut last, mut at) = (None, None, Vec::new());
+        for t in (0..secs).step_by(PROBE_EVERY.as_secs() as usize) {
+            // The tick that sees it comes at most one tick later.
+            if sends_every.is_some_and(|e| t % e < PROBE_EVERY.as_secs()) {
+                sent = Some(t);
+            }
+            let since = |x: Option<u64>| x.map(|x| Duration::from_secs(t - x));
+            if ProbeWhen::Sending.due(since(sent), since(last), h.calm(), 0) {
+                last = Some(t);
+                at.push(t);
+                if h.push(sample(t), true) {
+                    break;
+                }
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn nothing_to_brake_nothing_probed() {
+        assert!(sampled(3600, None, |_| ms(17)).is_empty());
+        // Trackers all day: a sample per 10 s (every 2 s it would be 1800 an hour).
+        let busy = sampled(3600, Some(6), |_| ms(17)).len();
+        assert!((350..=380).contains(&busy), "{busy}");
+        // One batch in 5 min: samples only around it.
+        let rare = sampled(3600, Some(300), |_| ms(17)).len();
+        assert!((12..=70).contains(&rare), "{rare}");
+        assert!(ProbeWhen::Always.due(None, Some(PROBE_EVERY), true, 0));
+        assert!(
+            ProbeWhen::Sending.due(None, Some(PROBE_EVERY), true, 1),
+            "a brake needs samples to be released"
+        );
+    }
+
+    /// The slower pace does not cost the brake its speed: from the first bad sample it is back
+    /// to one every 2 s.
+    #[test]
+    fn a_relaxed_probe_still_catches_a_saturated_router() {
+        const AT: u64 = 1801;
+        for bad in [None, ms(122)] {
+            let at = sampled(3600, Some(6), |t| if t < AT { ms(17) } else { bad });
+            let caught = *at.last().unwrap();
+            assert!((AT..AT + 20).contains(&caught), "{bad:?}: {caught}");
+        }
+    }
+
+    #[test]
+    fn the_log_says_what_was_measured() {
+        let mut h = Health::default();
+        for _ in 0..20 {
+            h.push(ms(17), true);
+        }
+        for s in [None, None, None] {
+            h.push(s, true);
+        }
+        assert_eq!(
+            h.describe(),
+            "3 of the last 6 probes failed, median 17 ms, usually 17 ms"
+        );
+    }
+
+    /// The loop itself, against a listener of ours: silent until the process sends something.
+    #[tokio::test]
+    async fn the_loop_waits_for_something_to_brake() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        let ledger = Arc::new(Ledger::new());
+        ledger.count_local(true);
+        let (stop_tx, stop) = watch::channel(false);
+        let (l, hub) = (ledger.clone(), HealthHub::new(None));
+        let h = hub.clone();
+        let task = tokio::spawn(async move {
+            probe_loop(vec![addr], h, ProbeWhen::Sending, &l, stop).await;
+        });
+        tokio::time::sleep(PROBE_EVERY + Duration::from_millis(500)).await;
+        assert_eq!(hub.stats.lock().unwrap().probes, 0);
+        ledger.tcp_unseen(Class::Tracker, addr.ip());
+        tokio::time::timeout(PROBE_EVERY * 2, target.accept())
+            .await
+            .expect("a sample once something was sent")
+            .unwrap();
+        stop_tx.send(true).unwrap();
+        task.await.unwrap();
+        let st = hub.stats.lock().unwrap().clone();
+        assert_eq!((st.probes, st.failed), (1, 0));
     }
 
     #[test]

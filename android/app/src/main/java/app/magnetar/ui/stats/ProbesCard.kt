@@ -15,15 +15,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.magnetar.api.FleetStats
@@ -33,10 +30,10 @@ import app.magnetar.ui.common.cachedAgo
 import app.magnetar.ui.theme.ChartColors
 
 /**
- * Header probes (D117, D118): the backfill queue's progress (probed against what is left to
- * try), its states and closed outcomes, then one block per worker with its badges and backfill
- * counters, when the server sends `probe_backfill`; then "Your corrections" (D131) once the
- * user checked or added a track.
+ * Header probes (D117, D118): the backfill queue as counts (no percentage: the server reports
+ * its queue, not the whole catalogue), its states and closed outcomes, then one block per worker
+ * with its badges and backfill counters, when the server sends `probe_backfill`; then "Your
+ * corrections" (D131) once the user checked or added a track.
  */
 @Composable
 internal fun ProbesContent(fleet: FleetStats, colors: ChartColors, cachedAtMs: Long?) {
@@ -51,18 +48,7 @@ internal fun ProbesContent(fleet: FleetStats, colors: ChartColors, cachedAtMs: L
 
 @Composable
 private fun BackfillContent(fleet: FleetStats, b: ProbeBackfillStats, colors: ChartColors) {
-    val p = backfillProgress(b)
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("Backfill", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = colors.inkMuted)
-        Text(backfillPercent(p), style = MaterialTheme.typography.labelSmall, modifier = Modifier.testTag("probes_percent"))
-    }
-    LinearProgressIndicator(
-        progress = { p.fraction },
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("probes_progress")
-            .semantics { contentDescription = "Backfill " + backfillPercent(p) },
-        color = colors.good,
-        trackColor = colors.unknown.copy(alpha = 0.35f),
-    )
+    Text("Backfill queue", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = colors.inkMuted)
     for ((k, v) in backfillLines(b)) Line(k, v)
     val workers = fleet.workers
     if (workers.isNotEmpty()) {

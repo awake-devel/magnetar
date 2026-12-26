@@ -11,11 +11,9 @@ import app.magnetar.api.WorkerProbeState
 import app.magnetar.api.WorkerStats
 import app.magnetar.api.named
 import app.magnetar.ui.stats.Activity
-import app.magnetar.ui.stats.BackfillProgress
 import app.magnetar.ui.stats.StatsViewModel
 import app.magnetar.ui.stats.backfillLines
-import app.magnetar.ui.stats.backfillPercent
-import app.magnetar.ui.stats.backfillProgress
+import app.magnetar.ui.stats.backfillQueued
 import app.magnetar.ui.stats.outcomeLabel
 import app.magnetar.ui.stats.workerBackfillLines
 import app.magnetar.ui.stats.workerBadges
@@ -132,21 +130,17 @@ class ProbeStatsTest {
     }
 
     @Test
-    fun `progress is probed against what is left to try`() {
-        val p = backfillProgress(ProbeBackfillStats(waiting = 10, leased = 5, retrying = 5, remaining = 20, probed = 60))
-        assertEquals(p, BackfillProgress(60, 20))
-        assertEquals(p.total, 80L)
-        assertEquals(p.fraction, 0.75f)
-        assertEquals(backfillPercent(p, en), "75% probed")
-        // Nothing queued, nothing probed: no division by zero.
-        assertEquals(backfillProgress(ProbeBackfillStats()).fraction, 0f)
-        assertEquals(backfillPercent(backfillProgress(ProbeBackfillStats()), en), "nothing queued")
-        // Never 100% while something is left, never 0% once something is probed.
-        assertEquals(backfillPercent(BackfillProgress(9_999, 1), en), "99% probed")
-        assertEquals(backfillPercent(BackfillProgress(1, 9_999), en), "<1% probed")
-        assertEquals(backfillPercent(BackfillProgress(5, 0), en), "100% probed")
+    fun `the queue is counted, and no share of the catalogue is derived from it`() {
+        assertEquals(backfillQueued(ProbeBackfillStats(waiting = 10, leased = 5, retrying = 5, remaining = 20, probed = 60)), 20L)
+        assertEquals(backfillQueued(ProbeBackfillStats()), 0L)
         // A `remaining` lower than its parts (counts taken a moment apart) uses the parts.
-        assertEquals(backfillProgress(ProbeBackfillStats(waiting = 7, leased = 3, remaining = 0, probed = 10)).remaining, 10L)
+        assertEquals(backfillQueued(ProbeBackfillStats(waiting = 7, leased = 3, remaining = 0)), 10L)
+        assertEquals(backfillQueued(ProbeBackfillStats(remaining = -4)), 0L)
+        // A full queue beside many probes is not "almost done".
+        val m = backfillLines(ProbeBackfillStats(probed = 2_000_000, waiting = 200_000, remaining = 200_000), en).toMap()
+        assertEquals(m["Probed"], "2,000,000")
+        assertEquals(m["In the queue"], "200,000")
+        assertFalse(m.values.any { it.contains("%") })
     }
 
     @Test
@@ -154,8 +148,8 @@ class ProbeStatsTest {
         val f = json.decodeFromString(FleetStats.serializer(), newer)
         val lines = backfillLines(f.probeBackfill!!, en, nowSec = 1793000160)
         val m = lines.toMap()
-        assertEquals(m["Probed"], "770 of 2,000")
-        assertEquals(m["Remaining"], "1,230")
+        assertEquals(m["Probed"], "770")
+        assertEquals(m["In the queue"], "1,230")
         assertEquals(m["Waiting / leased / retrying"], "1,000 / 30 / 200")
         assertEquals(m["Closed"], "415")
         assertEquals(m["  no peers"], "400")

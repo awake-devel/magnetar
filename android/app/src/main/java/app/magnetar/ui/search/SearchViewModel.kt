@@ -52,6 +52,8 @@ data class SearchUiState(
     val total: Long = 0,
     /** [total] is a lower bound ("1,000+", D43). */
     val totalIsLowerBound: Boolean = false,
+    /** The server's search index is still being built: torrents are missing from [hits]. */
+    val partial: Boolean = false,
     val loading: Boolean = false,
     val loadingMore: Boolean = false,
     val endReached: Boolean = true,
@@ -65,6 +67,8 @@ data class SearchUiState(
     val notConfigured: Boolean = false,
     /** Bumped for every new first page, so the list scrolls back to the top. */
     val generation: Int = 0,
+    /** More results match, but the server lists no further than [SearchQuery.MAX_OFFSET]. */
+    val atOffsetLimit: Boolean = false,
     /** The server's `/health` features (empty until it answered). */
     val features: Set<String> = emptySet(),
 ) {
@@ -214,10 +218,15 @@ class SearchViewModel(
 
     private suspend fun run(r: SearchRequest) {
         moreJob?.cancel()
-        _state.update { it.copy(loading = true, loadingMore = false, error = null, notConfigured = false) }
+        _state.update {
+            it.copy(loading = true, loadingMore = false, error = null, notConfigured = false, atOffsetLimit = false)
+        }
         if (!repo.settings.value.hasServer) {
             _state.update {
-                it.copy(loading = false, notConfigured = true, hits = emptyList(), total = 0, cachedAtMs = null, endReached = true)
+                it.copy(
+                    loading = false, notConfigured = true, hits = emptyList(), total = 0, partial = false, cachedAtMs = null,
+                    endReached = true,
+                )
             }
             return
         }
@@ -229,7 +238,7 @@ class SearchViewModel(
             _state.update {
                 it.copy(
                     hits = visible(cached.value.hits, r, known), total = cached.value.total,
-                    totalIsLowerBound = cached.value.totalIsLowerBound, cachedAtMs = cached.savedAtMs,
+                    totalIsLowerBound = cached.value.totalIsLowerBound, partial = cached.value.partial, cachedAtMs = cached.savedAtMs,
                     endReached = true, generation = it.generation + 1,
                 )
             }
@@ -248,7 +257,7 @@ class SearchViewModel(
                 // Same first hit as the preview: keep the scroll position.
                 val sameTop = it.cachedAtMs != null && it.hits.firstOrNull()?.infohash == hits.firstOrNull()?.infohash
                 it.copy(
-                    hits = hits, total = page.total, totalIsLowerBound = page.totalIsLowerBound,
+                    hits = hits, total = page.total, totalIsLowerBound = page.totalIsLowerBound, partial = page.partial,
                     loading = false, error = null, offline = false, cachedAtMs = null,
                     endReached = page.hits.size < SearchQuery.DEFAULT_LIMIT,
                     generation = if (sameTop) it.generation else it.generation + 1,
@@ -261,14 +270,14 @@ class SearchViewModel(
             throw e
         } catch (e: ApiException) {
             if (e is ApiException.NotConfigured) {
-                _state.update { it.copy(loading = false, notConfigured = true, hits = emptyList(), total = 0) }
+                _state.update { it.copy(loading = false, notConfigured = true, hits = emptyList(), total = 0, partial = false) }
                 return
             }
             _state.update {
                 val keep = e.isOffline && cached != null
                 it.copy(
                     loading = false, error = e.userMessage(), offline = e.isOffline,
-                    hits = if (keep) it.hits else emptyList(), total = if (keep) it.total else 0,
+                    hits = if (keep) it.hits else emptyList(), total = if (keep) it.total else 0, partial = keep && it.partial,
                     cachedAtMs = if (keep) it.cachedAtMs else null, endReached = true,
                 )
             }
@@ -290,6 +299,10 @@ class SearchViewModel(
         val s = _state.value
         val r = requests.value ?: return
         if (s.loading || s.loadingMore || s.endReached || s.hits.isEmpty() || s.cachedAtMs != null || shownSeq != r.seq) return
+        if (s.hits.size >= SearchQuery.MAX_OFFSET) {
+            _state.update { it.copy(endReached = true, atOffsetLimit = true) }
+            return
+        }
         _state.update { it.copy(loadingMore = true) }
         moreJob = viewModelScope.launch {
             try {
@@ -298,10 +311,13 @@ class SearchViewModel(
                 _state.update {
                     val known = it.hits.mapTo(HashSet()) { h -> h.infohash }
                     val merged = it.hits + visible(page.hits, r, s.features).filter { h -> h.infohash !in known }
+                    val exhausted = page.hits.size < SearchQuery.DEFAULT_LIMIT ||
+                        (!page.totalIsLowerBound && merged.size >= page.total)
+                    val capped = !exhausted && merged.size >= SearchQuery.MAX_OFFSET
                     it.copy(
-                        hits = merged, total = page.total, totalIsLowerBound = page.totalIsLowerBound, loadingMore = false,
-                        endReached = page.hits.size < SearchQuery.DEFAULT_LIMIT ||
-                            (!page.totalIsLowerBound && merged.size >= page.total),
+                        hits = merged, total = page.total, totalIsLowerBound = page.totalIsLowerBound,
+                        partial = page.partial, loadingMore = false,
+                        endReached = exhausted || capped, atOffsetLimit = capped,
                     )
                 }
             } catch (e: CancellationException) {

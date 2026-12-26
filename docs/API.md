@@ -14,7 +14,10 @@ Rust field names, and enum values are in `snake_case`. ARCHITECTURE.md §6 has t
   `yes`/`no` or `on`/`off`. An unknown parameter is ignored. A bad value for a known one gives 400.
 - **JSON bodies**: at most 8 MiB. Unknown fields are ignored.
 - **Older servers**: newer fields have a default, so an older server's answer still parses.
-- **Time limit**: the server cuts a request after 60 s with a plain 408, not the JSON error below.
+- **Time limit**: the server cuts a request after 60 s with a plain 408, not the JSON error below. A
+  read of the database ends after 15 s with a 500, and stops when its client leaves (D200).
+- **Expensive reads are bounded** (D201): searches and facet counts wait their turn when many run at
+  once, and a cached chart or graph is computed once for all who ask. Nobody gets a 503 for it.
 
 Try it:
 
@@ -36,21 +39,27 @@ curl -H "Authorization: Bearer $MAGNETAR_API_TOKEN" 'http://127.0.0.1:8787/api/v
 | 404 | `not_found` | |
 | 413 | `too_many_events` | More than 500 events in one batch |
 | 429 | `rate_limited` | Wait for the number of seconds in `Retry-After` |
-| 500 | `store`, `internal` | Database or internal error. The details are only in the server log |
+| 500 | `store`, `internal` | Database, search index or internal error. The details are only in the server log |
 | 502 | `upstream`, `refused` | A relay, tracker or other service failed, or refused |
-| 503 | `search_index_unavailable` | The search index is still building, or is turned off |
+| 503 | `search_index_unavailable` | Facets and breakdowns only: no complete search index yet |
 | 503 | `downloads_unavailable` | The server runs without the download engine |
-| 504 | `timeout` | A relay, tracker or other service did not answer in time |
+| 503 | `budget` | The server may not contact more addresses for now (`MAGNETAR_NET_DESTS`, D150) |
+| 504 | `timeout` | A relay, tracker or other service did not answer in time, or a seed check had no room |
+
+The worker routes have more codes, see "Crawl workers".
 
 ### Feature detection
 
 `GET /health` answers `{"status", "version", "db", "features": [...]}`. A client should hide what the
-server does not list.
+server does not list. `status` is `ok`, or `degraded` when a background loop of the server died (D147;
+the log says which one). `db` says whether the database answers.
 
 - **Always listed by this version**: `filters`, `facet_set`, `media_releases`, `liveness_history`, `stats`,
   `graphs`, `adult_filter`, `origin`, `saved_search_poll`, `browse_checked_dht`, `crawl_sources`,
   `crawl_map`, `probe_filters`, `probe_kinds`, `probe_corrections`, `probe_file_kinds`.
-- **Listed only when on**: `dht` (the server runs the DHT crawler) and `workers` (worker tokens are set).
+- **Listed only when on**: `workers` (worker tokens are set).
+- **Not listed any more**: `dht`. The server has no DHT crawler of its own since D156: the workers
+  crawl. `dht` in the stats answers is always null.
 
 ## Endpoints
 
@@ -58,12 +67,12 @@ server does not list.
 
 | Need | Endpoint | Notes |
 |---|---|---|
-| Search or browse | `GET` or `POST /api/v1/search` | Answers `SearchPage {hits, total, source, total_is_lower_bound}`. Parameters: [below](#search-parameters) |
-| Filter counts | `GET /api/v1/facets?field=...&size=20` plus search parameters, or `POST /api/v1/facets` with `{query, fields, size, sizes}` | How many results each filter value has (docs/FILTERS.md). `field` is required on `GET`. `size` is at most 200, or 512 for `probe_file_kind`. `sizes` sets it per field. 503 without the search index |
+| Search or browse | `GET` or `POST /api/v1/search` | Answers `SearchPage {hits, total, source, total_is_lower_bound, partial}`. Parameters: [below](#search-parameters) |
+| Filter counts | `GET /api/v1/facets?field=...&size=20` plus search parameters, or `POST /api/v1/facets` with `{query, fields, size, sizes}` | How many results each filter value has (docs/FILTERS.md). `field` is required on `GET`. `size` is at most 200, or 512 for `probe_file_kind`. `sizes` sets it per field. 503 while no complete search index answers |
 | File-kind names | `GET /api/v1/probe/file-kinds` | The same for the life of a server version. See "Header probes" |
-| One torrent | `GET /api/v1/torrents/{infohash}` | `TorrentDetail`: summary, `magnet`, files, description, events, comments, trackers, `trust`, `media` for a matched title, `dht` for a torrent found in the DHT, `probe` when it was probed. 404 when unknown |
-| Check seeds now | `POST /api/v1/torrents/{infohash}/liveness` | `Liveness {seeders, leechers, dht_peers_est, source, checked_at, expires_at, ...}`. Takes up to 30 s. Within a minute of the last check you get the stored result. More than 20 checks a minute on the whole server gives 429 |
-| Seed history | `GET /api/v1/torrents/{infohash}/liveness-history?days=90` | Oldest first. 90 days is the default and the maximum |
+| One torrent | `GET /api/v1/torrents/{infohash}` | `TorrentDetail`: summary, `magnet`, files, description, events, comments, trackers, `trust`, `media` for a matched title, `dht` for a torrent found in the DHT, `probe` when it was probed. `comments` holds the newest 500, oldest first; `comments_total` is the number of all (absent from older servers, D216). 404 when unknown |
+| Check seeds now | `POST /api/v1/torrents/{infohash}/liveness` | `Liveness {seeders, leechers, dht_peers_est, source, checked_at, expires_at, ...}`. Takes up to 30 s. A check without an answer returns the stored result. Within a minute of the last check you get the stored result. More than 20 checks a minute on the whole server, or 2 at once, gives 429 |
+| Seed history | `GET /api/v1/torrents/{infohash}/liveness-history?days=90` | Oldest first, at most one point a day. 90 days is the default and the maximum |
 | Correct a probe result | `POST /api/v1/torrents/{infohash}/probe/corrections`, `DELETE .../corrections/{id}` | See "Track corrections" |
 
 A search hit (`TorrentSummary`) holds, among others, `title`, `category`, `total_size`, `file_count`,
@@ -71,6 +80,15 @@ A search hit (`TorrentSummary`) holds, among others, `title`, `category`, `total
 (`nostr`, `dht`, `both`), `media_id`, `media_title`, `media_year`, `media_kind`, `media_rating`,
 `attrs` (resolution, languages and so on) and `matched_file`. `best_peers` is the larger of the
 tracker's seeders and the DHT estimate: show it when `seeders` is null.
+
+`liveness.source` says who gave the counts: `udp` or `http` (a tracker), `dht` (an estimate) or
+`dht_values` (peers counted one by one), and `none` when nobody has answered yet. `discovery` is no
+check: the count is the peers known when a worker fetched the metadata (D179). Say so instead of
+showing it as a check.
+
+`partial: true` means that the search index does not hold every torrent yet: it is being built, newest
+torrents first, and no older index can answer. More results may come: tell the user (D217). `total` is then a lower bound
+(`total_is_lower_bound`); in all other cases it is exact.
 
 ### Search parameters
 
@@ -80,7 +98,7 @@ tracker's seeders and the DHT estimate: show it when `seeders` is null.
 | `cat` | `categories` | |
 | `min_size`, `max_size` | same | Bytes |
 | `since`, `until` | same | Unix time |
-| `min_seeders`, `hide_dead` | same | |
+| `min_seeders`, `hide_dead` | same | `hide_dead` leaves out torrents whose last answer was zero peers, however old that answer is |
 | `min_trust` | same | Left out = the server's threshold |
 | `adult` | `include_adult` | Off by default. Category `porn` shows adult torrents too. They are hidden, never deleted |
 | `sort` | same | `relevance` (default), `date`, `size`, `seeders`, `rating`. Without text, `relevance` means `date` |
@@ -92,8 +110,11 @@ tracker's seeders and the DHT estimate: show it when `seeders` is null.
 | `origin` | `origins` | `nostr`, `dht` |
 | `probe_*` | `probe_*` | See "Header probes" |
 
-**Browsing hides unchecked DHT torrents** (D76): with no text and no `origin` or `probe_*` filter, a
-torrent known only from the DHT is listed once a seed check has found peers.
+A list holds at most 400 distinct values, else 400 `invalid`.
+
+**Browsing hides DHT torrents without peers** (D76): with no text and no `origin` or `probe_*` filter, a
+torrent known only from the DHT is listed when the last count found peers. A freshly fetched one counts:
+peers have just served its metadata (D179).
 
 ### Titles
 
@@ -107,10 +128,10 @@ torrent known only from the DHT is listed once a seed check has found peers.
 
 | Endpoint | Notes |
 |---|---|
-| `GET /api/v1/stats` | Totals, and the state of the crawler, search index, seed checks, DHT and workers |
-| `GET /api/v1/stats/breakdown?field=...&top=...` plus search parameters, or `POST` with a `BreakdownRequest` | Top values per field, over the whole index. `file_group` narrows the `file_kind` field. 503 without the search index |
+| `GET /api/v1/stats` | Totals, and the state of the crawler, search index, seed checks and workers |
+| `GET /api/v1/stats/breakdown?field=...&top=...` plus search parameters, or `POST` with a `BreakdownRequest` | Top values per field, over the whole index. `file_group` narrows the `file_kind` field. 503 while no complete search index answers |
 | `GET /api/v1/stats/timeseries?metric=a,b&bucket=day&since=...` | `bucket`: `hour` or `day` (default) |
-| `GET /api/v1/stats/health` | Seed-check, search-index and attribute backlogs, relay health, Nostr crawler and DHT state |
+| `GET /api/v1/stats/health` | Seed-check and search-index backlogs, relay health, Nostr crawler state |
 | `GET /api/v1/stats/sources`, `GET /api/v1/stats/map` | See "Crawl map" |
 | `GET /api/v1/graphs/wot`, `/relays`, `/media/{id}`, `/swarm/{infohash}` | `Graph {kind, nodes, edges, truncated, note}` |
 
@@ -143,8 +164,18 @@ These two need the API token. A web session cookie does not open them.
 
 | Endpoint | Notes |
 |---|---|
-| `POST /api/v1/events/batch` | Add signed Nostr events: `{"events": [...]}`, at most 500. Answers `{"results": [{"id", "accepted", "duplicate", "message"}]}` |
+| `POST /api/v1/events/batch` | Add signed Nostr events: `{"events": [...]}`, at most 500. Answers `{"results": [{"id", "accepted", "duplicate", "message"}]}`, in the order of the events |
 | `GET /relay` | WebSocket: a Nostr relay (NIP-01) with NIP-77 sync over the server's events. Clients that cannot set headers may use `/relay?token=<API token>`. Limits: 16 MiB per message, 32 subscriptions, 10 filters per request |
+
+What the answers mean, on both:
+
+- An event the server has already is `duplicate: already have this event` and counts as accepted. Its id
+  decides, before any signature is checked, so a changed copy under the same id gets the same answer and
+  changes nothing.
+- `invalid: event cannot be stored`: the database refuses a value of this event, and would refuse it
+  again. The other events of the batch are not affected.
+- `error: ...`: the database failed. Every event of that part of the batch gets it, and nothing of the
+  part was stored: send them again.
 
 ## Saved-search notifications (D77)
 
@@ -157,6 +188,8 @@ These two need the API token. A web session cookie does not open them.
               "hits": [TorrentSummary, …], "truncated": false}]}
 ```
 
+- The poll waits for the search index: while it does not cover every torrent yet, the answer has no
+  hits and the same `watermark`, so nothing is skipped.
 - Stateless on the server: nothing is written. The client stores `watermark` and sends it back
   as `since`. So two phones, a phone and the server's own ntfy notifier (D25) never take each
   other's new hits.
@@ -167,9 +200,9 @@ These two need the API token. A web session cookie does not open them.
   that reaches the server late with an older `created_at` than the watermark is not reported
   (Nostr events are accepted up to 15 min in the future, so a watermark cannot run ahead by
   more than that). The same holds for a DHT torrent stored long after it was first sighted
-  (its `created_at` is the first sighting), and for a saved search with no text, where D76
-  lists a DHT-only torrent only after a seed check: such a torrent can predate the watermark by
-  the time it becomes visible. A per-arrival watermark would need an arrival time in the
+  (its `created_at` is the first sighting). A torrent also shows up to a minute after it was
+  stored (`MAGNETAR_SEARCH_COMMIT_SECS`): one stored in the last minute before a client's first
+  poll is not reported to it. A per-arrival watermark would need an arrival time in the
   search index; not done.
 - `adult=1` adds the client's adult switch to every query; otherwise each saved query's own
   `include_adult` applies.
@@ -190,10 +223,30 @@ top 50 networks, `available`/`reason` when the geo database is off or missing, a
 API token gets 401 there. All are `POST`: `hello`, `heartbeat`, `liveness/lease`,
 `liveness/results`, `liveness/release`, `dht/triage`, `dht/results`, `probe/lease` and
 `probe/release`, with the header `X-Magnetar-Worker-Api: 1`. Their own error codes are
-`workers_disabled` (403), `worker_api_mismatch` (409) and `busy` (503 with `Retry-After`).
-`GET /api/v1/stats` has `workers` (one `WorkerStats` per
-configured worker: connected, version, leases held, seed results and metadata per minute, DHT
-state; empty without workers).
+`workers_disabled` (403), `worker_api_mismatch` (409) and `busy` (503 with `Retry-After`: all
+slots for this worker are taken, or a row it needs stayed locked for 5 s; the same request may be
+sent again). The two uploads (`liveness/results`, `dht/results`) have 60 s to send their body,
+else 408, and are then written to their end, whoever still waits (D199).
+
+`GET /api/v1/stats` has `workers`: one `WorkerStats` per configured worker, empty without workers.
+It holds connected, version, leases held (counted at most every 30 s), seed results and metadata
+per minute, the DHT state, and `net`, what the worker costs its line (D158, D161; absent from
+older workers):
+
+- `net.ledger`: addresses contacted in the last 300 s (`dests_300s`), new flows per second, router
+  entries (estimated), and totals per kind of sender.
+- `net.line`: the limits of the line, what counts against them, and how many units of work got their
+  room (`admitted`) or not (`refused`), by kind.
+- `net.conntrack`, `net.conntrack_max`, `net.conntrack_ceiling`, `net.dns_loss`: what the worker's own
+  machine sees.
+- `net.paused` (`conntrack`, `dns_loss`, `restart` or `dns_baseline`), `net.pauses`, `net.paused_secs`.
+- `dht.collect`: how peers were found (`method` `source` or `lookup`), `dht.source`: questions to the
+  nodes that named a hash, `dht.connects` and `dht.probe.connects`: TCP attempts and how they ended.
+
+Fields of the worker protocol, all optional (worker API stays 1): `dht` in the lease request and in
+`liveness/results` (false = this worker does not ask the DHT, D177; default true), `retry` in a triage
+(sent before without an answer, D157), and the failure code `not_tried` (no packet was sent, so it is
+no attempt, D159).
 
 Worker wire additions for header probes (D117, docs/PROBES.md), all optional (worker API stays
 1): `DhtResult.probe` (`ProbeReport {v, status, bytes_in, uploaded, peers, files: [ProbeFile]}`,
@@ -203,7 +256,8 @@ Probe backfill (D118, docs/PROBES.md §10), all optional too: the routes `probe/
 `probe/release`, `DhtAck.backfill_stored` (new DHT rows from backfill dicts, not in `stored`),
 `WorkerDhtState.discover` and `.backfill` (`WorkerBackfillState`),
 `WorkerStats.backfill_*_total`, and `StatsResponse.probe_backfill` (`ProbeBackfillStats`: the
-server's queue, absent without workers).
+server's queue, absent without workers). The queue holds the best 200,000 torrents or so, not the
+catalogue: `waiting` and `remaining` count what is in it, so do not make a percentage of them (D181).
 
 ## Header probes (D117)
 
@@ -233,8 +287,9 @@ never send it; the Android app shows it as the detail's "Detected" card since D1
 ```
 
 - `index` points into `files` of the same response (the Nostr event's list when there is one,
-  else the DHT row's); `path` is that entry's path. A probed file the shown list does not hold
-  (matched by path, with or without the root folder, and size) is left out.
+  else the one of the metadata fetched from the DHT); `path` is that entry's path. A probed file
+  the shown list does not hold (matched by path, with or without the root folder, and size) is
+  left out, and so is one beyond the 5,000 files the server stores.
 - `label` is a sniff label id (`video.mkv`, `game.ps5.pkg`, `exe.pe`, …), `confidence` 80–100.
 - `verified`: the bytes the detection read were SHA-1 checked against the torrent's piece
   hashes; `false` means 16 KiB blocks from one peer, not checked (docs/PROBES.md §3).
@@ -277,8 +332,7 @@ kinds". A server without `probe_kinds` ignores the fields and answers unfiltered
 only to a server that lists it.
 
 File kinds (D137–D139, `features` lists `probe_file_kinds`): `SearchQuery.probe_file_kinds`
-(query string `probe_file_kind`, comma list or repeated; at most 400 distinct values, else 400
-`invalid`), the facet `probe_file_kind` (groups and labels of every probed file in one facet),
+(query string `probe_file_kind`, comma list or repeated), the facet `probe_file_kind` (groups and labels of every probed file in one facet),
 `FacetsRequest.sizes` (per-field size, `{"probe_file_kind": 400}`, capped at 512 for that
 field and 200 for the others; `GET /api/v1/facets?field=probe_file_kind&size=400` uses the
 same cap), the Stats breakdowns `file_group` / `file_kind` with `BreakdownRequest.file_group`
@@ -301,8 +355,9 @@ for the life of a server version: cache it keyed by `/health` `version`.
 ]}
 ```
 
-(Shortened: every group and label is listed.) A group value (`video`) matches any of its labels, a label value only itself (`exe.pe` is not
-`exe.pe.dotnet`); every probed file counts, verified or not (docs/FILTERS.md "File kind"). A
+(Shortened: every group and label is listed.) A group value (`video`) matches any of its labels, a
+label value only itself (`exe.pe` is not `exe.pe.dotnet`); every probed file counts, verified or
+not (docs/FILTERS.md "File kind"). A
 server without `probe_file_kinds` ignores the field and answers unfiltered: send it, the facet,
 `sizes`, `file_group` and the catalogue call only to a server that lists it.
 
@@ -310,9 +365,9 @@ server without `probe_file_kinds` ignores the field and answers unfiltered: send
 
 `features` lists `probe_corrections`. The user corrects, per audio and subtitle track, what VLC
 shows: the language, the kinds, the name, a track that does not exist, and a track the probe
-missed. Corrections are stored apart from the detection, survive every re-probe, and apply
-everywhere: the detail's `probe`, the stored tags, both search paths and the facet counts
-(docs/PROBES.md §12, docs/FILTERS.md). Not correctable: codec, resolution, HDR.
+missed. Corrections are stored apart from the detection, survive every re-probe and even the
+torrent (they apply again when it comes back), and apply everywhere: the detail's `probe`, the
+stored tags, search and the facet counts (docs/PROBES.md §12, docs/FILTERS.md). Not correctable: codec, resolution, HDR.
 
 | Route | Body | Answer |
 |---|---|---|
@@ -396,7 +451,7 @@ What the detail adds (every field defaulted, absent ones left out):
 }
 ```
 
-- `dht_index` (always sent): the file's index in the DHT row's list, what `file` names.
+- `dht_index` (always sent): the file's index in the list of the fetched metadata, what `file` names.
 - Track values are **effective**: the detection with the correction's fields replaced. `pos`
   (always set on a detected track) is its 0-based position; the app shows "Track {pos+1}" as
   VLC numbers them. An added track has no `pos` and an empty `codec`.
@@ -437,7 +492,7 @@ unchanged: the app and the workers send `Authorization: Bearer`.
 
 | Route | Auth | Answer |
 |---|---|---|
-| `POST /api/v1/web/login` `{"token": "…"}` | none | 200 `{"csrf", "expires_at", "created_at", "ntfy"}` + `Set-Cookie`; 401 `unauthorized` ("token rejected"); 400 `invalid_body` for bad JSON; 415 when not `application/json`; 413 over 1 KiB; 403 `forbidden` when `Sec-Fetch-Site` is present and not `same-origin`/`none`; 429 `rate_limited` + `Retry-After` after 5 failed sign-ins in a rolling minute (server-wide, the right token included) |
+| `POST /api/v1/web/login` `{"token": "…"}` | none | 200 `{"csrf", "expires_at", "created_at", "ntfy"}` + `Set-Cookie`; 401 `unauthorized` ("token rejected"); 400 `invalid_body` for bad JSON; 415 when not `application/json`; 413 over 1 KiB; 403 `forbidden` when `Sec-Fetch-Site` is present and not `same-origin`/`none`; 429 `rate_limited` + `Retry-After` for a wrong token after 5 failed sign-ins in a rolling minute, server-wide. The right token always signs in (D203) |
 | `GET /api/v1/web/session` | cookie | 200 `{"csrf", "expires_at", "created_at", "ntfy"}` or 401 |
 | `POST /api/v1/web/logout[?all=1]` | cookie + CSRF | 204 + a clearing `Set-Cookie` (`Max-Age=0`); `all=1` ends every web session |
 
@@ -448,9 +503,14 @@ unchanged: the app and the workers send `Authorization: Bearer`.
   expiry, on sign-out, or when `MAGNETAR_API_TOKEN` changes.
 - `ntfy`: whether a topic is configured (the `ntfy.topic` setting or `MAGNETAR_NTFY_TOPIC`), so
   the UI can say whether saved-search alerts go out. The web UI uses no browser push.
-- The cookie is accepted only on `/api/v1/…` routes, never on `/relay`, `/api/v1/worker/*`,
-  `/api/v1/events/batch` or `/api/v1/downloads*` (those need the bearer token), and only when
-  no `Authorization` header is sent (a wrong bearer token is not rescued by a cookie).
+- The cookie is accepted only on the routes the web UI calls (D153): `/api/v1/search`,
+  `/api/v1/facets`, `/api/v1/probe/file-kinds`, `/api/v1/stats` and `/api/v1/stats/*`,
+  `/api/v1/torrents/*`, `/api/v1/media/*`, `/api/v1/graphs/*`, `/api/v1/settings/trust`,
+  `/api/v1/saved-searches` and `/api/v1/saved-searches/*`. Every other route needs the bearer
+  token: `/relay`, `/api/v1/worker/*`, `/api/v1/events/batch`, `/api/v1/downloads*`,
+  `/api/v1/relays`, `/api/v1/trust/*`, `/api/v1/overrides/*`, and any route added later until
+  it is put on the list (`web_auth::cookie_allowed`). The cookie counts only when no
+  `Authorization` header is sent (a wrong bearer token is not rescued by a cookie).
 - CSRF: with the cookie, every method other than GET, HEAD and OPTIONS needs
   `X-CSRF-Token: <csrf>` and a `Sec-Fetch-Site` that is absent, `same-origin` or `none`;
   otherwise 403 `{"error": "forbidden", "message": "missing or bad CSRF token"}`.

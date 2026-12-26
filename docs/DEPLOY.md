@@ -15,12 +15,12 @@ neither installs systemd units, timers or udev rules.
 | Guide | [DOCKER.md](DOCKER.md) | [LINUX.md](LINUX.md) |
 
 The server applies database migrations when it starts. An older version then refuses to start
-on that database, so take a dump before every update.
+on that database, so take a dump before every update. A database of 2026 is not migrated: its torrents are copied into a
+new one ([DOCKER.md](DOCKER.md#changing-over-from-a-version-of-2026)).
 
-> **On a home internet line**, read "Network load" in the [README](../README.md#network-load)
-> first. A default server contacts more addresses than a consumer router may take. Set
-> `MAGNETAR_DOWNLOADS=false`, `MAGNETAR_LIVENESS_DHT=false` and `MAGNETAR_LIVENESS_DHT_QPS=1` (it
-> paces the tracker contacts of the seed checks), and leave `MAGNETAR_DHT` at `off`.
+> **On a home internet line**, the defaults are the careful ones: no DHT, no download engine, at most 1,024 different
+> addresses in 5 minutes. Before you turn on downloads or start a crawl worker, read "Network load" in the
+> [README](../README.md#network-load).
 
 ## Which one for which device
 
@@ -29,7 +29,7 @@ on that database, so take a dump before every update.
 | Linux PC or home server (x86_64 or arm64) | Docker Compose, or the binary if you already run Postgres | any distribution |
 | Synology NAS, x86_64 models | Docker Compose through **Container Manager** (DSM 7.2+) | **UNVERIFIED** on a real DSM. ARM models are not a target; 32-bit ARM has no image |
 | Raspberry Pi 4 or 5 | Docker Compose, or the `aarch64` binary | needs a 64-bit system (`uname -m` prints `aarch64`) and an SSD for Postgres. The full server is **UNVERIFIED** on a Pi; the binary has run as a crawl worker on a Pi 3B (v0.3.1) |
-| VPS | Docker Compose | never publish port 8787 on the public interface without HTTPS |
+| VPS | Docker Compose | never publish port 8787 on the public interface: put Tailscale or a [reverse proxy](#reverse-proxy-with-tls) in front |
 | Mac or Windows | Docker Desktop, Docker Compose | **UNVERIFIED**. Works only while the machine is awake |
 
 A phone cannot be the server. The old Termux setup was removed, because Android stops programs
@@ -40,7 +40,7 @@ that run for a long time in the background.
 1. Get the files and create the settings file:
 
    ```sh
-   git clone --branch v0.3.2-redeploy1 https://github.com/awake-devel/magnetar
+   git clone --branch v0.4.0 https://github.com/awake-devel/magnetar
    cd magnetar
    cp .env.example .env && chmod 600 .env
    ```
@@ -51,9 +51,8 @@ that run for a long time in the background.
    |---|---|
    | `POSTGRES_PASSWORD` | the output of `openssl rand -hex 24` |
    | `MAGNETAR_API_TOKEN` | the output of `openssl rand -hex 32` |
-   | `MAGNETAR_VERSION` | `0.3.2-redeploy1` (the default, `latest`, is an older version) |
-   | `MAGNETAR_DOWNLOADS`, `MAGNETAR_LIVENESS_DHT` | `false` on a home line |
-   | `MAGNETAR_LIVENESS_DHT_QPS` | `1` on a home line |
+   | `MAGNETAR_VERSION` | `0.4.0`, so that an update happens when you decide it |
+   | `POSTGRES_SHARED_BUFFERS` | only with less than 8 GB of memory: about a quarter of it, such as `1GB` for 4 GB (default `2GB`) |
 
 3. Start it:
 
@@ -66,14 +65,14 @@ that run for a long time in the background.
 Without git, download the source archive of the tag, which holds the same files:
 
 ```sh
-curl -fL https://github.com/awake-devel/magnetar/archive/refs/tags/v0.3.2-redeploy1.tar.gz | tar xz
-cd magnetar-0.3.2-redeploy1
+curl -fL https://github.com/awake-devel/magnetar/archive/refs/tags/v0.4.0.tar.gz | tar xz
+cd magnetar-0.4.0
 ```
 
 Then continue with `cp .env.example .env` above. Keep using this folder when you update: Compose
 names the database volume after it ([Updating without git](DOCKER.md#updating-without-git)).
 
-[DOCKER.md](DOCKER.md) covers storage, updates, backups, limits, the DHT crawler and workers. By
+[DOCKER.md](DOCKER.md) covers storage, updates, backups, limits and workers. By
 default the API is published on `127.0.0.1:8787` only.
 
 ## Native binary
@@ -111,8 +110,16 @@ tailnet. Tailscale is optional: Magnetar does not depend on it.
 
 ### Reverse proxy with TLS
 
+**Never open the server's own port to the internet, not even behind a TLS tunnel that only forwards bytes.** The server limits neither the
+time a client takes to send its headers nor the number of connections, so anyone could tie it up. The proxy has to
+limit both, refuse request headers over 16 KB, and slow down clients that keep failing to sign in (the server does so
+only for wrong tokens in total, not per client, D203).
+
 The app and the web UI only need plain HTTPS forwarding. Nostr clients that use `/relay` also
 need WebSocket upgrades, and crawl workers send uploads of up to 32 MB.
+
+> **The two short blocks below are for a tailnet or a LAN.** They contain none of the limits just named. Do not use them on the
+> internet as they are.
 
 Caddy handles certificates and WebSockets by itself:
 
@@ -134,6 +141,27 @@ location / {
     client_max_body_size 32m;
 }
 ```
+
+**On the internet**, add the limits. For nginx, these are values to start from, **UNVERIFIED**:
+
+```nginx
+# outside every server block (the http level):
+limit_conn_zone $binary_remote_addr zone=magnetar_conn:10m;
+limit_req_zone $binary_remote_addr zone=magnetar_login:10m rate=10r/m;
+
+# inside your HTTPS server block, beside the location above:
+client_header_timeout 10s;             # slow headers
+large_client_header_buffers 2 8k;      # about 16 KB of headers
+limit_conn magnetar_conn 50;           # connections per client address
+
+location = /api/v1/web/login {         # sign-in attempts
+    limit_req zone=magnetar_login burst=5 nodelay;
+    proxy_pass http://127.0.0.1:8787;
+}
+```
+
+For Caddy, the first two are global options, in `servers`: `timeouts { read_header 10s }` and `max_header_size 16KB`. Standard
+Caddy limits neither connections nor requests per client: that needs a plugin, or a firewall in front (**UNVERIFIED**).
 
 On Synology, Control Panel > Login Portal > Advanced > Reverse Proxy does the same. Add the
 **WebSocket** custom header to the rule.

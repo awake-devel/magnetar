@@ -19,11 +19,12 @@ export function createResults(deps) {
   const { ctx, controller } = deps;
   const offline = h("div", { class: "results-banner" });
   const count = h("p", { class: "result-count", role: "status" });
+  const partial = h("p", { class: "result-count", role: "status" });
   const list = h("ul", { class: "result-list", "aria-label": "Results" });
   const footer = h("div", { class: "result-footer" });
   const sentinel = h("div", { class: "sentinel", "aria-hidden": "true" });
   const empty = h("div", { class: "result-empty" });
-  const el = h("div", { class: "results" }, offline, count, empty, list, footer, sentinel);
+  const el = h("div", { class: "results" }, offline, count, partial, empty, list, footer, sentinel);
   let shownGeneration = -1;
   let shownCount = 0;
   let rebuild = false;
@@ -76,6 +77,7 @@ export function createResults(deps) {
     count.textContent = v.hits.length > 0 || (v.ran && !v.loading && !v.error)
       ? resultsText(v.total, v.lowerBound) + (v.cachedAt != null ? ` · ${cachedAgo(v.cachedAt)}` : "")
       : "";
+    partial.textContent = v.partial ? "The search index is still being built: some torrents are missing." : "";
     /** @type {Node[]} */
     const e = [];
     if (v.error && v.hits.length === 0) {

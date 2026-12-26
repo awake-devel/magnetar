@@ -1,23 +1,25 @@
-//! Track corrections (D128–D131, docs/PROBES.md §12) against a scratch schema: the API writes
-//! them over the stored detection, the detail and the stored tags carry the effective tracks,
-//! both search paths and the facet counts follow through the change log, a re-probe (D127's
-//! v1 → v2 included) keeps them, and the stats count the detector's accuracy. Needs
-//! MAGNETAR_TEST_DATABASE_URL (else SKIPPED). Loopback only.
+//! Track corrections (D128–D131, docs/PROBES.md §12) on the database schema: the API writes them
+//! over the stored detection, the detail and the stored tags carry the effective tracks, the search
+//! and the facet counts follow through the change log, a re-probe (D127's v1 → v2 included) keeps
+//! them, and the stats count the detector's accuracy. The writes themselves and their locks are
+//! `db_probes`. Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED). Loopback only.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use magnetar_core::api::ProbeCorrectionRequest;
 use magnetar_core::model::{ProbeFile, ProbeInfo};
 use magnetar_core::query::SearchQuery;
 use magnetar_core::store::Store;
 use magnetar_server::PgStore;
+use magnetar_server::db::probes::{Upload, corrections, finish};
+use magnetar_server::db::torrents::forget_dicts;
 use magnetar_server::fleet::proto::ProbeReport;
-use magnetar_server::search_index::{self, SearchIndex, load};
-use magnetar_server::{probe_fix, probes};
+use magnetar_server::probes;
+use magnetar_server::search_index::{self, SearchIndex};
 use serde_json::{Value as J, json};
 
+use crate::common::fixtures::*;
 use crate::common::*;
 
 const SIZE: u64 = 6_000_000_000;
@@ -31,54 +33,19 @@ fn q(text: &str) -> SearchQuery {
     }
 }
 
-struct Ix {
-    idx: Arc<SearchIndex>,
-    dir: PathBuf,
-}
+/// A directory of an index, removed at the end.
+struct Dir(PathBuf);
 
-impl Drop for Ix {
+impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-async fn index_for(store: &PgStore) -> Ix {
-    let dir = std::env::temp_dir().join(format!("magnetar-ix-{:016x}", rand::random::<u64>()));
-    let id = load::database_id(store.pool()).await.unwrap();
-    let idx = SearchIndex::open_async(dir.clone(), id).await.unwrap();
-    search_index::build(store.pool(), &idx).await.unwrap();
-    assert!(idx.is_ready());
-    store.attach_search_index(idx.clone());
-    Ix { idx, dir }
-}
-
-async fn sync(store: &PgStore, ix: &Ix) {
-    while search_index::apply_changes(store.pool(), &ix.idx)
-        .await
-        .unwrap()
-        > 0
-    {}
-}
-
-fn pg_only(store: &PgStore) -> PgStore {
-    PgStore::from_pool(store.pool().clone())
-}
-
-/// A DHT row of one file, `{title}.mkv`.
-async fn dht_row(s: &PgStore, n: u64, title: &str) {
-    sqlx::query(
-        "INSERT INTO dht_torrents (infohash, title, file_count, total_size, category,
-             metadata_size, first_seen, fetched_at, discovered_via, classifier_version, files)
-         VALUES ($1, $2, 1, $3, 'video', 100, $4, $4, 'sample', 1, $5)",
-    )
-    .bind(ih(n))
-    .bind(title)
-    .bind(SIZE as i64)
-    .bind(NOW - n as i64)
-    .bind(json!([{"path": format!("{title}.mkv"), "size": SIZE}]))
-    .execute(s.pool())
-    .await
-    .unwrap();
+/// A stored dict of one file, `{title}.mkv`.
+async fn film(s: &PgStore, n: u64, title: &str) -> i64 {
+    let file = format!("{title}.mkv");
+    dht_torrent(&s.pools().crawl, n, title, &[(&file, SIZE)]).await
 }
 
 fn report(v: u16, video: J) -> ProbeReport {
@@ -100,20 +67,12 @@ fn report(v: u16, video: J) -> ProbeReport {
     }
 }
 
-/// Store a report as a worker's upload is stored (`probes::store`): (stored, rejected).
+/// Store a report as a worker's upload is stored: (stored, rejected).
 async fn store(s: &PgStore, n: u64, r: ProbeReport) -> (u32, u32) {
-    let o = probes::store(
-        s.pool(),
-        "eee",
-        vec![probes::Upload {
-            infohash: ih(n),
-            report: r,
-        }],
-        NOW,
-    )
-    .await
-    .unwrap();
-    (o.stored, o.rejected)
+    let dict = fetched(n, "Film", &[("film.mkv", SIZE)]);
+    let u = Upload::new("eee", &dict, r).unwrap();
+    let f = finish(&s.pools().crawl, "eee", &[u], &[]).await.unwrap();
+    (f.stored, f.rejected)
 }
 
 fn movie() -> J {
@@ -131,9 +90,31 @@ fn movie() -> J {
 }
 
 async fn tags(s: &PgStore, n: u64) -> Vec<String> {
-    sqlx::query_scalar("SELECT tags FROM probe_attrs WHERE infohash = $1")
-        .bind(ih(n))
-        .fetch_one(s.pool())
+    sqlx::query_scalar(
+        "SELECT p.tags FROM probes p JOIN torrents t ON t.id = p.torrent_id WHERE t.infohash = $1",
+    )
+    .bind(hash(n))
+    .fetch_one(&s.pools().crawl)
+    .await
+    .unwrap()
+}
+
+/// The detection as it is stored, without corrections.
+async fn stored_files(s: &PgStore, n: u64) -> Vec<ProbeFile> {
+    let raw: sqlx::types::Json<Vec<ProbeFile>> = sqlx::query_scalar(
+        "SELECT p.files FROM probes p JOIN torrents t ON t.id = p.torrent_id
+         WHERE t.infohash = $1",
+    )
+    .bind(hash(n))
+    .fetch_one(&s.pools().crawl)
+    .await
+    .unwrap();
+    raw.0
+}
+
+async fn num(s: &PgStore, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(&s.pools().crawl)
         .await
         .unwrap()
 }
@@ -191,24 +172,15 @@ fn hashes(p: &magnetar_core::query::SearchPage) -> BTreeSet<String> {
     p.hits.iter().map(|h| h.infohash.clone()).collect()
 }
 
-/// Both search paths find exactly `want` for `query`.
+/// The search finds exactly `want` for `query`.
 async fn finds(s: &PgStore, query: &SearchQuery, want: &[u64], what: &str) {
     let want: BTreeSet<String> = want.iter().map(|n| ih(*n)).collect();
-    assert_eq!(
-        hashes(&s.search(query, NOW).await.unwrap()),
-        want,
-        "index: {what}"
-    );
-    assert_eq!(
-        hashes(&pg_only(s).search(query, NOW).await.unwrap()),
-        want,
-        "postgres: {what}"
-    );
+    assert_eq!(hashes(&s.search(query, NOW).await.unwrap()), want, "{what}");
 }
 
 async fn facet(s: &PgStore, query: &SearchQuery, name: &str) -> Vec<(String, u64)> {
     let set = s
-        .facet_set(query, &[name.to_string()], 20, NOW)
+        .facet_set(query, &[name.to_string()], 20)
         .await
         .unwrap()
         .unwrap();
@@ -228,18 +200,65 @@ fn pairs(v: &[(&str, u64)]) -> Vec<(String, u64)> {
     v
 }
 
-/// POST, the detail, both search paths, the facet counts, DELETE: the user's VLC check
+/// A correction, and undoing it, show in searches at once, with an hour between commits.
+#[tokio::test]
+async fn a_correction_does_not_wait_for_the_next_commit() {
+    let Some(db) = test_db().await else { return };
+    let s = &db.store;
+    film(s, 1, "Film One 2024").await;
+    assert_eq!(store(s, 1, report(2, movie())).await, (1, 0));
+    let dir = Dir(std::env::temp_dir().join(format!("magnetar-ix-{:016x}", rand::random::<u64>())));
+    let options = search_index::Options {
+        commit_every: std::time::Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let idx = SearchIndex::open_with(s.feed(), dir.0.clone(), options)
+        .await
+        .unwrap();
+    s.attach_search_index(idx.clone());
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(search_index::index_loop(s.feed().clone(), idx.clone(), rx));
+    let base = spawn_server(s).await;
+    let german = SearchQuery {
+        probe_subtitles: vec!["ger".into()],
+        ..q("film")
+    };
+    let total = async |want: u64| {
+        let started = std::time::Instant::now();
+        while s.search(&german, NOW).await.unwrap().total != want {
+            assert!(started.elapsed().as_secs() < 8, "{want} not found in 8 s");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    while !idx.is_ready() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The pass that follows a build.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let body = json!({"device": "android", "items": [
+        {"file": 0, "track": "sub", "pos": 1, "set": ["lang"], "lang": "de"}]});
+    assert_eq!(post(&base, 1, &body, Some(TOKEN)).await.0, 200);
+    total(1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let id = num(s, "SELECT id FROM probe_corrections").await;
+    assert_eq!(delete(&base, 1, id).await.0, 200);
+    total(0).await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+/// POST, the detail, the search, the facet counts, DELETE: the user's VLC check
 /// becomes the effective tracks everywhere, and undo goes back to the detection.
 #[tokio::test]
 async fn corrections_end_to_end() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    dht_row(s, 1, "Film One 2024").await;
-    dht_row(s, 2, "Film Two 2024").await;
+    film(s, 1, "Film One 2024").await;
+    film(s, 2, "Film Two 2024").await;
     assert_eq!(store(s, 1, report(2, movie())).await, (1, 0));
     assert_eq!(store(s, 2, report(2, movie())).await, (1, 0));
-    let ix = index_for(s).await;
-    sync(s, &ix).await;
+    let ix = TestIndex::of(s).await;
+    ix.sync().await;
     let base = spawn_server(s).await;
     let ger_sdh = SearchQuery {
         probe_subtitles: vec!["ger".into()],
@@ -299,14 +318,9 @@ async fn corrections_end_to_end() {
     // The detail says the same.
     let d = get(&base, &format!("/api/v1/torrents/{}", ih(1))).await;
     assert_eq!(d["probe"], p);
-    // probe_files keeps the detection; probe_attrs carries the effective tracks.
-    let raw: sqlx::types::Json<Vec<ProbeFile>> =
-        sqlx::query_scalar("SELECT files FROM probe_files WHERE infohash = $1")
-            .bind(ih(1))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    let rv = raw.0[0].video.as_ref().unwrap();
+    // The stored files keep the detection; the tags carry the effective tracks.
+    let raw = stored_files(s, 1).await;
+    let rv = raw[0].video.as_ref().unwrap();
     assert_eq!(rv.subs.len(), 2);
     assert_eq!(rv.subs[1].lang.as_deref(), Some("eng"));
     let t = tags(s, 1).await;
@@ -316,7 +330,7 @@ async fn corrections_end_to_end() {
         "{t:?}"
     );
 
-    sync(s, &ix).await;
+    ix.sync().await;
     finds(s, &ger_sdh, &[1], "German SDH after the correction").await;
     finds(s, &eng_audio, &[2], "the English AAC track does not exist").await;
     let spa_forced = SearchQuery {
@@ -345,7 +359,7 @@ async fn corrections_end_to_end() {
     assert_eq!(status, 200, "{p}");
     assert_eq!(p["files"][0]["video"]["subs"][1]["lang"], "eng");
     assert!(p["files"][0]["video"]["subs"][1].get("fix").is_none());
-    sync(s, &ix).await;
+    ix.sync().await;
     finds(s, &ger_sdh, &[], "undone").await;
     let (status, e) = delete(&base, 1, id).await;
     assert_eq!((status, e["error"].as_str()), (404, Some("not_found")));
@@ -368,22 +382,19 @@ async fn corrections_end_to_end() {
         (Some("cat"), Some("api"))
     );
     assert_eq!(a["kinds"], json!(["forced"]));
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM probe_corrections")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(rows, 3, "check, removal, added (edited in place)");
-    // The DHT row deleted: its corrections go with it.
-    sqlx::query("DELETE FROM dht_torrents WHERE infohash = $1")
-        .bind(ih(1))
-        .execute(s.pool())
-        .await
-        .unwrap();
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM probe_corrections")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
+    let rows = "SELECT count(*) FROM probe_corrections";
+    assert_eq!(
+        num(s, rows).await,
+        3,
+        "check, removal, added (edited in place)"
+    );
+    // The dict forgotten: the probe goes, the owner's corrections stay.
+    let id = num(s, "SELECT min(id) FROM torrents").await;
+    let mut tx = s.pools().crawl.begin().await.unwrap();
+    forget_dicts(&mut tx, &[id]).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(num(s, "SELECT count(*) FROM probes").await, 1);
+    assert_eq!(num(s, rows).await, 3);
     drop(ix);
 }
 
@@ -397,12 +408,12 @@ async fn corrections_end_to_end() {
 async fn corrections_full_cycle() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    dht_row(s, 10, "Film Ten 2024").await;
-    dht_row(s, 11, "Film Eleven 2024").await;
+    film(s, 10, "Film Ten 2024").await;
+    film(s, 11, "Film Eleven 2024").await;
     assert_eq!(store(s, 10, report(2, movie())).await, (1, 0));
     assert_eq!(store(s, 11, report(2, movie())).await, (1, 0));
-    let ix = index_for(s).await;
-    sync(s, &ix).await;
+    let ix = TestIndex::of(s).await;
+    ix.sync().await;
     let base = spawn_server(s).await;
     let sub_q = |lang: &str, kind: &str| SearchQuery {
         probe_subtitles: vec![lang.into()],
@@ -451,7 +462,7 @@ async fn corrections_full_cycle() {
     let audio_id = p["files"][0]["video"]["audio"][0]["fix"]["id"]
         .as_i64()
         .unwrap();
-    sync(s, &ix).await;
+    ix.sync().await;
     finds(
         s,
         &sub_q("ita", "sdh"),
@@ -517,7 +528,7 @@ async fn corrections_full_cycle() {
         has(&t, "sp:ita:sdh") && has(&t, "a:spa") && !has(&t, "a:ger"),
         "{t:?}"
     );
-    sync(s, &ix).await;
+    ix.sync().await;
     finds(s, &sub_q("ita", "sdh"), &[10], "after the re-probe").await;
     finds(
         s,
@@ -553,17 +564,11 @@ async fn corrections_full_cycle() {
     );
     assert_eq!(v["audio"][0]["lang"], "ger");
     assert!(v["subs"][1].get("fix").is_none() && v["audio"][0].get("fix").is_none());
-    let rows: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM probe_corrections WHERE infohash = $1")
-            .bind(ih(10))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!(rows, 0);
+    assert_eq!(num(s, "SELECT count(*) FROM probe_corrections").await, 0);
     let t = tags(s, 10).await;
     let want = probes::summary(&report(2, again)).tags;
     assert_eq!(t, want, "the tags of the detection");
-    sync(s, &ix).await;
+    ix.sync().await;
     finds(s, &sub_q("ita", "sdh"), &[], "undone").await;
     finds(s, &sub_q("fre", "forced"), &[10, 11], "undone").await;
     finds(s, &audio_q("ger"), &[10], "the detection").await;
@@ -577,27 +582,26 @@ async fn corrections_full_cycle() {
 
 /// A version-1 probe corrected, then probed again by D127 as version 2 with the TS
 /// teletext expansion (D123): the correction follows its track to its new position, the
-/// stored tags keep it, `probe_files` holds the raw detection. A refused weaker re-probe and a
+/// stored tags keep it, `probes.files` holds the raw detection. A refused weaker re-probe and a
 /// probe deleted then stored again keep them too. Fails without the store path's `apply`.
 #[tokio::test]
 async fn corrections_survive_reprobes() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    dht_row(s, 3, "Film Three TS").await;
+    film(s, 3, "Film Three TS").await;
     let v1 = json!({"container": "mpegts",
         "video": [{"codec": "h264", "width": 1920, "height": 1080}],
         "audio": [{"codec": "mp2", "channels": 2, "lang": "dut"}],
         "subs": [{"codec": "dvb_teletext", "lang": "eng"},
                  {"codec": "dvb_subtitle", "lang": "fre"}]});
     assert_eq!(store(s, 3, report(1, v1)).await, (1, 0));
-    probe_fix::correct(
-        s.pool(),
-        &ih(3),
+    corrections::correct(
+        &s.pools().user,
+        hash(3),
         &corr(json!([
             {"file": 0, "track": "sub", "pos": 0, "set": ["lang"], "lang": "dut"},
             {"file": 0, "track": "sub", "pos": 1, "set": ["kinds"], "kinds": ["forced"]}
         ])),
-        NOW,
     )
     .await
     .unwrap();
@@ -623,21 +627,9 @@ async fn corrections_survive_reprobes() {
         "{t:?}"
     );
     assert!(!has(&t, "s:eng") && !has(&t, "sp:eng:sdh"), "{t:?}");
-    let (version, sub_langs): (i16, Vec<String>) =
-        sqlx::query_as("SELECT probe_version, sub_langs FROM probe_attrs WHERE infohash = $1")
-            .bind(ih(3))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!(version, 2);
-    assert_eq!(sub_langs, ["fre", "dut", "ger"]);
-    let raw: sqlx::types::Json<Vec<ProbeFile>> =
-        sqlx::query_scalar("SELECT files FROM probe_files WHERE infohash = $1")
-            .bind(ih(3))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    let rv = raw.0[0].video.as_ref().unwrap();
+    assert_eq!(num(s, "SELECT probe_version::int8 FROM probes").await, 2);
+    let raw = stored_files(s, 3).await;
+    let rv = raw[0].video.as_ref().unwrap();
     assert_eq!(
         rv.subs[1].lang.as_deref(),
         Some("eng"),
@@ -661,75 +653,13 @@ async fn corrections_survive_reprobes() {
     assert_eq!(store(s, 3, weak).await, (0, 1));
     assert!(has(&tags(s, 3).await, "s:dut"));
     // A probe deleted (worker token leak cleanup) and stored again gets them back.
-    sqlx::query("DELETE FROM probe_attrs WHERE infohash = $1")
-        .bind(ih(3))
-        .execute(s.pool())
+    sqlx::query("DELETE FROM probes")
+        .execute(&s.pools().crawl)
         .await
         .unwrap();
     assert_eq!(store(s, 3, report(2, v2)).await, (1, 0));
     let t = tags(s, 3).await;
     assert!(has(&t, "s:dut") && !has(&t, "s:eng"), "{t:?}");
-}
-
-/// A correction re-indexes its torrent through `probe_attrs` and the D122 triggers (D43); a
-/// pure confirmation changes no tag and logs nothing. Fails without the `probe_attrs` UPDATE.
-#[tokio::test]
-async fn correction_reaches_the_index_through_the_change_log() {
-    let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    dht_row(s, 4, "Film Four").await;
-    assert_eq!(store(s, 4, report(2, movie())).await, (1, 0));
-    let ix = index_for(s).await;
-    sync(s, &ix).await;
-    let ita = SearchQuery {
-        probe_subtitles: vec!["ita".into()],
-        ..q("film")
-    };
-    let log = || async {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM search_changes WHERE infohash = $1")
-            .bind(ih(4))
-            .fetch_one(s.pool())
-            .await
-            .unwrap()
-    };
-    let before = log().await;
-    probe_fix::correct(
-        s.pool(),
-        &ih(4),
-        &corr(json!([{"file": 0, "track": "sub", "pos": 1, "set": []},
-                     {"file": 0, "track": "audio", "pos": 0, "set": ["lang"], "lang": "fre"}])),
-        NOW,
-    )
-    .await
-    .unwrap();
-    assert_eq!(log().await, before, "checks and equal values log no change");
-    probe_fix::correct(
-        s.pool(),
-        &ih(4),
-        &corr(json!([{"file": 0, "track": "sub", "pos": 1, "set": ["lang"], "lang": "it"}])),
-        NOW,
-    )
-    .await
-    .unwrap();
-    assert!(log().await > before, "the tag change is logged");
-    // The Postgres fallback reads the table at once; the index after the change-log pass.
-    assert_eq!(
-        hashes(&pg_only(s).search(&ita, NOW).await.unwrap()),
-        BTreeSet::from([ih(4)])
-    );
-    sync(s, &ix).await;
-    assert_eq!(
-        hashes(&s.search(&ita, NOW).await.unwrap()),
-        BTreeSet::from([ih(4)])
-    );
-    let id: i64 = sqlx::query_scalar("SELECT id FROM probe_corrections WHERE set_lang")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    probe_fix::remove(s.pool(), &ih(4), id).await.unwrap();
-    sync(s, &ix).await;
-    assert!(s.search(&ita, NOW).await.unwrap().hits.is_empty());
-    drop(ix);
 }
 
 /// D130: `/health` lists `probe_corrections`, so the app shows the edit actions.
@@ -760,7 +690,7 @@ async fn correction_stats_in_api_stats() {
     let st = get(&base, "/api/v1/stats").await;
     assert_eq!(st["probe_corrections"]["tracks"], 0, "{st}");
     assert_eq!(st["probe_corrections"]["kinds"], json!([]));
-    dht_row(s, 5, "Film Five").await;
+    film(s, 5, "Film Five").await;
     assert_eq!(store(s, 5, report(2, movie())).await, (1, 0));
     let (status, p) = post(
         &base,
@@ -820,8 +750,8 @@ async fn corrections_need_the_token_and_a_probe() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
     let base = spawn_server(s).await;
-    dht_row(s, 6, "Film Six").await;
-    dht_row(s, 7, "Film Seven never probed").await;
+    film(s, 6, "Film Six").await;
+    film(s, 7, "Film Seven never probed").await;
     assert_eq!(store(s, 6, report(2, movie())).await, (1, 0));
     let ok = json!({"items": [{"file": 0, "track": "sub", "pos": 0, "set": []}]});
     assert_eq!(post(&base, 6, &ok, None).await.0, 401);
@@ -869,11 +799,7 @@ async fn corrections_need_the_token_and_a_probe() {
     assert_eq!(status, 400, "{e}");
     assert_eq!(e["error"], "invalid");
     assert_eq!(e["message"], "item 1: \"music\" is not a subtitle kind");
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM probe_corrections")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
+    assert_eq!(num(s, "SELECT count(*) FROM probe_corrections").await, 0);
     assert!(!has(&tags(s, 6).await, "s:ger"));
     // A body that is not JSON of the right shape.
     let (status, e) = post(&base, 6, &json!({"items": "x"}), Some(TOKEN)).await;
@@ -888,20 +814,16 @@ async fn corrections_need_the_token_and_a_probe() {
 async fn correction_write_keeps_file_kind_tags() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    dht_row(s, 1, "Film One 2024").await;
+    film(s, 1, "Film One 2024").await;
     assert_eq!(store(s, 1, report(2, movie())).await, (1, 0));
     let before = tags(s, 1).await;
     for t in ["fk:video.mkv", "fg:video"] {
         assert!(has(&before, t), "{t}: {before:?}");
     }
-    probe_fix::correct(
-        s.pool(),
-        &ih(1),
-        &corr(json!([{"file": 0, "track": "audio", "pos": 0, "set": ["lang"], "lang": "de"}])),
-        NOW,
-    )
-    .await
-    .unwrap();
+    let german = json!([{"file": 0, "track": "audio", "pos": 0, "set": ["lang"], "lang": "de"}]);
+    corrections::correct(&s.pools().user, hash(1), &corr(german))
+        .await
+        .unwrap();
     let after = tags(s, 1).await;
     assert!(has(&after, "a:ger"), "the correction applied: {after:?}");
     let fk = |t: &[String]| -> BTreeSet<String> {
@@ -916,7 +838,7 @@ async fn correction_write_keeps_file_kind_tags() {
         probe_file_kinds: vec!["video.mkv".into()],
         ..q("film")
     };
-    let pg = pg_only(s);
-    let hits = pg.search(&kinds, NOW).await.unwrap();
+    let _ix = TestIndex::of(s).await;
+    let hits = s.search(&kinds, NOW).await.unwrap();
     assert_eq!(hits.hits.len(), 1, "file kind after a correction");
 }

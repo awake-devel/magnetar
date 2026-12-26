@@ -8,6 +8,7 @@ import app.magnetar.api.FacetSet
 import app.magnetar.api.FileKindCatalogue
 import app.magnetar.api.FileKindGroup
 import app.magnetar.api.SearchPage
+import app.magnetar.api.SearchQuery
 import app.magnetar.api.Sort
 import app.magnetar.api.TorrentSummary
 import app.magnetar.cache.PageCache
@@ -364,6 +365,19 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun `a page of an index that is still built says so until a whole one comes`() = runTest {
+        val fake = FakeService()
+        fake.searchAnswer = { SearchPage(hits = listOf(FakeService.hit("x")), total = 1, partial = true) }
+        val vm = vm(fake)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.partial)
+        fake.searchAnswer = { SearchPage(hits = listOf(FakeService.hit("x")), total = 1) }
+        vm.submit()
+        advanceUntilIdle()
+        assertFalse(vm.state.value.partial)
+    }
+
+    @Test
     fun `no server set shows the Settings hint and sends nothing`() = runTest {
         val fake = FakeService()
         val vm = vm(fake, MutableStateFlow(AppSettings()))
@@ -442,6 +456,34 @@ class SearchViewModelTest {
         assertEquals(vm.state.value.hits.size, 60)
         assertTrue(vm.state.value.endReached)
         assertEquals(fake.searches.last().offset, 50)
+    }
+
+    @Test
+    fun `load more stops at the server's offset cap and asks to refine the search`() = runTest {
+        val fake = FakeService()
+        fake.searchAnswer = { q ->
+            SearchPage(
+                hits = (q.offset until q.offset + 50).map { FakeService.hit("h$it", "%040d".format(it)) },
+                total = 20_000,
+                totalIsLowerBound = true,
+            )
+        }
+        val vm = vm(fake)
+        advanceUntilIdle()
+        // 199 more pages reach the cap; the 200th call must send nothing.
+        repeat(200) {
+            vm.loadMore()
+            advanceUntilIdle()
+        }
+        assertEquals(vm.state.value.hits.size, SearchQuery.MAX_OFFSET)
+        assertEquals(fake.searches.last().offset, SearchQuery.MAX_OFFSET - 50)
+        assertTrue(vm.state.value.endReached)
+        assertTrue(vm.state.value.atOffsetLimit)
+        // A new search starts over.
+        vm.submit()
+        advanceUntilIdle()
+        assertFalse(vm.state.value.atOffsetLimit)
+        assertFalse(vm.state.value.endReached)
     }
 
     @Test

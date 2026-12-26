@@ -1,16 +1,48 @@
 # Crawl worker (docs/WORKERS.md §4, ARCHITECTURE.md D96–D100): `magnetar-server worker` only —
 # no database, no API port. It takes seed-check leases from the main server and runs its own
-# DHT crawler, talking to the server over HTTPS with its worker token. Defaults below are the
-# EEE profile (router benchmark 2026-10-26); override any of them in the env file.
+# DHT crawler, talking to the server over HTTPS with its worker token. By default it only does
+# seed checks: a DHT crawl can take a small router down, so it starts only once MAGNETAR_LINE
+# says what kind of line this is.
 #
 #   docker compose -f docker/compose.worker.yml --env-file docker/worker.env up -d
 #
 # docker/worker.env (chmod 600, gitignored) needs at least MAGNETAR_WORKER_SERVER and
 # MAGNETAR_WORKER_TOKEN. Every setting in it reaches the container (`env_file:` below), also
-# the ones not listed under `environment:` (D113). Keep passing `--env-file` too: the listed
-# settings are `${…}` interpolations, which win over `env_file:` and read only that file (else
-# their defaults apply). MAGNETAR_DHT_PORT and MAGNETAR_DHT_NODES are fixed (they must match
-# `ports:`).
+# the ones not listed under `environment:` (D113). Always pass `--env-file` too: the listed
+# settings win over `env_file:` and are read from that file only. One listed without a value
+# (`MAGNETAR_DHT_QPS:`) is passed on when the file sets it; else, or when it is blank there, the
+# line's profile decides.
+#
+# Examples for docker/worker.env (docs/WORKERS.md):
+#
+#   A home line (small consumer router, shared with a household and perhaps a torrent client):
+#     MAGNETAR_LINE=home
+#     MAGNETAR_DHT=polite
+#   It keeps to 1024 destinations per 300 s and 4096 router entries, a quarter of what a small
+#   router holds. Measured for 30 minutes on one home line: latency did not change. Longer runs
+#   are UNVERIFIED. A torrent client with 1000 connections needs about as much again, and so does
+#   a main server on the same line (its own MAGNETAR_NET_DESTS): lower MAGNETAR_LINE_DESTS when
+#   both run there.
+#
+#   A line with a router that holds more, shared with other services:
+#     MAGNETAR_LINE=shared
+#     MAGNETAR_DHT=polite
+#   It keeps to 4096 destinations per 300 s, 4096 router entries, 40 queries/s and 12 TCP
+#   attempts/s. Measured for 2 hours on one such line: no loss, latency did not change. But a
+#   MAGNETAR_CONNTRACK_CEILING of 7000 paused that crawl 28 % of the time, and it averaged 11
+#   queries/s: the full rates, and other routers, are UNVERIFIED. The entries are estimated from what the worker sent: what others on
+#   the line use comes on top.
+#
+#   A dedicated server with its own address and no router's table on the way:
+#     MAGNETAR_LINE=direct
+#     MAGNETAR_DHT=aggressive
+#   No limit, and the rates of the binary (polite 50 queries/s, aggressive 200): UNVERIFIED over
+#   hours. The host's own connection tracking still fills up: Docker's bridge tracks every
+#   flow. On a host used for nothing else, `network_mode: host` (then remove `ports:`) with
+#   untracked UDP avoids that; not on a shared host, where firewall rules rely on tracking.
+#
+# Router entries are counted by what leaves; packets that come in cost it too. A forwarded DHT
+# port (aggressive) draws them, a polite node does not.
 # Crawling makes this host's IP visible in BitTorrent swarms. Only the DHT UDP ports are
 # published; the worker never accepts TCP connections. UPnP stays off (MAGNETAR_DHT_UPNP).
 # No ulimits needed: the server binary raises its open-files soft limit itself. Core dumps are
@@ -24,6 +56,8 @@ services:
     build: ..
     command: ["worker"]
     restart: unless-stopped
+    # On a stop it uploads what it has fetched and gives its leases back; Docker's 10 s can be short.
+    stop_grace_period: 1m
     # Path relative to this file (docker/). Not required, so `config` works without it; the
     # `:?` checks below still stop a start without the server URL and token.
     env_file:
@@ -33,36 +67,78 @@ services:
       MAGNETAR_WORKER_SERVER: ${MAGNETAR_WORKER_SERVER:?set MAGNETAR_WORKER_SERVER (the main server URL)}
       MAGNETAR_WORKER_TOKEN: ${MAGNETAR_WORKER_TOKEN:?set MAGNETAR_WORKER_TOKEN (this worker's token)}
       MAGNETAR_WORKER_LIVENESS: ${MAGNETAR_WORKER_LIVENESS:-true}
+      # At most this many at once; fewer when the line has no room for the DHT walks they need.
       MAGNETAR_WORKER_LIVENESS_BATCH: ${MAGNETAR_WORKER_LIVENESS_BATCH:-1000}
       MAGNETAR_WORKER_MIN_FREE_MB: ${MAGNETAR_WORKER_MIN_FREE_MB:-250}
       MAGNETAR_WORKER_RSS_MAX_MB: ${MAGNETAR_WORKER_RSS_MAX_MB:-0}
       MAGNETAR_WORKER_UPLOAD_BUFFER_MB: ${MAGNETAR_WORKER_UPLOAD_BUFFER_MB:-16}
-      MAGNETAR_DHT: ${MAGNETAR_DHT:-aggressive}
+      # Fixed: the health check below reads there.
+      MAGNETAR_WORKER_STATE_DIR: /data/state/magnetar/worker
+      # What this crawls from: home | shared | direct | off. Not set: no crawl (the log says so),
+      # and seed checks keep to the limits of `home`.
+      MAGNETAR_LINE: ${MAGNETAR_LINE:-}
+      # Its limits, when the profile's do not fit (0 = none): distinct public destinations in any
+      # 300 s (home 1024, shared 4096), router entries at once (home 4096, shared 4096).
+      MAGNETAR_LINE_DESTS:
+      MAGNETAR_LINE_ENTRIES:
+      # Kept free of those for trackers and server calls: destinations per 300 s (home 128, else
+      # 1024) and new connections per second (home 5, shared 10, else 20).
+      MAGNETAR_NET_DESTS:
+      MAGNETAR_NET_FLOWS:
+      # polite (asks only, no open port) | aggressive (also answers and listens) | off.
+      MAGNETAR_DHT: ${MAGNETAR_DHT:-polite}
       # false = no new finds (no sampling, no triage): the DHT node only looks peers up for
       # the probe backfill (D118).
       MAGNETAR_DHT_DISCOVER: ${MAGNETAR_DHT_DISCOVER:-true}
-      # Container ports follow MAGNETAR_DHT_PORT and MAGNETAR_DHT_NODES: change them together
-      # with the `ports:` mapping below.
+      # Aggressive mode listens on MAGNETAR_DHT_PORT and up, one port per node: with more than 4
+      # nodes change the `ports:` mapping below too.
       MAGNETAR_DHT_PORT: "6891"
-      MAGNETAR_DHT_NODES: "4"
-      MAGNETAR_DHT_QPS: ${MAGNETAR_DHT_QPS:-1000}
-      MAGNETAR_DHT_TCP_RATE: ${MAGNETAR_DHT_TCP_RATE:-300}
-      MAGNETAR_DHT_TCP_MAX: ${MAGNETAR_DHT_TCP_MAX:-350}
-      MAGNETAR_DHT_POOL: ${MAGNETAR_DHT_POOL:-1000000}
-      MAGNETAR_DHT_FETCH_CONCURRENCY: ${MAGNETAR_DHT_FETCH_CONCURRENCY:-128}
+      # Default: 4 aggressive, 1 polite.
+      MAGNETAR_DHT_NODES:
+      # Queries per second, TCP attempts per second and TCP connections at once
+      # (home 10, 3, 50; shared 40, 12, 200).
+      MAGNETAR_DHT_QPS:
+      MAGNETAR_DHT_TCP_RATE:
+      MAGNETAR_DHT_TCP_MAX:
+      # Nodes remembered (default 200000) and metadata fetches at once (home 8, shared 32, direct
+      # 64 aggressive or 16 polite).
+      MAGNETAR_DHT_POOL:
+      MAGNETAR_DHT_FETCH_CONCURRENCY:
+      # Largest torrent metadata fetched, in bytes.
+      MAGNETAR_DHT_METADATA_MAX: ${MAGNETAR_DHT_METADATA_MAX:-16777216}
+      # Peers of a found hash: `source` asks the node that named it; what is left gets a lookup,
+      # from this share of the queries, this many at once (default 8 polite, 0.4 per query/s
+      # aggressive).
+      MAGNETAR_DHT_COLLECT: ${MAGNETAR_DHT_COLLECT:-source}
+      MAGNETAR_DHT_LOOKUP_SHARE: ${MAGNETAR_DHT_LOOKUP_SHARE:-0.1}
+      MAGNETAR_DHT_PEER_LOOKUPS:
+      # Share of the queries kept for sampling, ahead of the lookups (0-1).
+      MAGNETAR_DHT_SAMPLE_PRIORITY: ${MAGNETAR_DHT_SAMPLE_PRIORITY:-0}
       MAGNETAR_DHT_PROBE: ${MAGNETAR_DHT_PROBE:-1.1.1.1:443,9.9.9.9:443}
+      # New work pauses when DNS queries get lost more than usual here (`off` to disable), and
+      # when connection tracking holds this many entries (default: half its size, at most 12000;
+      # 0 = off). In Docker's bridge network that is the container's own table; with
+      # `network_mode: host` it is the host's, every program included.
+      MAGNETAR_DNS_PROBE: ${MAGNETAR_DNS_PROBE:-1.1.1.1:53,9.9.9.9:53}
+      MAGNETAR_CONNTRACK_CEILING:
       MAGNETAR_DHT_UPNP: ${MAGNETAR_DHT_UPNP:-false}
+      # DHT walks for torrents no tracker answers for (default true on a worker, false on the
+      # server, which leaves them to the workers).
+      MAGNETAR_LIVENESS_DHT:
       MAGNETAR_LIVENESS_DHT_CONCURRENCY: ${MAGNETAR_LIVENESS_DHT_CONCURRENCY:-32}
+      # Queries per second of the seed checks' DHT walks; with the crawl on, within its rate.
       MAGNETAR_LIVENESS_DHT_QPS: ${MAGNETAR_LIVENESS_DHT_QPS:-20}
       # Header probes (docs/PROBES.md, D117): off unless set in worker.env. They connect to
       # torrent peers from this host and download parts of files; MAGNETAR_PROBE_UPLOAD=true
-      # also SHARES the verified pieces a probe holds (README "Legal"). Defaults: EEE profile.
+      # also SHARES the verified pieces a probe holds (README "Legal").
       MAGNETAR_PROBE: ${MAGNETAR_PROBE:-false}
       MAGNETAR_PROBE_UPLOAD: ${MAGNETAR_PROBE_UPLOAD:-false}
       MAGNETAR_PROBE_WHOLE_PIECE_MAX: ${MAGNETAR_PROBE_WHOLE_PIECE_MAX:-1048576}
-      MAGNETAR_PROBE_PER_MIN: ${MAGNETAR_PROBE_PER_MIN:-120}
-      MAGNETAR_PROBE_PARALLEL: ${MAGNETAR_PROBE_PARALLEL:-32}
+      MAGNETAR_PROBE_PER_MIN: ${MAGNETAR_PROBE_PER_MIN:-30}
+      MAGNETAR_PROBE_PARALLEL: ${MAGNETAR_PROBE_PARALLEL:-8}
       MAGNETAR_PROBE_PEERS: ${MAGNETAR_PROBE_PEERS:-2}
+      # Connections one probe may try to find those peers (0 = only the one it already has).
+      MAGNETAR_PROBE_CONNECT_ATTEMPTS: ${MAGNETAR_PROBE_CONNECT_ATTEMPTS:-8}
       MAGNETAR_PROBE_MAX_BYTES: ${MAGNETAR_PROBE_MAX_BYTES:-8388608}
       # Probe torrents indexed before probes (DHT and Nostr-only rows), leased from the
       # server (D118, docs/PROBES.md §10). Needs MAGNETAR_PROBE=true.

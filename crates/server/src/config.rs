@@ -1,10 +1,13 @@
 //! Process configuration from CLI flags / environment (ARCHITECTURE.md §9).
 
+use std::ffi::{OsStr, OsString};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+
+use crate::dht::queue::Collect;
 
 /// Shortest periodic crawl interval; 1..59 s are raised to this (0 is continuous mode).
 pub const MIN_CRAWL_INTERVAL: Duration = Duration::from_secs(60);
@@ -22,9 +25,53 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Optional settings a blank variable leaves unset. Compose files pass `NAME=` on as it is, and a
+/// blank is no number. The other optional settings either take a blank as unset themselves or name
+/// a file, where a blank must stay an error (`MAGNETAR_BLOCKLIST_FILE`).
+const BLANK_IS_UNSET: &[&str] = &[
+    "net_dests",
+    "net_flows",
+    "line_dests",
+    "line_entries",
+    "liveness_dht",
+    "dht_nodes",
+    "dht_qps",
+    "dht_pool",
+    "dht_peer_lookups",
+    "dht_fetch_concurrency",
+    "dht_tcp_rate",
+    "dht_tcp_max",
+    "dht_upnp",
+    "dht_upnp_local_ip",
+    "conntrack_ceiling",
+];
+
+fn unset_blanks(cmd: clap::Command, var: impl Fn(&OsStr) -> Option<OsString>) -> clap::Command {
+    cmd.mut_args(|a| {
+        let blank = |v: OsString| v.to_str().is_some_and(|v| v.trim().is_empty());
+        let unset = BLANK_IS_UNSET.contains(&a.get_id().as_str())
+            && a.get_env().and_then(&var).is_some_and(blank);
+        if unset {
+            a.env(clap::builder::Resettable::<clap::builder::OsStr>::Reset)
+        } else {
+            a
+        }
+    })
+}
+
+impl Cli {
+    /// The command line and the environment, or exit with the error ([`Parser::parse`]); see
+    /// [`BLANK_IS_UNSET`].
+    pub fn from_env() -> Self {
+        let cmd = unset_blanks(Self::command(), |name| std::env::var_os(name));
+        Self::from_arg_matches(&cmd.get_matches()).unwrap_or_else(|e| e.exit())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// API + relay endpoint + crawler, liveness, trust and notifier daemons.
+    /// API + relay endpoint + Nostr crawler, liveness, trust and notifier daemons. The index
+    /// only: DHT crawling is done by `worker` (D156).
     Serve,
     /// Apply database migrations and exit.
     Migrate,
@@ -64,27 +111,68 @@ pub enum Command {
         #[arg(long)]
         seconds: Option<u64>,
     },
-    /// Run the DHT crawler for a bounded time and print a JSON report (docs/DHT.md §8, D58).
-    Dht {
-        /// Wall-clock budget in seconds.
-        #[arg(long, default_value_t = 300)]
-        seconds: u64,
-        /// Mode for this run (default: `MAGNETAR_DHT`, or `polite` when that is `off`).
-        #[arg(long, value_enum)]
-        mode: Option<DhtMode>,
-        /// No database at all: dedupe in memory only, nothing written (live tests).
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Parse the release attributes (D44) of every torrent without current ones, print a report.
+    /// Parse the release attributes (D44) of every torrent again when the parser changed, print a
+    /// report.
     Attrs {
-        /// Re-parse every torrent, also those already parsed by this version.
+        /// Re-parse every torrent, also when this version of the parser did it already.
         #[arg(long)]
         force: bool,
     },
+    /// After a worker token leaked: remove every info dict and header probe that worker supplied.
+    /// First remove its token from MAGNETAR_WORKER_TOKENS, then restart the server, then run
+    /// this: a worker that still has a valid token goes on storing. Prints a JSON report.
+    ForgetWorker {
+        /// The worker's name, as in MAGNETAR_WORKER_TOKENS.
+        name: String,
+    },
+    /// After a worker token leaked or a worker reported wrong counts: every torrent whose seed
+    /// counts came from that worker is checked again now. First remove its token from
+    /// MAGNETAR_WORKER_TOKENS, then restart the server, then run this: a worker that still has
+    /// a valid token goes on reporting. Prints a JSON report.
+    RecheckWorker {
+        /// The worker's name, as in MAGNETAR_WORKER_TOKENS.
+        name: String,
+    },
+    /// Copy a database of Magnetar 2026 into the new one (`DATABASE_URL`), compare both and print a
+    /// report. The old one is only read. Can be stopped at any time and run again. Exit code 1: stopped
+    /// by an error, run it again; 2: refused, nothing was done; 3: a difference is not explained.
+    Import {
+        /// URL of the old database.
+        #[arg(long, env = "MAGNETAR_IMPORT_FROM", hide_env_values = true)]
+        from: String,
+        /// Pause after each batch (1000 torrents or 500 events), in milliseconds: more is gentler on
+        /// the disk.
+        #[arg(long, env = "MAGNETAR_IMPORT_PAUSE_MS", default_value_t = 50,
+              value_parser = clap::value_parser!(u64).range(0..=60_000))]
+        pause_ms: u64,
+        /// Where the report goes as JSON (default: `import-report.json` in the state directory).
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
 }
 
-/// `MAGNETAR_DHT` (D49): off by default, crawling exposes the host's IP in swarms.
+impl Command {
+    /// The subcommand as typed on the command line.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Serve => "serve",
+            Command::Migrate => "migrate",
+            Command::CrawlOnce { .. } => "crawl-once",
+            Command::Selftest => "selftest",
+            Command::Enrich { .. } => "enrich",
+            Command::EnrichAnime { .. } => "enrich-anime",
+            Command::Liveness { .. } => "liveness",
+            Command::Worker { .. } => "worker",
+            Command::Attrs { .. } => "attrs",
+            Command::ForgetWorker { .. } => "forget-worker",
+            Command::RecheckWorker { .. } => "recheck-worker",
+            Command::Import { .. } => "import",
+        }
+    }
+}
+
+/// `MAGNETAR_DHT` (D49): off by default, crawling exposes the host's IP in swarms. A `worker`
+/// setting: `serve` does not crawl the DHT (D156).
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DhtMode {
     #[default]
@@ -95,11 +183,21 @@ pub enum DhtMode {
     Aggressive,
 }
 
+fn lookup_share(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| "not a number".to_string())?;
+    if (0.01..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be between 0.01 and 1".into())
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct Config {
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub database_url: Option<String>,
-    /// Maximum pooled Postgres connections (sqlx).
+    /// Postgres connections of both pools together: half for the API, half for the crawl, at
+    /// least 2 each.
     #[arg(
         long,
         env = "MAGNETAR_DB_POOL",
@@ -122,8 +220,9 @@ pub struct Config {
     /// Download output directory (default ~/Downloads/magnetar).
     #[arg(long, env = "MAGNETAR_DOWNLOAD_DIR")]
     pub download_dir: Option<PathBuf>,
-    /// Start the librqbit download engine with `serve`.
-    #[arg(long, env = "MAGNETAR_DOWNLOADS", default_value_t = true, action = clap::ArgAction::Set)]
+    /// Start the librqbit download engine with `serve`. Off by default: its own DHT, trackers and
+    /// peers are under no limit of ours, too much for a small router.
+    #[arg(long, env = "MAGNETAR_DOWNLOADS", default_value_t = false, action = clap::ArgAction::Set)]
     pub downloads: bool,
     /// Serve the web UI (D132–D135, docs/WEB.md) at `/` with `serve`, and accept its session
     /// cookie on the API. Off: no web routes, `/api/v1/web/*` answers 404 and cookies are
@@ -166,7 +265,7 @@ pub struct Config {
     /// Offline IMDb identification from the non-commercial datasets (D40).
     #[arg(long, env = "MAGNETAR_IMDB", default_value_t = true, action = clap::ArgAction::Set)]
     pub imdb: bool,
-    /// Also import title.akas (~450 MB download) for localised titles.
+    /// Also import title.akas (519 MB to download on 2026-10-25) for localised titles.
     #[arg(long, env = "MAGNETAR_IMDB_AKAS", default_value_t = false, action = clap::ArgAction::Set)]
     pub imdb_akas: bool,
     /// Where dataset downloads live (default <state dir>/datasets).
@@ -205,12 +304,18 @@ pub struct Config {
     /// Background TMDB prefetch of recently matched media per hour; 0 = only on detail views.
     #[arg(long, env = "MAGNETAR_TMDB_PREFETCH_PER_HOUR", default_value_t = 60)]
     pub tmdb_prefetch_per_hour: u32,
-    /// Embedded Tantivy search index (D43); false = every search runs in Postgres.
-    #[arg(long, env = "MAGNETAR_SEARCH_INDEX", default_value_t = true, action = clap::ArgAction::Set)]
-    pub search_index: bool,
-    /// Where the search index lives (default <state dir>/search-index).
+    /// Where the search index lives (default <state dir>/search-index-v2).
     #[arg(long, env = "MAGNETAR_SEARCH_INDEX_DIR")]
     pub search_index_dir: Option<PathBuf>,
+    /// Seconds a change waits at most before search shows it. A user's edit does not wait, and
+    /// 5,000 waiting changes are applied at once.
+    #[arg(
+        long,
+        env = "MAGNETAR_SEARCH_COMMIT_SECS",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
+    pub search_commit_secs: u64,
     /// Infohashes per seed-check batch (D45).
     #[arg(
         long,
@@ -232,23 +337,54 @@ pub struct Config {
         default_value_t = 16
     )]
     pub liveness_tracker_concurrency: usize,
-    /// DHT fallback for infohashes no tracker answered.
-    #[arg(long, env = "MAGNETAR_LIVENESS_DHT", default_value_t = true, action = clap::ArgAction::Set)]
-    pub liveness_dht: bool,
+    /// DHT fallback for infohashes no tracker answered. Default: on for a worker, whose line has
+    /// a budget; off for the server, which leaves those torrents to its workers.
+    #[arg(long, env = "MAGNETAR_LIVENESS_DHT", action = clap::ArgAction::Set)]
+    pub liveness_dht: Option<bool>,
     /// Scrape torrents that list no tracker (DHT-only ones) on the default public trackers
     /// their magnet links get. Off: they are asked only through the DHT (if on), so a local
     /// check server with every outbound activity off never contacts a public tracker (D136).
     #[arg(long, env = "MAGNETAR_LIVENESS_FALLBACK_TRACKERS", default_value_t = true, action = clap::ArgAction::Set)]
     pub liveness_fallback_trackers: bool,
+    /// Check seeds from this server too. Off: it checks nothing on its own; crawl workers, boosts,
+    /// forced checks, the pruning and the totals go on. The `liveness.enabled` setting of the
+    /// database means the same: own checks run only if both are true.
+    #[arg(long, env = "MAGNETAR_LIVENESS_LOCAL", default_value_t = true, action = clap::ArgAction::Set)]
+    pub liveness_local: bool,
     /// DHT walks at the same time.
     #[arg(long, env = "MAGNETAR_LIVENESS_DHT_CONCURRENCY", default_value_t = 32)]
     pub liveness_dht_concurrency: usize,
     /// The seed checker's shared pace while the crawler is off (D109): its DHT walks and, with
     /// `MAGNETAR_LIVENESS_DHT=false` too, its tracker contacts (D113, D146). With the crawler
-    /// on, walks share `MAGNETAR_DHT_QPS` with it instead.
+    /// on, both share `MAGNETAR_DHT_QPS` with it, and the walks get at most this much of it.
     #[arg(long, env = "MAGNETAR_LIVENESS_DHT_QPS", default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=20_000))]
     pub liveness_dht_qps: u32,
-    /// Native DHT crawler (docs/DHT.md): off, polite or aggressive.
+    /// Destination budget (D150, docs/CONFIG.md): distinct public destination IPs this process
+    /// may contact in any 300 s (Nostr relays, trackers, TMDB, IMDb, DB-IP, ntfy…; not the DHT,
+    /// which has its own pace). 0 turns the budget off. Default 1024; a worker's is its line's
+    /// (`home` 128), and is kept free for them.
+    #[arg(long, env = "MAGNETAR_NET_DESTS", value_parser = clap::value_parser!(u32).range(0..=1_000_000))]
+    pub net_dests: Option<u32>,
+    /// Destination budget: new outbound connections per second (D150). Default 20; a worker's is
+    /// its line's (`home` 5, `shared` 10).
+    #[arg(long, env = "MAGNETAR_NET_FLOWS", value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    pub net_flows: Option<u32>,
+    /// Worker: what it crawls from. `home`: a small consumer router (about 1024 destinations per
+    /// 300 s). `shared`: a router that holds more, shared with other services (about 4096).
+    /// `direct`: no limit (no home router on the way). `off` or unset: no DHT crawl; seed
+    /// checks keep to `home`. Settings given explicitly win over the profile's.
+    #[arg(long, env = "MAGNETAR_LINE", default_value = "", value_parser = crate::line::parse, hide_default_value = true)]
+    pub line: crate::line::Line,
+    /// Worker: distinct public destinations in any 300 s, everything included. 0 = no limit.
+    /// Default: the line's (`home` 1024, `shared` 4096).
+    #[arg(long, env = "MAGNETAR_LINE_DESTS", value_parser = clap::value_parser!(u32).range(0..=1_000_000))]
+    pub line_dests: Option<u32>,
+    /// Worker: router entries (NAT, connection tracking) held at once, as estimated from what it
+    /// sent. 0 = no limit. Default: the line's (`home` 4096, `shared` 4096).
+    #[arg(long, env = "MAGNETAR_LINE_ENTRIES", value_parser = clap::value_parser!(u32).range(0..=1_000_000))]
+    pub line_entries: Option<u32>,
+    /// Worker: native DHT crawler (docs/DHT.md): off, polite or aggressive. No effect on
+    /// `serve` (D156; a warning says so).
     #[arg(long, env = "MAGNETAR_DHT", value_enum, default_value = "off")]
     pub dht: DhtMode,
     /// Worker: find new torrents in the DHT (D118): BEP 51 sampling and the triage of hashes
@@ -272,8 +408,22 @@ pub struct Config {
     /// Also queue infohashes already known from Nostr (to verify their file lists).
     #[arg(long, env = "MAGNETAR_DHT_FETCH_KNOWN", default_value_t = false, action = clap::ArgAction::Set)]
     pub dht_fetch_known: bool,
-    /// Peer collections (get_peers to the sampling node, then a lookup) running at once
-    /// (default 64 aggressive, 8 polite).
+    /// Worker: how peers are found for sampled hashes. `source`: ask the node that named them
+    /// for each, 1 query/s, one flow; a full lookup (about 21 more nodes) only for what is left,
+    /// from the share below. `lookup`: a full lookup for nearly every hash (the older method).
+    #[arg(
+        long,
+        env = "MAGNETAR_DHT_COLLECT",
+        value_enum,
+        default_value = "source"
+    )]
+    pub dht_collect: Collect,
+    /// Worker, with `MAGNETAR_DHT_COLLECT=source`: share of the query rate for lookups of hashes
+    /// no source node could serve (0.01-1). Announced hashes are looked up at once, and count.
+    #[arg(long, env = "MAGNETAR_DHT_LOOKUP_SHARE", default_value_t = 0.1, value_parser = lookup_share)]
+    pub dht_lookup_share: f64,
+    /// Peer lookups running at once (default 0.4 per query/s aggressive, 8 polite). With
+    /// `MAGNETAR_DHT_COLLECT=lookup`, all peer collections.
     #[arg(long, env = "MAGNETAR_DHT_PEER_LOOKUPS", value_parser = clap::value_parser!(u32).range(1..=8192))]
     pub dht_peer_lookups: Option<u32>,
     /// Soft per-query timeout of peer lookups, ms (D93): a query unanswered by then no longer
@@ -299,9 +449,14 @@ pub struct Config {
     /// benchmark: 200 safe alone, 400 breaks the user's router; docs/research/router-bench.md).
     #[arg(long, env = "MAGNETAR_DHT_TCP_RATE", value_parser = clap::value_parser!(u32).range(1..=2000))]
     pub dht_tcp_rate: Option<u32>,
-    /// TCP connections open at once for metadata fetches (benchmark: ~440 held).
-    #[arg(long, env = "MAGNETAR_DHT_TCP_MAX", default_value_t = 350, value_parser = clap::value_parser!(u32).range(1..=10_000))]
-    pub dht_tcp_max: u32,
+    /// TCP connections open at once for metadata fetches (benchmark: ~440 held). Default 350,
+    /// `home` 50.
+    #[arg(long, env = "MAGNETAR_DHT_TCP_MAX", value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub dht_tcp_max: Option<u32>,
+    /// Server: rows `dht_seen` may hold before queued and failed hashes are forgotten sooner than
+    /// 7 days after they were due.
+    #[arg(long, env = "MAGNETAR_DHT_SEEN_MAX_ROWS", default_value_t = crate::db::triage::SEEN_MAX_ROWS, value_parser = clap::value_parser!(u64).range(100_000..))]
+    pub dht_seen_max_rows: u64,
     /// Router health probe: TCP-connect targets, comma-separated, or `off`.
     #[arg(
         long,
@@ -362,7 +517,8 @@ pub struct Config {
     /// Worker: take seed-check leases from the server.
     #[arg(long, env = "MAGNETAR_WORKER_LIVENESS", default_value_t = true, action = clap::ArgAction::Set)]
     pub worker_liveness: bool,
-    /// Worker: infohashes per seed-check lease.
+    /// Worker: infohashes per seed-check lease at most; fewer when the line (`MAGNETAR_LINE`) has
+    /// no room for the DHT walks they need.
     #[arg(long, env = "MAGNETAR_WORKER_LIVENESS_BATCH", default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..=50_000))]
     pub worker_liveness_batch: u32,
     /// Worker: slow down (pause discovery, halve rates, no new leases) below this much
@@ -372,13 +528,28 @@ pub struct Config {
     /// Worker: also slow down while its own RSS is above this, MB; 0 = off.
     #[arg(long, env = "MAGNETAR_WORKER_RSS_MAX_MB", default_value_t = 0)]
     pub worker_rss_max_mb: u64,
+    /// Worker: start no new sampling, lookup, fetch, probe or seed check while this machine's
+    /// connection-tracking table (`nf_conntrack_count`, every program's entries) holds this
+    /// many entries, until it is under 80 % of it. 0 = off. Default: half of
+    /// `nf_conntrack_max`, at most 12000.
+    #[arg(long, env = "MAGNETAR_CONNTRACK_CEILING")]
+    pub conntrack_ceiling: Option<u64>,
+    /// Worker: public DNS resolvers asked every 2 s from a new port, comma-separated
+    /// `ip:port`, or `off`. More loss than this line usually has pauses new work. The first
+    /// minute measures that, before the crawl and the seed checks start.
+    #[arg(
+        long,
+        env = "MAGNETAR_DNS_PROBE",
+        default_value = "1.1.1.1:53,9.9.9.9:53"
+    )]
+    pub dns_probe: String,
     /// Worker: results (info dicts) buffered for upload at most, MB; fetching waits beyond.
     #[arg(long, env = "MAGNETAR_WORKER_UPLOAD_BUFFER_MB", default_value_t = 16, value_parser = clap::value_parser!(u64).range(1..=1024))]
     pub worker_upload_buffer_mb: u64,
     // --- Header probes (docs/PROBES.md, D117): crawl workers only ---
     /// Worker: after a metadata fetch, read the few blocks of the torrent's files that sniff
     /// needs (real file types, console ids, video/audio quality) and upload the results. Off
-    /// by default; ignored (logged) by `serve` and `dht`: the main server never probes.
+    /// by default; ignored (logged) by every other command: the main server never probes.
     #[arg(long, env = "MAGNETAR_PROBE", default_value_t = false, action = clap::ArgAction::Set)]
     pub probe: bool,
     /// Worker: announce and serve the whole hash-checked pieces a probe holds, to that probe's
@@ -390,7 +561,7 @@ pub struct Config {
     /// count as verified); longer ones only as the 16 KiB blocks sniff reads, unverified.
     #[arg(long, env = "MAGNETAR_PROBE_WHOLE_PIECE_MAX", default_value_t = 1024 * 1024, value_parser = clap::value_parser!(u64).range(16_384..=16_777_216))]
     pub probe_whole_piece_max: u64,
-    /// Worker: header probes started per minute at most (paced, no burst).
+    /// Worker: header probes started per minute at most (up to 4 at once after a lull).
     #[arg(long, env = "MAGNETAR_PROBE_PER_MIN", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=6000))]
     pub probe_per_min: u32,
     /// Worker: header probes at once.
@@ -399,6 +570,10 @@ pub struct Config {
     /// Worker: peer connections one probe may use (the metadata peer included).
     #[arg(long, env = "MAGNETAR_PROBE_PEERS", default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=8))]
     pub probe_peers: u32,
+    /// Worker: connections one probe may try to find those further peers. Each is a new
+    /// connection for the router, and most peer addresses are stale.
+    #[arg(long, env = "MAGNETAR_PROBE_CONNECT_ATTEMPTS", default_value_t = 8, value_parser = clap::value_parser!(u32).range(0..=1000))]
+    pub probe_connect_attempts: u32,
     /// Worker: piece bytes one probe may download, bytes.
     #[arg(long, env = "MAGNETAR_PROBE_MAX_BYTES", default_value_t = 8 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(65_536..=67_108_864))]
     pub probe_max_bytes: u64,
@@ -410,6 +585,82 @@ pub struct Config {
 }
 
 impl Config {
+    /// Warnings for settings that have no effect on the subcommand being run (logged at start,
+    /// never an error): a leftover or misplaced setting should be seen, not silently ignored.
+    /// A setting at its default (or blank) never warns.
+    pub fn misplaced(&self, cmd: &Command) -> Vec<String> {
+        let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let worker = matches!(cmd, Command::Worker { .. });
+        let serve = matches!(cmd, Command::Serve);
+        let mut out = Vec::new();
+        // D156: only a worker crawls the DHT.
+        if !worker && self.dht != DhtMode::Off {
+            let mode = match self.dht {
+                DhtMode::Off => "off",
+                DhtMode::Polite => "polite",
+                DhtMode::Aggressive => "aggressive",
+            };
+            out.push(format!(
+                "MAGNETAR_DHT={mode} has no effect on `{}` since D156: the server no longer \
+                 crawls the DHT; run a `worker` (docs/WORKERS.md)",
+                cmd.name()
+            ));
+        }
+        // D117: header probes run on crawl workers only; nothing else builds a prober.
+        if !worker && self.probe {
+            out.push(
+                "MAGNETAR_PROBE is a crawl-worker setting (docs/PROBES.md): this command never \
+                 runs header probes; ignored"
+                    .into(),
+            );
+        }
+        if !worker && self.line != crate::line::Line::Unset {
+            out.push(format!(
+                "MAGNETAR_LINE={} is a crawl-worker setting (docs/WORKERS.md): it limits nothing \
+                 on `{}`; ignored",
+                self.line.as_str(),
+                cmd.name()
+            ));
+        }
+        if serve {
+            for (name, v) in [
+                ("MAGNETAR_WORKER_SERVER", &self.worker_server),
+                ("MAGNETAR_WORKER_TOKEN", &self.worker_token),
+            ] {
+                if set(v) {
+                    out.push(format!(
+                        "{name} is a crawl-worker setting (docs/WORKERS.md): it has no effect \
+                         on `serve`; ignored"
+                    ));
+                }
+            }
+        }
+        if worker && set(&self.worker_tokens) {
+            out.push(
+                "MAGNETAR_WORKER_TOKENS is the main server's list of worker tokens \
+                 (docs/WORKERS.md): it has no effect on `worker`, which sends its own \
+                 MAGNETAR_WORKER_TOKEN; ignored"
+                    .into(),
+            );
+        }
+        out
+    }
+
+    /// [`Config::liveness_dht`], or the server's default (`line::resolve` sets a worker's).
+    pub fn liveness_dht(&self) -> bool {
+        self.liveness_dht.unwrap_or(false)
+    }
+
+    /// [`Config::net_dests`], or its default.
+    pub fn net_dests(&self) -> u32 {
+        self.net_dests.unwrap_or(1024)
+    }
+
+    /// [`Config::net_flows`], or its default.
+    pub fn net_flows(&self) -> u32 {
+        self.net_flows.unwrap_or(20)
+    }
+
     pub fn database_url(&self) -> anyhow::Result<&str> {
         self.database_url
             .as_deref()
@@ -461,11 +712,12 @@ impl Config {
             .unwrap_or_else(|| self.state_dir().join("datasets"))
     }
 
-    /// `MAGNETAR_SEARCH_INDEX_DIR`, else `<state dir>/search-index` (D43).
+    /// `MAGNETAR_SEARCH_INDEX_DIR`, else `<state dir>/search-index-v2` (D43). Without the `-v2` it
+    /// is the index of the 2026 database, which stays as it was.
     pub fn search_index_dir(&self) -> PathBuf {
         self.search_index_dir
             .clone()
-            .unwrap_or_else(|| self.state_dir().join("search-index"))
+            .unwrap_or_else(|| self.state_dir().join("search-index-v2"))
     }
 
     pub fn image_cache_dir(&self) -> PathBuf {
@@ -501,6 +753,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -549,6 +803,26 @@ mod tests {
         );
     }
 
+    /// What a server does on its own must be safe behind a small router: no librqbit, no DHT.
+    #[test]
+    fn server_defaults_are_safe() {
+        let cfg = |args: &[&str]| {
+            let args = [&["magnetar-server"], args].concat();
+            Cli::try_parse_from(args).unwrap().config
+        };
+        let d = cfg(&["serve"]);
+        assert!(!d.downloads && !d.liveness_dht());
+        assert!(!crate::liveness::liveness_config(&d, None).use_dht);
+        let on = cfg(&["--liveness-dht", "true", "--downloads", "true", "serve"]);
+        assert!(on.downloads && crate::liveness::liveness_config(&on, None).use_dht);
+        // A worker's walks are under its line's budget: on unless switched off.
+        assert!(crate::line::resolve(&cfg(&["worker"])).liveness_dht());
+        let off = cfg(&["--liveness-dht", "false", "worker"]);
+        assert!(!crate::line::resolve(&off).liveness_dht());
+        // The index of the 2026 database is in `search-index`.
+        assert!(d.search_index_dir().ends_with("magnetar/search-index-v2"));
+    }
+
     #[test]
     fn web_ui_flag() {
         // On by default (D132); `false` turns the UI and its cookie auth off.
@@ -567,24 +841,14 @@ mod tests {
             "aggressive",
             "--dht-nodes",
             "2",
-            "dht",
-            "--seconds",
-            "60",
-            "--mode",
-            "polite",
-            "--dry-run",
+            "worker",
         ])
         .unwrap();
         assert_eq!(cli.config.dht, DhtMode::Aggressive);
         assert_eq!(cli.config.dht_nodes, Some(2));
-        assert!(matches!(
-            cli.command,
-            Command::Dht {
-                seconds: 60,
-                mode: Some(DhtMode::Polite),
-                dry_run: true
-            }
-        ));
+        assert!(matches!(cli.command, Command::Worker { seconds: None }));
+        // D156: the bounded `dht` command is gone.
+        assert!(Cli::try_parse_from(["magnetar-server", "dht", "--seconds", "60"]).is_err());
         let default = Cli::try_parse_from(["magnetar-server", "serve"]).unwrap();
         assert_eq!(default.config.dht, DhtMode::Off);
         for bad in [
@@ -636,9 +900,10 @@ mod tests {
                 d.probe_per_min,
                 d.probe_parallel,
                 d.probe_peers,
+                d.probe_connect_attempts,
                 d.probe_max_bytes
             ),
-            (1 << 20, 30, 8, 2, 8 << 20)
+            (1 << 20, 30, 8, 2, 8, 8 << 20)
         );
         assert!(crate::worker::probe_config(&d).is_none());
         let on = Cli::try_parse_from([
@@ -647,6 +912,8 @@ mod tests {
             "true",
             "--probe-max-bytes",
             "524288",
+            "--probe-connect-attempts",
+            "3",
             "worker",
         ])
         .unwrap()
@@ -654,6 +921,7 @@ mod tests {
         let pc = crate::worker::probe_config(&on).unwrap();
         assert!(!pc.upload, "upload stays off unless set");
         assert_eq!(pc.whole_piece_max, 524_288, "a whole piece fits the budget");
+        assert_eq!(pc.connect_attempts, 3);
         for bad in [
             ["--probe-peers", "0"],
             ["--probe-peers", "9"],
@@ -666,10 +934,99 @@ mod tests {
             args.push("worker");
             assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
         }
-        let serve = Cli::try_parse_from(["magnetar-server", "--probe", "true", "serve"]).unwrap();
-        assert!(crate::probes::not_here(&serve.config, &serve.command).is_some());
-        let worker = Cli::try_parse_from(["magnetar-server", "--probe", "true", "worker"]).unwrap();
-        assert!(crate::probes::not_here(&worker.config, &worker.command).is_none());
+    }
+
+    /// D156: a setting that does nothing on the subcommand being run is named in a warning;
+    /// a default configuration says nothing.
+    #[test]
+    fn misplaced_settings_warn() {
+        let warn = |args: &[&str], cmd: &str| {
+            let mut v = vec!["magnetar-server"];
+            v.extend(args);
+            v.push(cmd);
+            let cli = Cli::try_parse_from(v).unwrap();
+            cli.config.misplaced(&cli.command)
+        };
+        for cmd in ["serve", "worker", "migrate", "liveness"] {
+            assert!(warn(&[], cmd).is_empty(), "{cmd}: {:?}", warn(&[], cmd));
+        }
+        // Explicit defaults and blank values (an empty compose variable) are not "set".
+        let blank = [
+            "--dht",
+            "off",
+            "--probe",
+            "false",
+            "--worker-server",
+            " ",
+            "--worker-token",
+            "",
+            "--worker-tokens",
+            "",
+        ];
+        assert!(warn(&blank, "serve").is_empty());
+        assert!(warn(&blank, "worker").is_empty());
+
+        // MAGNETAR_DHT: every command but `worker`.
+        let w = warn(&["--dht", "aggressive"], "serve");
+        assert_eq!(
+            w,
+            [
+                "MAGNETAR_DHT=aggressive has no effect on `serve` since D156: the server no \
+              longer crawls the DHT; run a `worker` (docs/WORKERS.md)"
+            ]
+        );
+        let w = warn(&["--dht", "polite"], "liveness");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].starts_with("MAGNETAR_DHT=polite has no effect on `liveness`"));
+        assert!(warn(&["--dht", "aggressive"], "worker").is_empty());
+
+        // MAGNETAR_PROBE (D117): every command but `worker`, in its old words.
+        let w = warn(&["--probe", "true"], "serve");
+        assert_eq!(
+            w,
+            [
+                "MAGNETAR_PROBE is a crawl-worker setting (docs/PROBES.md): this command never \
+              runs header probes; ignored"
+            ]
+        );
+        assert_eq!(warn(&["--probe", "true"], "migrate").len(), 1);
+        assert!(warn(&["--probe", "true"], "worker").is_empty());
+
+        let w = warn(&["--line", "home"], "serve");
+        assert!(w[0].starts_with("MAGNETAR_LINE=home is a crawl-worker setting"));
+        assert!(warn(&["--line", ""], "serve").is_empty());
+        assert!(warn(&["--line", "home"], "worker").is_empty());
+
+        // The worker's client settings on `serve`, one warning each; the values stay out.
+        let client = [
+            "--worker-server",
+            "https://main.example",
+            "--worker-token",
+            "secret-worker-token",
+        ];
+        let w = warn(&client, "serve");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("MAGNETAR_WORKER_SERVER is a crawl-worker setting"));
+        assert!(w[1].starts_with("MAGNETAR_WORKER_TOKEN is a crawl-worker setting"));
+        assert!(
+            w.iter()
+                .all(|m| !m.contains("secret") && !m.contains("main.example"))
+        );
+        assert!(warn(&client, "worker").is_empty());
+        assert!(warn(&client, "migrate").is_empty(), "serve only");
+
+        // The server's token list on `worker`.
+        let list = ["--worker-tokens", "w1:secret-list-token"];
+        let w = warn(&list, "worker");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("MAGNETAR_WORKER_TOKENS is the main server's list"));
+        assert!(!w[0].contains("secret"));
+        assert!(warn(&list, "serve").is_empty());
+
+        // Everything at once on `serve`: one line per setting.
+        let mut all = vec!["--dht", "polite", "--probe", "true"];
+        all.extend(client);
+        assert_eq!(warn(&all, "serve").len(), 4);
     }
 
     #[test]
@@ -688,5 +1045,74 @@ mod tests {
         assert_eq!(at("0"), None);
         assert_eq!(at("5"), Some(MIN_CRAWL_INTERVAL));
         assert_eq!(at("3600"), Some(Duration::from_secs(3600)));
+    }
+
+    /// Every optional setting that refuses a blank is on the list, or is a path.
+    #[test]
+    fn a_blank_number_is_unset() {
+        let refuses = |id: &str| {
+            let blank = format!("--{}=", id.replace('_', "-"));
+            Cli::try_parse_from(["magnetar-server", &blank, "worker"]).is_err()
+        };
+        let optional: Vec<String> = (Cli::command().get_arguments())
+            .filter(|a| a.get_env().is_some() && a.get_default_values().is_empty())
+            .map(|a| a.get_id().to_string())
+            .collect();
+        for id in &optional {
+            let path = id.ends_with("_dir") || id.ends_with("_file");
+            let listed = BLANK_IS_UNSET.contains(&id.as_str());
+            assert!(!(listed && path), "{id}");
+            assert!(path || listed == refuses(id), "{id}");
+        }
+        assert!(
+            BLANK_IS_UNSET
+                .iter()
+                .all(|id| optional.iter().any(|o| o == id))
+        );
+
+        let kept = |value: &'static str| {
+            let cmd = unset_blanks(Cli::command(), |_| Some(value.into()));
+            cmd.get_arguments()
+                .filter(|a| a.get_env().is_some())
+                .count()
+        };
+        assert_eq!(kept("7") - kept(" "), BLANK_IS_UNSET.len());
+    }
+
+    /// Every setting is passed on by a compose file and explained in `.env.example`, and neither
+    /// has one that is gone.
+    #[test]
+    fn every_setting_is_in_the_compose_files() {
+        let read = |file: &str| {
+            let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+            std::fs::read_to_string(format!("{root}/{file}")).unwrap()
+        };
+        let compose = read("compose.yml") + &read("docker/compose.worker.yml");
+        let example = read(".env.example");
+        // `NAME: value` and `#NAME=value`, not a mention in a sentence.
+        let keys = |text: &str, end: char| -> BTreeSet<String> {
+            text.lines()
+                .filter_map(|l| l.trim_start().trim_start_matches('#').split_once(end))
+                .map(|(name, _)| name.to_string())
+                .filter(|n| n.starts_with("MAGNETAR_") && !n.contains(' '))
+                .collect()
+        };
+        let (passed, explained) = (keys(&compose, ':'), keys(&example, '='));
+        let cmd = Cli::command();
+        let settings: BTreeSet<String> = std::iter::once(&cmd)
+            .chain(cmd.get_subcommands())
+            .flat_map(clap::Command::get_arguments)
+            .filter_map(|a| Some(a.get_env()?.to_str()?.to_string()))
+            .filter(|n| n.starts_with("MAGNETAR_"))
+            .collect();
+        assert!(settings.len() > 90, "{settings:?}");
+        let less = |a: &BTreeSet<String>, b| a.difference(b).cloned().collect::<Vec<_>>();
+        assert_eq!(less(&settings, &passed), [""; 0], "in no compose file");
+        assert_eq!(less(&settings, &explained), [""; 0], "not in .env.example");
+        assert_eq!(less(&passed, &settings), [""; 0], "passed on, but gone");
+        // The others in .env.example fill in the compose files themselves.
+        let mut unknown = less(&explained, &settings);
+        unknown.retain(|n| !compose.contains(&format!("${{{n}")));
+        assert_eq!(unknown, [""; 0], "explained, but gone");
     }
 }

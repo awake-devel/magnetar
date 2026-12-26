@@ -1,0 +1,30 @@
+# Studio labels of adult releases for core::classify (ARCHITECTURE.md D196), trusted anywhere in a
+# name in the form `LABEL-123`. Learned from a catalogue of 2.1 million names, not typed in: a label
+# is here when at least 12 names had it together with another adult signal (word, site, board), with
+# 5 or more different numbers, and at most a tenth as many had it in clearly normal content (audio,
+# books, software, dated film and series releases). Two-letter labels and ordinary words are left out.
+# Most codes need no label: see `product_code`. JAV_LABELS holds the ones known before.
+aap aarm aczd aed aege agav agmx aiav ajvr akdl akdld akid aldn ambi anb annd aoz apak apgh apkh
+apns aquco aqula arso atkd atvr avop avsa bab bacj bagr bazx bbi bbtu bdsr beaf beb bgn bibivr
+bid bijn bkd blk blor bnst bobb bokd boko bony bur cawb cead cemd cesd cetd chn chrv chuc cjob
+cjvr ckck clot cmc cmv cnd crnx crpd crvr ctp cvdx cwm cwp cwpbd dal dandy dandya davk dber ddff
+ddh ddt devr dfdm dfe dgcemd dic dmow dmx dnjr doa docd doks dori dpmi dpmx drc drpt dsam dsjh
+dsod dsvr dtt dvaj dvdms dveh dvmm dvrt ebvr ebwh ecb edea ekdv elo embz emlb enki eop erdm etqr
+evis fays fcvr fem fera fgan fjin flav fns focs fpre fsbk fstu ftht fthtd ftkd fway gar gdcm gdhh
+gebb genm gma gmem gns godr goji goju gqn gtj halt har havd hawa hbad hdka hery heyzo hez hjmo
+hmdnv hmgl hmrk hnamh hnbr hnds hnvr hodv hoiz hoks homa honb hone hrsm hsm hsoda hsp hthd htms
+hublk hunbl hunt huntc hzgd ibw idpc iene ienf iesp ipbz iptd ipvr jbd jdsy jera jjda jksr jrzd
+jrze juc jukd jukf juny juq jur jura juta juvr jux juyu jyma kagp kam katu kavr kbi kbms kcj kisd
+kiwvr kmhrs kmvr knmb krnd ksbj ktb ktds ktkc ktra kuse kymi maan madm madv manx marr masm mbdd
+mcsr mdb mdbk mdon mdsr mdtm mdvr mdx mdyd meko mesu mfcs mfcw mfyd mgmj mgmq mgnl mgold miab
+miad miae mibb mida midd mifd migd mihd mikr mimk mism mist mizd mkon mmks mmkz mmpb mmraa mmus
+mmym mngs mogi mond mooc mopp mopt mrec mrhp mrss msaj msd msfh mtall mtes mukc mukd mvg mvsh
+mxbd myba mywife naac nact nacx namh nash nass natr ncyf ndra newm nghj ngod nhdt nhdtb nhdtc
+nitr nkd nkkd nkkvr nkwmr nmsl noskn npjs nps nsfs nsodn ntrd ntrh nuka nvh oae oba ofes ofku
+oftr okax okb okk oksn olm oned onez onsg ovg oyc pako pbd pfas pfes pgd piyo pkpd pkpl ppbd pppe
+prian prin prst prtd prwf pts pxvr pym qrda rbk rct rctd rdt rebd rhj rki rlmp rmer royd rvg saba
+sama san savr scop scpx scr sdam sdhs sdjs sdmm sdms sdmt sdmua sdnm sdsi sero sga sgki sgsr shic
+siro sivr skmj skyhd sma smbd smd smok snos soan soav sodah sods sora sprd spz sspd ssr stcv stsk
+suji supa supd svdvd svmgm svvrt sykh tanf tcd tek tenn tikb timd tmavr totte tpin tus tyod tysf
+ufd uman umd umso urkk urvrsp usag usba uzu vagu vandr vdd vema venu venz vicd vnds vod vrkm
+vrprd vrtm vspds wanz wtex wzen xjx xmom xrw ymdd ymds ymrk yrh yrz ysn yst yuj zex zmar zuko

@@ -13,20 +13,26 @@ pub mod proto;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use magnetar_core::api::WorkerStats;
-use magnetar_core::model::Liveness;
+use magnetar_core::api::{ProbeBackfillStats, WorkerStats};
+use magnetar_core::error::Error;
+use magnetar_core::hash::InfoHash;
+use tracing::Instrument;
 
 use crate::api::{ApiError, AppState, bearer, ct_eq};
+use crate::db::errors::{error_class, is_lock_timeout};
+use crate::db::liveness::{self as checks, Checker};
+use crate::db::probes::queue::{self, Filler};
 use crate::dht::screen::{self, Screen};
-use crate::liveness;
+use crate::stats::Cache;
 use proto::*;
 
 /// Largest worker request body: one info dict at the 64 MiB `MAGNETAR_DHT_METADATA_MAX`
@@ -36,7 +42,8 @@ pub const MAX_TRIAGE: usize = 2000;
 pub const MAX_RESULTS: usize = 1000;
 /// Upload requests (`dht/results`, `liveness/results`) read at once, server-wide (D113). One at
 /// the [`BODY_LIMIT`] holds about 90 MB while it is parsed (the body, its JSON strings, the
-/// decoded dicts), so 4 bound uploads to ~360 MB on the home server; a worker's uploader sends
+/// decoded dicts; [`SentResults`] keeps the parse to that, D219), so 4 bound uploads to ~360 MB on
+/// the home server; a worker's uploader sends
 /// one batch at a time, so the two crawl workers never wait on each other in normal running.
 pub const UPLOAD_CONCURRENCY: usize = 4;
 /// Upload requests of one worker read at once: its DHT uploader and its seed-check results.
@@ -60,6 +67,11 @@ pub const SMALL_RETRY_AFTER_SECS: u64 = 1;
 pub const DEFAULT_TRIAGE_NEW_PER_HOUR: u64 = 100_000;
 /// `Retry-After` of a 503 when the upload slots are full: about one batch's processing time.
 pub const UPLOAD_RETRY_AFTER_SECS: u64 = 5;
+/// How long an upload may take until its answer: longer than its worker waits for one, so that it is
+/// the worker that gives up. Its body has to be read within the time of any other request
+/// ([`crate::api::REQUEST_TIMEOUT`]).
+pub const UPLOAD_TIMEOUT: Duration =
+    Duration::from_secs(crate::worker::client::TIMEOUT.as_secs() + 30);
 /// Default `MAGNETAR_WORKER_LEASE_SECS`.
 pub const DEFAULT_LEASE_SECS: u64 = 900;
 /// Body limit of the small worker calls (hello, heartbeat, lease) (D111): their JSON is a few
@@ -70,6 +82,8 @@ pub const SMALL_BODY_LIMIT: usize = 64 << 10;
 pub const MAX_WORKER_LABEL: usize = 64;
 /// Most DHT ports kept from a heartbeat or hello (D111): a worker runs one port per shard.
 pub const MAX_WORKER_PORTS: usize = 64;
+/// Sender classes kept per heartbeat (the net ledger has seven).
+const MAX_WORKER_SENDERS: usize = 16;
 /// A worker heard from this recently counts as connected.
 const CONNECTED_SECS: i64 = 120;
 /// Rates are averaged over this many one-minute buckets.
@@ -252,18 +266,10 @@ struct Entry {
     backfill_unprobed: u64,
 }
 
-/// The probe-backfill queue's fill passes (D118) and cached counts.
-#[derive(Debug, Default)]
-struct Backfill {
-    filling: bool,
-    filled_at: Option<i64>,
-    /// When the running or last pass started.
-    started_at: Option<i64>,
-    stats: Option<magnetar_core::api::ProbeBackfillStats>,
-}
-
 /// Backfill counts in `/api/v1/stats` are recomputed at most this often.
 const BACKFILL_STATS_SECS: i64 = 60;
+/// The leased torrents per worker are counted at most this often.
+const HELD_TTL: Duration = Duration::from_secs(30);
 
 /// What the fleet endpoints share: tokens, limits, and what each worker did.
 pub struct Fleet {
@@ -280,12 +286,16 @@ pub struct Fleet {
     /// Non-upload requests being read and processed ([`SMALL_CONCURRENCY`]), and per worker.
     small: Arc<tokio::sync::Semaphore>,
     worker_small: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
-    /// Probe backfill (D118): fill passes and cached counts.
-    backfill: Arc<Mutex<Backfill>>,
+    /// The counts of the probe queue (D118), kept [`BACKFILL_STATS_SECS`].
+    backfill: Mutex<Option<ProbeBackfillStats>>,
+    /// Seed checks out per worker, kept [`HELD_TTL`].
+    held: Cache<HashMap<String, u64>>,
+    /// Fills the probe queue when a lease asks ([`Fleet::with_probe_filler`]). None: nobody does.
+    filler: Option<Filler>,
 }
 
 /// Held while one worker request is read and processed ([`Fleet::upload_permit`],
-/// [`Fleet::small_permit`]).
+/// [`Fleet::small_permit`]); for an upload, until all it has to write is written ([`to_the_end`]).
 #[derive(Debug)]
 pub struct UploadPermit {
     _global: tokio::sync::OwnedSemaphorePermit,
@@ -321,95 +331,52 @@ impl Fleet {
             worker_uploads: Mutex::default(),
             small: Arc::new(tokio::sync::Semaphore::new(SMALL_CONCURRENCY)),
             worker_small: Mutex::default(),
-            backfill: Arc::default(),
+            backfill: Mutex::default(),
+            held: Cache::new(HELD_TTL),
+            filler: None,
         }
     }
 
-    /// Start a fill pass of the probe-backfill queue in the background when none ran in the
-    /// last [`crate::probe_backfill::FILL_EVERY_SECS`] (D118). Called by a backfill lease, so a
-    /// server whose workers never ask for one never fills the queue. Returns whether a pass
-    /// started.
-    pub fn backfill_fill(&self, pool: &sqlx::PgPool, now: i64) -> bool {
-        {
-            let mut b = self.backfill.lock().unwrap();
-            if b.filling
-                || b.started_at
-                    .is_some_and(|t| now - t < crate::probe_backfill::FILL_EVERY_SECS)
-            {
-                return false;
-            }
-            b.filling = true;
-            b.started_at = Some(now);
-        }
-        let (pool, state) = (pool.clone(), self.backfill.clone());
-        tokio::spawn(async move {
-            let t = std::time::Instant::now();
-            let r = crate::probe_backfill::fill_pass(&pool).await;
-            let mut b = state.lock().unwrap();
-            b.filling = false;
-            match r {
-                Ok(n) => {
-                    b.filled_at = Some(magnetar_core::now());
-                    b.stats = None;
-                    tracing::info!(
-                        queued = n,
-                        "probe backfill: queue filled in {} ms",
-                        t.elapsed().as_millis()
-                    );
-                }
-                Err(e) => {
-                    // Tried again by the next lease after a short pause.
-                    b.started_at =
-                        Some(magnetar_core::now() - crate::probe_backfill::FILL_EVERY_SECS + 300);
-                    tracing::warn!(
-                        "probe backfill: fill: {}",
-                        crate::dht::persist::error_class(&e)
-                    );
-                }
-            }
-        });
-        true
+    /// With the filler of the probe queue: one per server, on the `Jobs` of its other walks. It
+    /// starts nothing by itself: a lease asks for a pass ([`Filler::asked`]).
+    pub fn with_probe_filler(mut self, filler: Filler) -> Self {
+        self.filler = Some(filler);
+        self
     }
 
-    /// The probe-backfill queue's counts (cached [`BACKFILL_STATS_SECS`]); None without workers.
+    pub fn probe_filler(&self) -> Option<&Filler> {
+        self.filler.as_ref()
+    }
+
+    /// The counts of the probe queue (kept [`BACKFILL_STATS_SECS`]); None without workers. `waiting`
+    /// and `remaining` are what the queue holds, not what is left in the catalogue. `pool`: the
+    /// user pool.
     pub async fn backfill_stats(
         &self,
         pool: &sqlx::PgPool,
         now: i64,
-    ) -> Option<magnetar_core::api::ProbeBackfillStats> {
+    ) -> Option<ProbeBackfillStats> {
         if !self.enabled() {
             return None;
         }
-        let cached = {
-            let b = self.backfill.lock().unwrap();
-            b.stats
-                .clone()
-                .filter(|s| now - s.at < BACKFILL_STATS_SECS)
-                .map(|mut s| {
-                    s.filling = b.filling;
-                    s.filled_at = b.filled_at;
+        let kept = self.backfill.lock().unwrap().clone();
+        let stats = match kept.filter(|s| now - s.at < BACKFILL_STATS_SECS) {
+            Some(s) => s,
+            None => match queue::stats(pool).await {
+                Ok(s) => {
+                    *self.backfill.lock().unwrap() = Some(s.clone());
                     s
-                })
+                }
+                Err(e) => {
+                    tracing::warn!("stats: probe backfill: {}", error_class(&e));
+                    return None;
+                }
+            },
         };
-        if cached.is_some() {
-            return cached;
-        }
-        match crate::probe_backfill::stats(pool, now).await {
-            Ok(mut s) => {
-                let mut b = self.backfill.lock().unwrap();
-                s.filling = b.filling;
-                s.filled_at = b.filled_at;
-                b.stats = Some(s.clone());
-                Some(s)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "stats: probe backfill: {}",
-                    crate::dht::persist::error_class(&e)
-                );
-                None
-            }
-        }
+        Some(ProbeBackfillStats {
+            filling: self.filler.as_ref().is_some_and(Filler::filling),
+            ..stats
+        })
     }
 
     /// Count a backfill upload's outcome for `worker` (D118).
@@ -542,15 +509,22 @@ impl Fleet {
         });
     }
 
-    /// Per configured worker, for `/api/v1/stats`.
+    /// Per configured worker, for `/api/v1/stats`. `pool`: the user pool.
     pub async fn stats(&self, pool: &sqlx::PgPool, now: i64) -> Vec<WorkerStats> {
         if !self.enabled() {
             return Vec::new();
         }
-        let held = liveness::leases_held(pool, now).await.unwrap_or_else(|e| {
-            tracing::warn!("stats: worker leases: {e}");
-            HashMap::new()
-        });
+        let count = async || {
+            let held = checks::leases_held(pool).await;
+            held.map_err(|e| Error::Store(error_class(&e)))
+        };
+        let held = match self.held.get_or(String::new(), count).await {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!("stats: worker leases: {e}");
+                Arc::default()
+            }
+        };
         let m = self.entries.lock().unwrap();
         self.cfg
             .tokens
@@ -586,6 +560,7 @@ impl Fleet {
                         s.mem_available_mb = h.mem_available_mb;
                         s.pressure = h.pressure;
                         s.dht = h.dht.clone();
+                        s.net = h.net.clone();
                     }
                 }
                 s
@@ -650,6 +625,20 @@ fn clean_heartbeat(mut h: Heartbeat) -> Heartbeat {
     if let Some(d) = &mut h.dht {
         d.mode = clean_label(&d.mode);
         d.ports.truncate(MAX_WORKER_PORTS);
+        if let Some(c) = &mut d.collect {
+            c.method = clean_label(&c.method);
+        }
+    }
+    if let Some(n) = &mut h.net {
+        n.paused = n.paused.as_deref().map(clean_label);
+        let mut lists = vec![&mut n.ledger.sent, &mut n.ledger.flows];
+        if let Some(l) = &mut n.line {
+            lists.extend([&mut l.admitted, &mut l.refused]);
+        }
+        for v in lists {
+            v.truncate(MAX_WORKER_SENDERS);
+            v.iter_mut().for_each(|(k, _)| *k = clean_label(k));
+        }
     }
     h
 }
@@ -692,7 +681,8 @@ pub async fn worker_auth(State(st): State<AppState>, mut req: Request, next: Nex
         );
     }
     st.fleet.touch(&name, magnetar_core::now());
-    // Uploads take a slot before their body is read (D113), held until the answer is built.
+    // Uploads take a slot before their body is read (D113), held until the answer is built, or
+    // longer: see `to_the_end`.
     let path = req.uri().path();
     // Every other worker route takes a small slot (its body is at most 1 MiB, D113).
     let upload = path == DHT_RESULTS || path == LIVENESS_RESULTS;
@@ -701,7 +691,7 @@ pub async fn worker_auth(State(st): State<AppState>, mut req: Request, next: Nex
     } else {
         st.fleet.small_permit(&name)
     };
-    let Some(_permit) = permit else {
+    let Some(permit) = permit.map(Arc::new) else {
         tracing::debug!(worker = %name, upload, "worker request refused: slots full");
         let mut r = api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -720,10 +710,13 @@ pub async fn worker_auth(State(st): State<AppState>, mut req: Request, next: Nex
         return r;
     };
     req.extensions_mut().insert(WorkerName(name));
-    next.run(req).await
+    req.extensions_mut().insert(permit.clone());
+    let answer = next.run(req).await;
+    drop(permit);
+    answer
 }
 
-/// The worker routes (auth and body limits are added by `api::router`).
+/// The worker routes that only take a moment (auth and body limits are added by `api::router`).
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -738,7 +731,6 @@ pub fn routes() -> Router<AppState> {
             LEASE,
             post(lease).layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)),
         )
-        .route(LIVENESS_RESULTS, post(liveness_results))
         .route(
             RELEASE,
             post(release).layer(DefaultBodyLimit::max(TRIAGE_BODY_LIMIT)),
@@ -747,7 +739,6 @@ pub fn routes() -> Router<AppState> {
             TRIAGE,
             post(ingest::triage).layer(DefaultBodyLimit::max(TRIAGE_BODY_LIMIT)),
         )
-        .route(DHT_RESULTS, post(ingest::dht_results))
         .route(
             PROBE_LEASE,
             post(probe_lease).layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)),
@@ -756,6 +747,55 @@ pub fn routes() -> Router<AppState> {
             PROBE_RELEASE,
             post(probe_release).layer(DefaultBodyLimit::max(TRIAGE_BODY_LIMIT)),
         )
+}
+
+/// The two upload routes, which have a deadline of their own ([`UPLOAD_TIMEOUT`]).
+pub fn upload_routes() -> Router<AppState> {
+    Router::new()
+        .route(LIVENESS_RESULTS, post(liveness_results))
+        .route(DHT_RESULTS, post(ingest::dht_results))
+}
+
+/// The body of an upload, which must arrive in time: a stalled one holds a slot.
+async fn upload_body<T: serde::de::DeserializeOwned>(st: &AppState, req: Request) -> ApiResult<T> {
+    match tokio::time::timeout(st.deadlines.request, Json::from_request(req, &())).await {
+        Ok(body) => json(body),
+        Err(_) => Err(ApiError::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout",
+            "the body of the upload did not arrive in time",
+        )),
+    }
+}
+
+/// Run what an upload writes to its end, also when its worker gives up waiting (W2). Dropped with
+/// the request, its transaction would be cut, all of it sent again, and the statement would go on in
+/// Postgres, in the way of the second try. The slot is given back at the end, so that the tries of a
+/// worker cannot pile up. The second try finds the hashes no longer held and changes nothing.
+async fn to_the_end<T: Send + 'static>(
+    permit: Arc<UploadPermit>,
+    writes: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    let task = async move {
+        let done = writes.await;
+        drop(permit);
+        if let Err(e) = &done
+            && e.status.is_server_error()
+        {
+            // The worker may not be there to hear it.
+            tracing::warn!("worker upload: {}", e.message);
+        }
+        done
+    };
+    tokio::spawn(task.in_current_span())
+        .await
+        .unwrap_or_else(|_| {
+            Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the upload was not processed",
+            ))
+        })
 }
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -812,6 +852,31 @@ async fn heartbeat(
     })
 }
 
+/// Only the class of a database error reaches a worker: its message could quote a bound value
+/// (a name, D53). Every one is a status the worker sends the request again for.
+fn store_err(e: sqlx::Error) -> ApiError {
+    if is_lock_timeout(&e) {
+        let busy = "another write has these rows; send the request again";
+        return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", busy);
+    }
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store", error_class(&e))
+}
+
+/// The lease length as the store takes it.
+fn lease_ttl(c: &FleetConfig) -> Duration {
+    Duration::from_secs(c.lease_secs.max(1).unsigned_abs())
+}
+
+/// The hashes of a release that parse, at most `max`.
+fn hashes(infohashes: &[String], max: usize) -> Vec<InfoHash> {
+    let parsed = infohashes.iter().filter_map(|h| h.parse().ok());
+    parsed.take(max).collect()
+}
+
+fn count(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 async fn lease(
     State(st): State<AppState>,
     Extension(WorkerName(name)): Extension<WorkerName>,
@@ -820,33 +885,40 @@ async fn lease(
     let r = json(body)?;
     let c = st.fleet.config();
     let max = (r.max as usize).clamp(1, c.max_lease.max(1));
-    let now = magnetar_core::now();
-    // Worker names cannot be empty, so a worker never takes the server's own holder name.
-    let rows = liveness::claim(st.store.pool(), now, max, &name, c.lease_secs).await?;
+    // Worker names cannot be empty, so a worker never takes the server's own name.
+    let who = Checker {
+        name: &name,
+        dht: r.dht,
+    };
+    let due = checks::claim(&st.store.pools().crawl, who, max, lease_ttl(c))
+        .await
+        .map_err(store_err)?;
     Ok(Json(Lease {
-        expires_at: now + c.lease_secs.max(1),
-        items: rows
+        expires_at: magnetar_core::now() + c.lease_secs.max(1),
+        items: due
             .into_iter()
-            .map(|r| LeaseItem {
-                infohash: r.infohash,
-                trackers: r.trackers,
+            .map(|d| LeaseItem {
+                infohash: d.infohash.to_string(),
+                trackers: d.trackers,
             })
             .collect(),
     }))
 }
 
-fn valid_infohash(h: &str) -> bool {
-    h.len() == 40
-        && h.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
+/// Exactly the server's own write path: results, schedule, streaks, history (D45). A result
+/// counts once, and only for a torrent this worker holds; the time of the check is the moment it
+/// is stored.
 async fn liveness_results(
     State(st): State<AppState>,
     Extension(WorkerName(name)): Extension<WorkerName>,
-    body: Result<Json<LivenessResults>, axum::extract::rejection::JsonRejection>,
+    Extension(permit): Extension<Arc<UploadPermit>>,
+    req: Request,
 ) -> ApiResult<Json<Ack>> {
-    let r = json(body)?;
+    let r = upload_body(&st, req).await?;
+    to_the_end(permit, record_results(st, name, r)).await
+}
+
+async fn record_results(st: AppState, name: String, r: LivenessResults) -> ApiResult<Json<Ack>> {
     let c = st.fleet.config();
     if r.results.len() > c.max_lease.max(MAX_RESULTS) {
         return Err(ApiError::new(
@@ -855,53 +927,23 @@ async fn liveness_results(
             "too many results in one request",
         ));
     }
+    let who = Checker {
+        name: &name,
+        dht: r.dht,
+    };
+    let done = checks::record(&st.store.pools().crawl, who, &r.results)
+        .await
+        .map_err(store_err)?;
     let now = magnetar_core::now();
-    let mut by: HashMap<String, Liveness> = HashMap::new();
-    let mut ignored = 0u32;
-    for l in r.results {
-        let ih = l.infohash.to_ascii_lowercase();
-        if !valid_infohash(&ih) {
-            ignored += 1;
-            continue;
-        }
-        // The worker's clock is trusted only within the lease window.
-        let checked_at = l.checked_at.clamp(now - c.lease_secs - 300, now);
-        by.insert(
-            ih.clone(),
-            Liveness {
-                infohash: ih,
-                checked_at,
-                ..l
-            },
-        );
-    }
-    let ihs: Vec<String> = by.keys().cloned().collect();
-    let rows = liveness::held_rows(st.store.pool(), &name, &ihs).await?;
-    let results: Vec<Liveness> = rows.iter().map(|row| by[&row.infohash].clone()).collect();
-    ignored += (by.len() - rows.len()) as u32;
-    if !rows.is_empty() {
-        // Exactly the server's own write path: results, schedule, streaks, history (D45).
-        liveness::write_results(
-            st.store.pool(),
-            &rows,
-            &results,
-            now,
-            liveness::Expiry::Scheduled,
-        )
-        .await?;
-        crate::stats::bump(
-            st.store.pool(),
-            crate::stats::LIVENESS_CHECKS,
-            rows.len() as i64,
-        )
-        .await;
-    }
-    let accepted = rows.len() as u32;
     st.fleet.with(&name, |e| {
-        e.liveness_results += u64::from(accepted);
-        e.results_rate.add(now, u64::from(accepted));
+        e.liveness_results += done.accepted;
+        e.results_rate.add(now, done.accepted);
     });
-    Ok(Json(Ack { accepted, ignored }))
+    let accepted = count(done.accepted);
+    Ok(Json(Ack {
+        accepted,
+        ignored: count(r.results.len() as u64).saturating_sub(accepted),
+    }))
 }
 
 async fn release(
@@ -910,24 +952,20 @@ async fn release(
     body: Result<Json<Release>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Ack>> {
     let r = json(body)?;
-    let ihs: Vec<String> = r
-        .infohashes
-        .iter()
-        .map(|h| h.to_ascii_lowercase())
-        .filter(|h| valid_infohash(h))
-        .take(MAX_RESULTS.max(st.fleet.config().max_lease))
-        .collect();
-    let n = liveness::release(st.store.pool(), &name, &ihs, magnetar_core::now()).await?;
+    let given = hashes(&r.infohashes, MAX_RESULTS.max(st.fleet.config().max_lease));
+    let n = checks::release(&st.store.pools().crawl, &name, &given)
+        .await
+        .map_err(store_err)?;
     Ok(Json(Ack {
-        accepted: n as u32,
-        ignored: (r.infohashes.len() as u64).saturating_sub(n) as u32,
+        accepted: count(n),
+        ignored: count((r.infohashes.len() as u64).saturating_sub(n)),
     }))
 }
 
 /// `probe/lease` (D118): up to `max` indexed torrents for this worker's backfill probes, for
-/// the fleet's lease length. The first lease (and one every
-/// [`crate::probe_backfill::FILL_EVERY_SECS`]) starts a fill pass of the queue in the
-/// background; until it has queued rows, leases come back empty.
+/// the fleet's lease length. The queue is filled only for workers that ask: a lease starts a
+/// pass in the background when the queue runs low, and until that has queued rows, leases come
+/// back empty.
 async fn probe_lease(
     State(st): State<AppState>,
     Extension(WorkerName(name)): Extension<WorkerName>,
@@ -935,25 +973,19 @@ async fn probe_lease(
 ) -> ApiResult<Json<ProbeLease>> {
     let r = json(body)?;
     let c = st.fleet.config();
-    let now = magnetar_core::now();
-    let pool = st.store.pool();
-    st.fleet.backfill_fill(pool, now);
-    let max = (r.max as usize).clamp(1, crate::probe_backfill::LEASE_MAX);
-    let l = crate::probe_backfill::lease(pool, &name, now, max, c.lease_secs)
+    let filling = match st.fleet.probe_filler() {
+        Some(filler) => filler.asked().await.map_err(store_err)?,
+        None => false,
+    };
+    let crawl = &st.store.pools().crawl;
+    let l = queue::lease(crawl, &name, r.max as usize, lease_ttl(c))
         .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store",
-                crate::dht::persist::error_class(&e),
-            )
-        })?;
+        .map_err(store_err)?;
     let n = l.items.len() as u64;
     st.fleet.with(&name, |e| e.backfill_leased += n);
-    let filling = st.fleet.backfill.lock().unwrap().filling;
     Ok(Json(ProbeLease {
-        expires_at: now + c.lease_secs.max(1),
-        infohashes: l.items,
+        expires_at: magnetar_core::now() + c.lease_secs.max(1),
+        infohashes: l.items.iter().map(InfoHash::to_string).collect(),
         filling,
     }))
 }
@@ -965,25 +997,13 @@ async fn probe_release(
     body: Result<Json<Release>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Ack>> {
     let r = json(body)?;
-    let ihs: Vec<String> = r
-        .infohashes
-        .iter()
-        .map(|h| h.to_ascii_lowercase())
-        .filter(|h| valid_infohash(h))
-        .take(MAX_RESULTS)
-        .collect();
-    let n = crate::probe_backfill::release(st.store.pool(), &name, &ihs, magnetar_core::now())
+    let given = hashes(&r.infohashes, MAX_RESULTS);
+    let n = queue::release(&st.store.pools().crawl, &name, &given)
         .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store",
-                crate::dht::persist::error_class(&e),
-            )
-        })?;
+        .map_err(store_err)?;
     Ok(Json(Ack {
-        accepted: n as u32,
-        ignored: (r.infohashes.len() as u64).saturating_sub(n) as u32,
+        accepted: count(n),
+        ignored: count((r.infohashes.len() as u64).saturating_sub(n)),
     }))
 }
 
@@ -993,6 +1013,40 @@ mod tests {
 
     const T1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const T2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Workers of any version: no net section is fine, and what one says is cut and cleaned.
+    #[test]
+    fn heartbeat_net_section_is_optional_and_cleaned() {
+        let old: Heartbeat = serde_json::from_str(r#"{"uptime_secs":5,"pressure":true}"#).unwrap();
+        assert_eq!(clean_heartbeat(old).net, None);
+        let mut h = Heartbeat::default();
+        assert!(!serde_json::to_string(&h).unwrap().contains("net"));
+        let mut n = magnetar_core::api::WorkerNetState {
+            paused: Some("x\n".repeat(500)),
+            ..Default::default()
+        };
+        n.ledger.sent = vec![("a\u{1b}".repeat(500), 1); 1000];
+        n.line = Some(magnetar_core::api::NetLineState {
+            refused: n.ledger.sent.clone(),
+            ..Default::default()
+        });
+        h.net = Some(n);
+        h.dht = Some(magnetar_core::api::WorkerDhtState {
+            collect: Some(magnetar_core::api::WorkerCollectState {
+                method: "m\n".repeat(500),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let h = clean_heartbeat(h);
+        let c = h.dht.as_ref().and_then(|d| d.collect.as_ref()).unwrap();
+        assert_eq!(c.method.len(), MAX_WORKER_LABEL);
+        let n = clean_heartbeat(h).net.unwrap();
+        assert_eq!(n.ledger.sent.len(), MAX_WORKER_SENDERS);
+        assert_eq!(n.ledger.sent[0].0, "a".repeat(MAX_WORKER_LABEL));
+        assert_eq!(n.line.unwrap().refused, n.ledger.sent);
+        assert_eq!(n.paused.unwrap().len(), MAX_WORKER_LABEL);
+    }
 
     #[test]
     fn tokens_parse_and_validate() {
@@ -1036,7 +1090,10 @@ mod tests {
             .connect_lazy("postgres://nobody@127.0.0.1:1/none")
             .unwrap();
         AppState::new(
-            Arc::new(crate::store::PgStore::from_pool(pool)),
+            Arc::new(crate::store::PgStore::new(crate::db::pools::Pools {
+                user: pool.clone(),
+                crawl: pool,
+            })),
             "phone-token",
         )
         .with_fleet(Arc::new(fleet))
@@ -1122,6 +1179,39 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert_ne!(code, 503, "a freed slot is reused");
+    }
+
+    /// An upload whose body stops arriving is answered with 408, which a worker retries, and gives
+    /// its slot back, long before the deadline of the whole upload.
+    #[tokio::test]
+    async fn a_stalled_upload_body_is_cut() {
+        use tokio::io::AsyncReadExt;
+        let fleet = Fleet::new(
+            FleetConfig {
+                tokens: parse_tokens(&format!("w1:{T1}"), None).unwrap(),
+                ..Default::default()
+            },
+            None,
+        );
+        let state = offline_state(fleet).with_deadlines(crate::api::Deadlines {
+            request: Duration::from_millis(500),
+            upload: Duration::from_secs(60),
+        });
+        let fleet = state.fleet.clone();
+        let mut s = stalled_upload(serve(state).await, T1).await;
+        let mut answer = [0; 12];
+        tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut answer))
+            .await
+            .expect("still waiting for the body")
+            .unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 408");
+        assert!(crate::worker::client::retryable_status(408));
+        let slots: Vec<_> = (0..UPLOAD_CONCURRENCY_PER_WORKER)
+            .map(|_| fleet.upload_permit("w1"))
+            .collect();
+        assert!(slots.iter().all(Option::is_some));
+        // The worker gives up before the server does.
+        assert!(UPLOAD_TIMEOUT > crate::worker::client::TIMEOUT);
     }
 
     /// A small worker request whose body never finishes: it holds a small slot.

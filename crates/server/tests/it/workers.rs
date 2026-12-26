@@ -1,11 +1,10 @@
-//! Crawl workers (D96–D100, docs/WORKERS.md) against a scratch schema: auth, seed-check
+//! Crawl workers (D96–D100, docs/WORKERS.md) over HTTP on a test database: auth, seed-check
 //! leases, verification of uploads, server-side classification and blocklist, hash-only block
-//! reports, version skew, and two in-process workers sharing seed checks and a fake DHT.
+//! reports, version skew, outages, and two in-process workers sharing seed checks and a fake DHT.
 //! Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED). Blocklist terms are the test placeholders
 //! (`zorblax` hard, `wibblewob` context; common::TEST_BLOCKLIST_EXTRA).
 
 use crate::common;
-use crate::dht_fetch_pg::{announce, fake_cfg, info, seeder, sha1};
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -13,80 +12,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::Request;
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
+use common::fixtures::{hash, listing};
+use common::fleet::*;
 use common::*;
-use magnetar_core::dht::{Dht, EngineConfig, Mode, Via};
+use magnetar_core::dht::{Dht, EngineConfig};
+use magnetar_core::ingest::IngestOutcome;
 use magnetar_core::liveness::LivenessConfig;
-use magnetar_server::dht::{DhtOptions, screen};
+use magnetar_core::model::Rejection;
+use magnetar_core::store::Store;
 use magnetar_server::fleet::proto::*;
-use magnetar_server::fleet::{Fleet, FleetConfig, parse_tokens};
+use magnetar_server::worker;
 use magnetar_server::worker::client::Client;
-use magnetar_server::worker::governor::Limits;
-use magnetar_server::worker::{self, WorkerOptions};
 use magnetar_server::{AppState, PgStore};
 use serde_json::{Value as J, json};
-use tokio::net::UdpSocket;
-
-pub(crate) const W1: &str = "w1-token-aaaaaaaaaaaaaaaaaaaaaaaa";
-pub(crate) const W2: &str = "w2-token-bbbbbbbbbbbbbbbbbbbbbbbb";
-
-pub(crate) type Bodies = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
-
-/// The API router with workers `w1`/`w2`, recording every worker DHT request body.
-pub(crate) async fn spawn(store: &PgStore, lease_secs: i64) -> (String, Bodies) {
-    spawn_cap(
-        store,
-        lease_secs,
-        magnetar_server::fleet::DEFAULT_TRIAGE_NEW_PER_HOUR,
-    )
-    .await
-}
-
-/// [`spawn`] with an hourly new-hash triage cap per worker.
-async fn spawn_cap(store: &PgStore, lease_secs: i64, triage_new_per_hour: u64) -> (String, Bodies) {
-    let fleet = Fleet::new(
-        FleetConfig {
-            tokens: parse_tokens(&format!("w1:{W1},w2:{W2}"), Some(TOKEN)).unwrap(),
-            lease_secs,
-            max_lease: 100,
-            metadata_max: 1 << 20,
-            fetch_known: false,
-            triage_new_per_hour,
-        },
-        screen::global_screen(),
-    );
-    let state = AppState::new(Arc::new(store.clone()), TOKEN).with_fleet(Arc::new(fleet));
-    let bodies: Bodies = Arc::default();
-    let rec = bodies.clone();
-    let app = magnetar_server::router(state).layer(middleware::from_fn(
-        move |req: Request, next: Next| {
-            let rec = rec.clone();
-            async move {
-                let path = req.uri().path().to_string();
-                let (parts, body) = req.into_parts();
-                let bytes = axum::body::to_bytes(body, 64 << 20).await.unwrap();
-                if path.starts_with("/api/v1/worker/dht/") {
-                    rec.lock().unwrap().push((path, bytes.to_vec()));
-                }
-                let r: Response = next
-                    .run(Request::from_parts(parts, Body::from(bytes)))
-                    .await;
-                r
-            }
-        },
-    ));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}"), bodies)
-}
-
-pub(crate) fn http() -> reqwest::Client {
-    reqwest::Client::new()
-}
+use sqlx::PgPool;
 
 async fn post(base: &str, path: &str, token: &str, api: Option<&str>, body: J) -> (u16, J) {
     let mut rb = http()
@@ -112,37 +52,6 @@ async fn get(base: &str, path: &str, token: &str) -> u16 {
         .as_u16()
 }
 
-/// BEP 15 fake answering every hash with 5 seeders.
-async fn fake_tracker() -> (String, Arc<AtomicUsize>) {
-    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("udp://{}/announce", sock.local_addr().unwrap());
-    let n = Arc::new(AtomicUsize::new(0));
-    let c = n.clone();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        loop {
-            let (len, src) = sock.recv_from(&mut buf).await.unwrap();
-            let req = &buf[..len];
-            let action = u32::from_be_bytes(req[8..12].try_into().unwrap());
-            let mut resp = Vec::new();
-            resp.extend_from_slice(&action.to_be_bytes());
-            resp.extend_from_slice(&req[12..16]);
-            if action == 0 {
-                resp.extend_from_slice(&7u64.to_be_bytes());
-            } else {
-                for _ in req[16..].chunks(20) {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    resp.extend_from_slice(&5u32.to_be_bytes());
-                    resp.extend_from_slice(&0u32.to_be_bytes());
-                    resp.extend_from_slice(&1u32.to_be_bytes());
-                }
-            }
-            sock.send_to(&resp, src).await.unwrap();
-        }
-    });
-    (url, n)
-}
-
 async fn put_torrents(s: &PgStore, n: u64, tracker: &str) {
     for i in 1..=n {
         let mut t = torrent(
@@ -153,14 +62,48 @@ async fn put_torrents(s: &PgStore, n: u64, tracker: &str) {
             &format!("torrent {i}"),
         );
         t.p.trackers = vec![tracker.to_string()];
-        put(s, t).await;
+        listing(&s.pools().crawl, t).await;
     }
+}
+
+const DICTS: &str = "SELECT count(*) FROM torrents WHERE infohash = $1 AND fetched_at IS NOT NULL";
+const BLOCKED: &str = "SELECT count(*) FROM blocked_infohashes WHERE infohash = $1";
+
+/// `(status, attempts, last_error)` of a hash in `dht_seen`.
+async fn seen_row(pool: &PgPool, h: [u8; 20]) -> (i16, i16, Option<String>) {
+    sqlx::query_as("SELECT status, attempts, last_error FROM dht_seen WHERE infohash = $1")
+        .bind(h.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// `(origin, rule_version)` of a blocked hash.
+async fn origin(pool: &PgPool, h: [u8; 20]) -> (String, i16) {
+    sqlx::query_as("SELECT origin, rule_version FROM blocked_infohashes WHERE infohash = $1")
+        .bind(h.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// infohash (hex) → category of every torrent that has its dict.
+async fn categories(pool: &PgPool) -> HashMap<String, String> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT encode(infohash, 'hex'), category FROM torrents WHERE fetched_at IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
 }
 
 #[tokio::test]
 async fn tokens_are_separated_and_versions_checked() {
     let Some(db) = test_db().await else { return };
-    let (base, _) = spawn(&db.store, 900).await;
+    let store = db.serve_store().await;
+    let (base, _) = spawn(&store, 900).await;
     let v = Some("1");
     // The phone token cannot push anything.
     for path in [
@@ -250,7 +193,7 @@ async fn tokens_are_separated_and_versions_checked() {
     );
 
     // A server without worker tokens says so.
-    let state = AppState::new(Arc::new(db.store.clone()), TOKEN);
+    let state = AppState::new(Arc::new(store.clone()), TOKEN);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
     tokio::spawn(async move {
@@ -268,7 +211,8 @@ async fn tokens_are_separated_and_versions_checked() {
 async fn worker_hello_and_heartbeat_are_bounded() {
     use magnetar_server::fleet::{MAX_WORKER_LABEL, MAX_WORKER_PORTS, SMALL_BODY_LIMIT};
     let Some(db) = test_db().await else { return };
-    let (base, _) = spawn(&db.store, 900).await;
+    let s = db.serve_store().await;
+    let (base, _) = spawn(&s, 900).await;
     let v = Some("1");
     let forged = format!(
         "0.3.1\n2026-11-01T00:00:00Z INFO forged\x1b[31m{}",
@@ -377,7 +321,8 @@ async fn worker_refuses_an_incompatible_or_old_server() {
 #[tokio::test]
 async fn heartbeat_asks_for_a_forgotten_hello() {
     let Some(db) = test_db().await else { return };
-    let (base, _) = spawn(&db.store, 900).await;
+    let s = db.serve_store().await;
+    let (base, _) = spawn(&s, 900).await;
     let v = Some("1");
     let (s, j) = post(&base, HEARTBEAT, W1, v, json!({"uptime_secs": 5})).await;
     assert_eq!((s, j["hello_needed"].as_bool()), (200, Some(true)));
@@ -450,197 +395,11 @@ async fn worker_says_hello_again_when_asked() {
     );
 }
 
-fn state_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("mg-worker-{:016x}", rand::random::<u64>()))
-}
-
-pub(crate) fn opts(
-    base: &str,
-    token: &str,
-    dht: Option<DhtOptions>,
-    liveness: Option<LivenessConfig>,
-) -> WorkerOptions {
-    WorkerOptions {
-        server: base.into(),
-        token: token.into(),
-        state_dir: state_dir(),
-        liveness,
-        liveness_batch: 15,
-        dht,
-        limits: Limits {
-            min_free_mb: 0,
-            rss_max_mb: 0,
-        },
-        upload_buffer: 4 << 20,
-        heartbeat_every: Duration::from_secs(1),
-        geo: None,
-        pacer: None,
-        health_targets: Vec::new(),
-        probe: None,
-        discover: true,
-        backfill: false,
-    }
-}
-
-async fn schedule(s: &PgStore, ih: &str) -> (i64, Option<i64>) {
-    sqlx::query_as("SELECT due_at, checked_at FROM liveness_schedule WHERE infohash = $1")
-        .bind(ih)
-        .fetch_one(s.pool())
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn leases_are_exclusive_expire_and_come_back() {
-    let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    put_torrents(s, 10, "udp://127.0.0.1:1/announce").await;
-    let (base, _) = spawn(s, 2).await;
-    let c1 = Client::new(&base, W1).unwrap();
-    let c2 = Client::new(&base, W2).unwrap();
-    let a: Lease = c1.post(LEASE, &LeaseRequest { max: 6 }).await.unwrap();
-    let b: Lease = c2.post(LEASE, &LeaseRequest { max: 10 }).await.unwrap();
-    assert_eq!((a.items.len(), b.items.len()), (6, 4));
-    let ia: Vec<String> = a.items.iter().map(|i| i.infohash.clone()).collect();
-    let ib: Vec<String> = b.items.iter().map(|i| i.infohash.clone()).collect();
-    assert!(
-        ia.iter().all(|h| !ib.contains(h)),
-        "never two workers on one item"
-    );
-    assert!(a.items[0].trackers == ["udp://127.0.0.1:1/announce"]);
-    // Nothing is left for anyone, the server's own checker included.
-    let none: Lease = c2.post(LEASE, &LeaseRequest { max: 10 }).await.unwrap();
-    assert!(none.items.is_empty());
-    let now = magnetar_core::now();
-    assert!(
-        magnetar_server::liveness::claim(s.pool(), now, 10, "", 60)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    // w2 answers its lease; a result for an infohash it does not hold is ignored.
-    let res = |ihs: &[String]| LivenessResults {
-        results: ihs
-            .iter()
-            .map(|h| magnetar_core::model::Liveness {
-                infohash: h.clone(),
-                seeders: Some(3),
-                leechers: Some(1),
-                completed: None,
-                dht_peers_est: None,
-                source: magnetar_core::model::LivenessSource::Udp,
-                trackers_ok: 1,
-                trackers_failed: 0,
-                checked_at: magnetar_core::now(),
-                expires_at: 0,
-            })
-            .collect(),
-    };
-    let mut mixed = ib.clone();
-    mixed.push(ia[0].clone());
-    let ack: Ack = c2.post(LIVENESS_RESULTS, &res(&mixed)).await.unwrap();
-    assert_eq!((ack.accepted, ack.ignored), (4, 1));
-    for h in &ib {
-        let (due, checked) = schedule(s, h).await;
-        assert!(
-            checked.is_some() && due > now + 3600,
-            "scheduled as its own check"
-        );
-        let l = magnetar_core::store::Store::get_liveness(s, h)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(l.seeders, Some(3));
-    }
-    assert!(schedule(s, &ia[0]).await.1.is_none(), "w1's item untouched");
-    // w1 dies: after 2 s its lease is due again and goes to w2.
-    tokio::time::sleep(Duration::from_millis(3100)).await;
-    let again: Lease = c2.post(LEASE, &LeaseRequest { max: 10 }).await.unwrap();
-    let mut got: Vec<String> = again.items.iter().map(|i| i.infohash.clone()).collect();
-    got.sort();
-    let mut want = ia.clone();
-    want.sort();
-    assert_eq!(got, want, "expired leases are re-issued");
-    // w1's late answer for the re-leased items is ignored; w2's is taken.
-    let ack: Ack = c1.post(LIVENESS_RESULTS, &res(&ia)).await.unwrap();
-    assert_eq!((ack.accepted, ack.ignored), (0, 6));
-    // Releasing gives items back at once.
-    let ack: Ack = c2
-        .post(
-            RELEASE,
-            &Release {
-                infohashes: ia[..2].to_vec(),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(ack.accepted, 2);
-    let back: Lease = c1.post(LEASE, &LeaseRequest { max: 10 }).await.unwrap();
-    assert_eq!(back.items.len(), 2);
-    let ack: Ack = c2.post(LIVENESS_RESULTS, &res(&ia[2..])).await.unwrap();
-    assert_eq!(ack.accepted, 4);
-    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM liveness_leases WHERE worker = 'w2'")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(held, 0, "answered leases are gone");
-    // The server's own batch claims too: a worker gets nothing it is checking.
-    let later = magnetar_core::now() + 10 * 86400;
-    let rows = magnetar_server::liveness::claim(s.pool(), later, 100, "", 60)
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 10);
-    let none: Lease = c1.post(LEASE, &LeaseRequest { max: 100 }).await.unwrap();
-    assert!(none.items.is_empty());
-}
-
-pub(crate) async fn triage_one(c: &Client, h: [u8; 20]) {
-    let r: TriageResponse = c
-        .post(
-            TRIAGE,
-            &TriageRequest {
-                items: vec![TriageItem {
-                    h: hex::encode(h),
-                    via: "sample".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.fetch, vec![hex::encode(h)]);
-}
-
-pub(crate) fn meta(sighted: [u8; 20], raw: &[u8]) -> DhtResult {
-    DhtResult {
-        sighted: hex::encode(sighted),
-        via: "sample".into(),
-        peers_seen: 2,
-        outcome: DhtOutcome::Metadata {
-            raw: data_encoding::BASE64.encode(raw),
-        },
-        probe: None,
-    }
-}
-
-pub(crate) async fn upload(c: &Client, items: Vec<DhtResult>) -> DhtAck {
-    c.post(DHT_RESULTS, &DhtResults { items }).await.unwrap()
-}
-
-pub(crate) async fn count(s: &PgStore, sql: &'static str, h: &str) -> i64 {
-    sqlx::query_scalar(sql)
-        .bind(h)
-        .fetch_one(s.pool())
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn uploads_are_verified_classified_and_screened_by_the_server() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
+    let s = &db.serve_store().await;
+    let pool = db.pool();
     let (base, _) = spawn(s, 900).await;
     let c1 = Client::new(&base, W1).unwrap();
     let c2 = Client::new(&base, W2).unwrap();
@@ -669,30 +428,9 @@ async fn uploads_are_verified_classified_and_screened_by_the_server() {
     let other = info("Other.Film.2024.1080p", "0");
     let a = upload(&c1, vec![meta(h, &other)]).await;
     assert_eq!((a.rejected, a.stored), (1, 0));
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM dht_torrents WHERE infohash = $1",
-            &hex::encode(h)
-        )
-        .await,
-        0
-    );
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM dht_torrents WHERE infohash = $1",
-            &hex::encode(sha1(&other))
-        )
-        .await,
-        0
-    );
-    let st: i16 = sqlx::query_scalar("SELECT status FROM dht_seen WHERE infohash = $1")
-        .bind(h.as_slice())
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(st, 0, "still queued (leased)");
+    assert_eq!(count(pool, DICTS, h).await, 0);
+    assert_eq!(count(pool, DICTS, sha1(&other)).await, 0);
+    assert_eq!(seen_row(pool, h).await.0, 0, "still queued (leased)");
     // Bad base64 / bad hash: refused.
     let a = upload(
         &c1,
@@ -723,16 +461,7 @@ async fn uploads_are_verified_classified_and_screened_by_the_server() {
     item["adult"] = json!(false);
     let (code, j) = post(&base, DHT_RESULTS, W2, Some("1"), json!({"items": [item]})).await;
     assert_eq!((code, j["stored"].as_u64()), (200, Some(1)));
-    let (cat, ver): (String, i16) =
-        sqlx::query_as("SELECT category, classifier_version FROM dht_torrents WHERE infohash = $1")
-            .bind(hex::encode(ha))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!(
-        (cat.as_str(), ver),
-        ("porn", magnetar_core::classify::CLASSIFIER_VERSION)
-    );
+    assert_eq!(categories(pool).await[&hex::encode(ha)], "porn");
 
     // A worker that did not screen (old or broken): the server's blocklist stops it.
     let bad = info("Plain.Show.2024.720p", "zorblax");
@@ -740,31 +469,15 @@ async fn uploads_are_verified_classified_and_screened_by_the_server() {
     triage_one(&c1, hb).await;
     let a = upload(&c1, vec![meta(hb, &bad)]).await;
     assert_eq!((a.stored, a.blocked), (0, 1));
-    let hb_hex = hex::encode(hb);
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM dht_torrents WHERE infohash = $1",
-            &hb_hex
-        )
-        .await,
-        0
-    );
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM blocked_infohashes WHERE infohash = $1",
-            &hb_hex
-        )
-        .await,
-        1
-    );
+    assert_eq!(count(pool, DICTS, hb).await, 0);
+    assert_eq!(count(pool, BLOCKED, hb).await, 1);
 
     // Hash-only block reports: applied for a hash the server handed out, ignored otherwise
     // (here a Nostr torrent's hash, never triaged): a worker cannot block the index.
     let hr = [0x42u8; 20];
     triage_one(&c2, hr).await;
-    put(s, torrent(900, 1, NOW, 0x900, "a nostr torrent")).await;
+    let listed = torrent(900, 1, NOW, 0x900, "a nostr torrent");
+    listing(pool, listed).await;
     let blocked = |h: &str| DhtResult {
         sighted: h.into(),
         via: "sample".into(),
@@ -778,33 +491,10 @@ async fn uploads_are_verified_classified_and_screened_by_the_server() {
     };
     let a = upload(&c2, vec![blocked(&hex::encode(hr)), blocked(&ih(0x900))]).await;
     assert_eq!((a.blocked, a.ignored), (1, 1));
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM blocked_infohashes WHERE infohash = $1",
-            &hex::encode(hr)
-        )
-        .await,
-        1
-    );
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM blocked_infohashes WHERE infohash = $1",
-            &ih(0x900)
-        )
-        .await,
-        0
-    );
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM dht_seen WHERE infohash = decode($1, 'hex')",
-            &hex::encode(hr)
-        )
-        .await,
-        0
-    );
+    assert_eq!(count(pool, BLOCKED, hr).await, 1);
+    assert_eq!(count(pool, BLOCKED, hash(0x900).0).await, 0);
+    let seen = "SELECT count(*) FROM dht_seen WHERE infohash = $1";
+    assert_eq!(count(pool, seen, hr).await, 0);
 
     // Failures back off like the server's own (attempt 1 → 1 h), only for queued hashes.
     let hf = [0x43u8; 20];
@@ -833,12 +523,7 @@ async fn uploads_are_verified_classified_and_screened_by_the_server() {
     )
     .await;
     assert_eq!((a.applied, a.ignored), (1, 1));
-    let (st, attempts, err): (i16, i16, Option<String>) =
-        sqlx::query_as("SELECT status, attempts, last_error FROM dht_seen WHERE infohash = $1")
-            .bind(hf.as_slice())
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
+    let (st, attempts, err) = seen_row(pool, hf).await;
     assert_eq!((st, attempts, err.as_deref()), (2, 1, Some("no_peers")));
     let a = upload(&c2, vec![fail]).await;
     assert_eq!(a.ignored, 1, "no longer queued");
@@ -866,32 +551,14 @@ async fn uploads_are_verified_classified_and_screened_by_the_server() {
 #[tokio::test]
 async fn uploads_apply_only_to_hashes_the_worker_holds() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
+    let s = &db.serve_store().await;
+    let pool = db.pool();
     let (base, _) = spawn(s, 900).await;
     let c1 = Client::new(&base, W1).unwrap();
     let c2 = Client::new(&base, W2).unwrap();
-    let stored = |h: [u8; 20]| async move {
-        count(
-            s,
-            "SELECT count(*) FROM dht_torrents WHERE infohash = $1",
-            &hex::encode(h),
-        )
-        .await
-    };
-    let blocked_n = |h: String| async move {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM blocked_infohashes WHERE infohash = $1")
-            .bind(h)
-            .fetch_one(s.pool())
-            .await
-            .unwrap()
-    };
-    let status = |h: [u8; 20]| async move {
-        sqlx::query_scalar::<_, i16>("SELECT status FROM dht_seen WHERE infohash = $1")
-            .bind(h.as_slice())
-            .fetch_one(s.pool())
-            .await
-            .unwrap()
-    };
+    let stored = |h| count(pool, DICTS, h);
+    let blocked_n = |h| count(pool, BLOCKED, h);
+    let status = |h| async move { seen_row(pool, h).await.0 };
     let report = |h: [u8; 20], outcome: DhtOutcome| DhtResult {
         sighted: hex::encode(h),
         via: "sample".into(),
@@ -922,7 +589,7 @@ async fn uploads_apply_only_to_hashes_the_worker_holds() {
         assert_eq!((a.applied, a.blocked, a.ignored), (0, 0, 1));
     }
     assert_eq!(status(h).await, 0, "still queued for w1");
-    assert_eq!(blocked_n(hex::encode(h)).await, 0);
+    assert_eq!(blocked_n(h).await, 0);
 
     // A self-made dict under a hash nobody triaged: ignored, not injected.
     let forged = info("Injected.Film.2024.1080p", "0");
@@ -949,57 +616,26 @@ async fn uploads_apply_only_to_hashes_the_worker_holds() {
     )
     .await;
     assert_eq!(a.blocked, 1);
-    let origin: String =
-        sqlx::query_scalar("SELECT origin FROM blocked_infohashes WHERE infohash = $1")
-            .bind(hex::encode(hs))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!(origin, "worker");
-    assert_eq!(
-        blocked_n(hex::encode(victim)).await,
-        0,
-        "claimed v1 not blocked"
-    );
+    assert_eq!(origin(pool, hs).await.0, "worker");
+    assert_eq!(blocked_n(victim).await, 0, "claimed v1 not blocked");
 
     // The holder itself is accepted.
     let a = upload(&c1, vec![meta(h, &plain)]).await;
     assert_eq!((a.stored, a.ignored), (1, 0));
 
-    // A lease the server's retry loop took back is no longer the worker's.
+    // A queued row with no holder is not the worker's.
     let late = info("Late.Film.2024.1080p", "0");
     let hl = sha1(&late);
     triage_one(&c1, hl).await;
-    sqlx::query("UPDATE dht_seen SET next_attempt_at = 0 WHERE infohash = $1")
+    let n = sqlx::query("UPDATE dht_seen SET holder = NULL WHERE infohash = $1")
         .bind(hl.as_slice())
-        .execute(s.pool())
+        .execute(pool)
         .await
-        .unwrap();
-    let taken = magnetar_server::dht::store::take_due(s.pool(), magnetar_core::now(), 10)
-        .await
-        .unwrap();
-    assert!(taken.iter().any(|(t, _)| *t == hl));
+        .unwrap()
+        .rows_affected();
+    assert_eq!(n, 1);
     let a = upload(&c1, vec![meta(hl, &late)]).await;
-    assert_eq!((a.stored, a.ignored), (0, 1), "the server holds it now");
-}
-
-async fn triage_many(c: &Client, hs: &[[u8; 20]], via: &str) -> TriageResponse {
-    c.post(
-        TRIAGE,
-        &TriageRequest {
-            items: hs
-                .iter()
-                .map(|h| TriageItem {
-                    h: hex::encode(h),
-                    via: via.into(),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap()
+    assert_eq!((a.stored, a.ignored), (0, 1), "no longer held by w1");
 }
 
 /// D113, what a worker token can still do and what bounds it: a worker chooses what it triages,
@@ -1009,7 +645,8 @@ async fn triage_many(c: &Client, hs: &[[u8; 20]], via: &str) -> TriageResponse {
 #[tokio::test]
 async fn self_triaged_dicts_are_capped_and_traced_to_their_worker() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
+    let s = &db.serve_store().await;
+    let pool = db.pool();
     let (base, _) = spawn_cap(s, 900, 3).await;
     let c1 = Client::new(&base, W1).unwrap();
     let c2 = Client::new(&base, W2).unwrap();
@@ -1031,80 +668,16 @@ async fn self_triaged_dicts_are_capped_and_traced_to_their_worker() {
     assert_eq!(a.stored, 3);
     let a = upload(&c1, vec![meta(hs[3], &dicts[3])]).await;
     assert_eq!(a.stored, 1);
-    let by: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT infohash, supplied_by FROM dht_torrents ORDER BY infohash")
-            .fetch_all(s.pool())
+    let by: Vec<(Vec<u8>, Option<String>)> =
+        sqlx::query_as("SELECT infohash, supplied_by FROM torrents ORDER BY infohash")
+            .fetch_all(pool)
             .await
             .unwrap();
     assert_eq!(by.len(), 4);
     for (h, w) in &by {
-        let want = if *h == hex::encode(hs[3]) { "w1" } else { "w2" };
-        assert_eq!(w.as_deref(), Some(want), "{h}");
+        let want = if h[..] == hs[3] { "w1" } else { "w2" };
+        assert_eq!(w.as_deref(), Some(want), "{h:?}");
     }
-    // The documented clean-up after a leak of w2's token (docs/WORKERS.md §7): seed-check
-    // schedule rows first, so the fakes are not handed out for checks afterwards.
-    let w2_hashes: Vec<String> =
-        sqlx::query_scalar("SELECT infohash FROM dht_torrents WHERE supplied_by = 'w2'")
-            .fetch_all(s.pool())
-            .await
-            .unwrap();
-    let scheduled: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM liveness_schedule WHERE infohash = ANY($1)")
-            .bind(&w2_hashes)
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert!(scheduled > 0, "the fakes were scheduled for seed checks");
-    sqlx::query(
-        "DELETE FROM liveness_schedule s USING dht_torrents d \
-          WHERE d.infohash = s.infohash AND d.supplied_by = 'w2' \
-            AND NOT EXISTS (SELECT 1 FROM torrent_infohashes t \
-                             WHERE t.infohash = s.infohash AND t.events > 0)",
-    )
-    .execute(s.pool())
-    .await
-    .unwrap();
-    let gone = sqlx::query("DELETE FROM dht_torrents WHERE supplied_by = 'w2'")
-        .execute(s.pool())
-        .await
-        .unwrap()
-        .rows_affected();
-    assert_eq!(gone, 3);
-    let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM liveness_schedule WHERE infohash = ANY($1)")
-            .bind(&w2_hashes)
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!(left, 0, "no seed checks left for the removed fakes");
-    // The server's own crawler records no supplier.
-    let own = info("Server.Own.2024.1080p", "0");
-    let ho = sha1(&own);
-    magnetar_server::dht::store::triage(s.pool(), &[(ho, Via::Sample)], NOW, false)
-        .await
-        .unwrap();
-    let o = magnetar_server::dht::persist::persist_batch(
-        s.pool(),
-        &[magnetar_server::dht::persist::FetchResult {
-            sighted: ho,
-            via: Via::Sample,
-            peers_seen: 1,
-            result: Ok(magnetar_core::metainfo::outcome_from_raw(ho, &own, 1 << 20).unwrap()),
-        }],
-        screen::global_screen().as_deref(),
-        false,
-        NOW,
-    )
-    .await
-    .unwrap();
-    assert_eq!(o.stored, 1);
-    let w: Option<String> =
-        sqlx::query_scalar("SELECT supplied_by FROM dht_torrents WHERE infohash = $1")
-            .bind(hex::encode(ho))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!(w, None);
 }
 
 /// D113: a block on a worker's word only (origin `worker`) keeps the DHT from fetching the hash
@@ -1112,9 +685,9 @@ async fn self_triaged_dicts_are_capped_and_traced_to_their_worker() {
 /// block it. A block by the server's own screen then takes the row over (origin `nostr`).
 #[tokio::test]
 async fn worker_blocks_do_not_stop_nostr_ingest() {
-    use magnetar_core::store::Store;
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
+    let s = &db.serve_store().await;
+    let pool = db.pool();
     let (base, _) = spawn(s, 900).await;
     let c2 = Client::new(&base, W2).unwrap();
     let victim = ih(0x777);
@@ -1140,106 +713,25 @@ async fn worker_blocks_do_not_stop_nostr_ingest() {
     let r = triage_many(&c2, &[v], "announce").await;
     assert_eq!((r.fetch.len(), r.blocked), (0, 1));
     // Nostr does not.
-    assert!(!s.is_blocked(&victim, "some-event").await.unwrap());
-    put(s, torrent(0x777, 1, NOW, 0x777, "a nostr torrent")).await;
-    // The server's own block replaces the worker's word, and then holds for Nostr too.
-    s.put_blocked(&victim, "other-event", 3).await.unwrap();
-    let (origin, ver): (String, i16) =
-        sqlx::query_as("SELECT origin, rule_version FROM blocked_infohashes WHERE infohash = $1")
-            .bind(&victim)
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!((origin.as_str(), ver), ("nostr", 3));
-    assert!(s.is_blocked(&victim, "some-event").await.unwrap());
-}
-
-/// D113: a due row another worker holds (an expired lease, or a failure's backoff over) is not
-/// handed to a second worker until it is `TAKEOVER_GRACE_SECS` past due, even when the server's
-/// retry loop (`take_due`) never runs (the main server runs with its DHT off). The holder itself
-/// and the server's own triage may take it at once.
-#[tokio::test]
-async fn due_rows_of_another_worker_are_not_taken_over_before_the_grace() {
-    use magnetar_server::dht::store::TAKEOVER_GRACE_SECS;
-    let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (base, _) = spawn(s, 900).await;
-    let c1 = Client::new(&base, W1).unwrap();
-    let c2 = Client::new(&base, W2).unwrap();
+    let k = nostr::prelude::Keys::generate();
+    let release = |title: &str| {
+        let tags = vec![
+            vec!["title".to_string(), title.to_string()],
+            vec!["x".to_string(), victim.clone()],
+        ];
+        signed(&k, 2003, tags, "")
+    };
     let now = magnetar_core::now();
-    let due_at = |h: [u8; 20], t: i64| async move {
-        sqlx::query("UPDATE dht_seen SET next_attempt_at = $2, last_seen = $2 WHERE infohash = $1")
-            .bind(h.as_slice())
-            .bind(t)
-            .execute(s.pool())
-            .await
-            .unwrap();
-    };
-    let holder = |h: [u8; 20]| async move {
-        sqlx::query_scalar::<_, Option<String>>("SELECT holder FROM dht_seen WHERE infohash = $1")
-            .bind(h.as_slice())
-            .fetch_one(s.pool())
-            .await
-            .unwrap()
-    };
-
-    // An expired lease of w1.
-    let h = [0x61u8; 20];
-    triage_one(&c1, h).await;
-    due_at(h, now - 10).await;
-    for via in ["sample", "announce"] {
-        let r = triage_many(&c2, &[h], via).await;
-        assert!(r.fetch.is_empty(), "{via}: still w1's");
-    }
-    assert_eq!(holder(h).await.as_deref(), Some("w1"));
-    // w2 cannot finalise it either.
-    let a = upload(
-        &c2,
-        vec![DhtResult {
-            sighted: hex::encode(h),
-            via: "sample".into(),
-            peers_seen: 1,
-            outcome: DhtOutcome::Private,
-            probe: None,
-        }],
-    )
-    .await;
-    assert_eq!((a.applied, a.ignored), (0, 1));
-    // The holder itself may renew it.
-    let r = triage_many(&c1, &[h], "sample").await;
-    assert_eq!(r.fetch.len(), 1);
-    // Long past due (its worker is gone): anyone may.
-    due_at(h, now - TAKEOVER_GRACE_SECS - 1).await;
-    let r = triage_many(&c2, &[h], "sample").await;
-    assert_eq!(r.fetch.len(), 1);
-    assert_eq!(holder(h).await.as_deref(), Some("w2"));
-
-    // A failure w1 reported, its backoff over, sighted by w2 with a live peer.
-    let hf = [0x62u8; 20];
-    triage_one(&c1, hf).await;
-    let a = upload(
-        &c1,
-        vec![DhtResult {
-            sighted: hex::encode(hf),
-            via: "sample".into(),
-            peers_seen: 0,
-            outcome: DhtOutcome::Failed {
-                code: "no_peers".into(),
-            },
-            probe: None,
-        }],
-    )
-    .await;
-    assert_eq!(a.applied, 1);
-    due_at(hf, now - 700).await;
-    let r = triage_many(&c2, &[hf], "announce").await;
-    assert!(r.fetch.is_empty(), "w1's failed row");
-    // The server's own crawler is not held back.
-    let o = magnetar_server::dht::store::triage(s.pool(), &[(hf, Via::Announce)], now, false)
-        .await
-        .unwrap();
-    assert_eq!(o.queued, vec![hf]);
-    assert_eq!(holder(hf).await, None);
+    let ingest = async |ev| s.ingest_page(&[ev], now).await.unwrap()[0];
+    assert_eq!(
+        ingest(release("a nostr torrent")).await,
+        IngestOutcome::Inserted
+    );
+    // The server's own block replaces the worker's word, and then holds for Nostr too.
+    let refused = IngestOutcome::Rejected(Rejection::Blocked);
+    assert_eq!(ingest(release("a zorblax torrent")).await, refused);
+    assert_eq!(origin(pool, v).await.0, "nostr");
+    assert_eq!(ingest(release("a harmless torrent")).await, refused);
 }
 
 /// D113: within one upload, each hash counts once, for its first item that decodes and
@@ -1247,7 +739,7 @@ async fn due_rows_of_another_worker_are_not_taken_over_before_the_grace() {
 #[tokio::test]
 async fn a_bad_copy_does_not_shadow_a_good_one() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
+    let s = &db.serve_store().await;
     let (base, _) = spawn(s, 900).await;
     let c1 = Client::new(&base, W1).unwrap();
     let plain = info("Twice.Film.2024.1080p", "0");
@@ -1294,56 +786,15 @@ async fn a_bad_copy_does_not_shadow_a_good_one() {
     assert_eq!((a.applied, a.stored, a.ignored), (1, 0, 1));
 }
 
-pub(crate) fn worker_dht(ports: Vec<u16>) -> DhtOptions {
-    DhtOptions {
-        mode: Mode::Aggressive,
-        ports,
-        qps: 400,
-        pool_cap: 10_000,
-        fetch_known: false,
-        peer_lookups: 8,
-        lookup_timeout: Duration::from_millis(1500),
-        peers_per_hash: 12,
-        sample_priority: 0.0,
-        dry_run: false,
-        bloom_bits: 1 << 20,
-        queue_cap: 1000,
-        fetch_concurrency: 8,
-        metadata_max: 1 << 20,
-        tcp_rate: 1000,
-        tcp_max: 350,
-        health_targets: Vec::new(),
-        screen: screen::global_screen(),
-        upnp: None,
-        service: None,
-        geo: None,
-        pacer: None,
-        health: None,
-    }
-}
-
-pub(crate) fn tweak(ip: Ipv4Addr, boot: SocketAddrV4) -> impl FnOnce(&mut EngineConfig) {
-    move |c: &mut EngineConfig| {
-        c.bind = ip;
-        c.bootstrap = vec![boot];
-        c.allow_loopback = true;
-        c.query_timeout = Duration::from_millis(500);
-        c.per_ip_qps = 100.0;
-        c.response_per_ip = 1000.0;
-        c.response_rate = 10_000.0;
-        c.vote_responders = 3;
-        c.vote_prefixes = 1;
-    }
-}
-
 /// Two in-process workers share the seed checks and crawl the same fake DHT: every torrent is
 /// fetched once, the blocklisted one reaches the server as a hash only, the adult one is
 /// classified by the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_workers_share_seed_checks_and_the_dht() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (tracker, scraped) = fake_tracker().await;
+    let s = &db.serve_store().await;
+    let pool = db.pool();
+    let (tracker, scraped) = fake_tracker(|_| 5).await;
     put_torrents(s, 40, &tracker).await;
     let (base, bodies) = spawn(s, 900).await;
 
@@ -1359,19 +810,15 @@ async fn two_workers_share_seed_checks_and_the_dht() {
         net.push((d, a));
     }
     let mut dicts = HashMap::new();
-    let mut names = HashMap::new();
     for k in 0..10 {
         let raw = info(&format!("Fleet.Torrent.{k}.2024.720p"), "0");
-        names.insert(sha1(&raw), "plain");
         dicts.insert(sha1(&raw), raw);
     }
     let blocked = info("Fleet.Show.Zorblax.2024.720p", "0");
     let hb = sha1(&blocked);
-    names.insert(hb, "blocked");
     dicts.insert(hb, blocked);
     let adult = info("Studio.XXX.Fleet.Scene.2024.1080p", "0");
     let ha = sha1(&adult);
-    names.insert(ha, "adult");
     dicts.insert(ha, adult);
     let hashes: Vec<[u8; 20]> = dicts.keys().copied().collect();
     let seeder_ip = Ipv4Addr::new(127, 0, 40, 1);
@@ -1425,10 +872,9 @@ async fn two_workers_share_seed_checks_and_the_dht() {
         "both took a share: {rep}"
     );
     let checked: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM liveness l JOIN liveness_schedule s USING (infohash)
-         WHERE l.seeders = 5 AND s.checked_at IS NOT NULL",
+        "SELECT count(*) FROM liveness WHERE seeders = 5 AND checked_at IS NOT NULL",
     )
-    .fetch_one(s.pool())
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(checked, 40);
@@ -1470,23 +916,12 @@ async fn two_workers_share_seed_checks_and_the_dht() {
         uploads.values().all(|n| *n == 1),
         "fetched twice: {uploads:?}"
     );
-    let stored: HashMap<String, String> =
-        sqlx::query_as::<_, (String, String)>("SELECT infohash, category FROM dht_torrents")
-            .fetch_all(s.pool())
-            .await
-            .unwrap()
-            .into_iter()
-            .collect();
+    let stored = categories(pool).await;
     assert!(stored.len() >= 9, "{} stored: {rep}", stored.len());
     assert!(!stored.contains_key(&hex::encode(hb)));
     let both = r1.dht.as_ref().unwrap().blocked_here + r2.dht.as_ref().unwrap().blocked_here;
     if both > 0 {
-        let n: i64 = count(
-            s,
-            "SELECT count(*) FROM blocked_infohashes WHERE infohash = $1",
-            &hex::encode(hb),
-        )
-        .await;
+        let n = count(pool, BLOCKED, hb).await;
         assert_eq!(n, 1, "the server recorded the hash");
     }
     if let Some(c) = stored.get(&hex::encode(ha)) {
@@ -1514,13 +949,414 @@ async fn two_workers_share_seed_checks_and_the_dht() {
             .all(|w| w["connected"] == true && w["dht"]["mode"] == "aggressive"),
         "{w:?}"
     );
+    // The net ledger, the pauses and the cost counters reach /stats and the final report.
+    for w in w {
+        assert!(w["net"]["ledger"]["dests_300s"].is_u64(), "{w}");
+        assert!(w["net"]["pauses"].is_u64() && w["net"]["paused"].is_null());
+        assert!(w["dht"]["source"]["sent"].is_u64() && w["dht"]["connects"]["attempts"].is_u64());
+    }
+    assert!(r1.net.is_some() && r2.net.is_some());
+    let (d1r, d2r) = (r1.dht.as_ref().unwrap(), r2.dht.as_ref().unwrap());
+    let c = [d1r.fetch.connects, d2r.fetch.connects];
+    assert!(c.iter().all(|c| c.attempts >= c.connected), "{c:?}");
+    assert!(c[0].connected + c[1].connected > 0, "{c:?}");
+    assert!(d1r.engine.source.sent + d2r.engine.source.sent > 0);
     let total: u64 = w
         .iter()
         .map(|w| w["liveness_results_total"].as_u64().unwrap())
         .sum();
     assert_eq!(total, 40);
-    let _ = names;
     for d in [d1, d2] {
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A main server without a database, for a worker's outages: hands every hash out once and
+/// records the dicts it got.
+#[derive(Default)]
+struct FakeMain {
+    leased: Mutex<std::collections::HashSet<String>>,
+    dicts: Mutex<std::collections::HashSet<String>>,
+    /// The worker's DHT port, from its heartbeat.
+    dht_port: AtomicUsize,
+    refuse_results: std::sync::atomic::AtomicBool,
+}
+
+impl FakeMain {
+    /// Serve on `addr` from a runtime of its own: shutting that down closes every connection.
+    fn serve(self: &Arc<Self>, addr: std::net::SocketAddr) -> tokio::runtime::Runtime {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::routing::post as p;
+        let (s1, s2, s3) = (self.clone(), self.clone(), self.clone());
+        let app = axum::Router::new()
+            .route(
+                HELLO,
+                p(|| async {
+                    Json(HelloResponse {
+                        name: "w1".into(),
+                        server_version: "test".into(),
+                        worker_api: WORKER_API,
+                        lease_secs: 900,
+                        max_lease: 10,
+                        max_triage: 1000,
+                        max_results: 10,
+                        max_body: 1 << 20,
+                        metadata_max: 1 << 20,
+                    })
+                }),
+            )
+            .route(
+                HEARTBEAT,
+                p(move |Json(h): Json<Heartbeat>| async move {
+                    let port = h.dht.and_then(|d| d.ports.first().copied()).unwrap_or(0);
+                    s1.dht_port.store(port.into(), Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }),
+            )
+            .route(
+                TRIAGE,
+                p(move |Json(r): Json<TriageRequest>| async move {
+                    let mut leased = s2.leased.lock().unwrap();
+                    let new = r.items.into_iter().map(|i| i.h);
+                    let fetch = new.filter(|h| leased.insert(h.clone()) || r.retry);
+                    Json(TriageResponse {
+                        fetch: fetch.collect(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                DHT_RESULTS,
+                p(move |Json(r): Json<DhtResults>| async move {
+                    if s3.refuse_results.load(Ordering::SeqCst) {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    let mut dicts = s3.dicts.lock().unwrap();
+                    for i in r.items {
+                        if matches!(i.outcome, DhtOutcome::Metadata { .. }) {
+                            dicts.insert(i.sighted);
+                        }
+                    }
+                    Ok(Json(DhtAck::default()))
+                }),
+            );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.spawn(async move {
+            let l = tokio::net::TcpListener::bind(addr).await.unwrap();
+            axum::serve(l, app).await.unwrap()
+        });
+        rt
+    }
+
+    async fn has(&self, n: usize) {
+        for _ in 0..600 {
+            if self.dicts.lock().unwrap().len() == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{} of {n} dicts arrived", self.dicts.lock().unwrap().len());
+    }
+}
+
+/// `n` dicts on a loopback seeder that counts its connections, announced to a DHT node.
+struct Swarm {
+    hashes: Vec<[u8; 20]>,
+    conns: Arc<AtomicUsize>,
+    client: Dht,
+    store: Dht,
+    boot: SocketAddrV4,
+}
+
+impl Swarm {
+    async fn new(net: u8, n: usize, pad: usize) -> Self {
+        let ip = Ipv4Addr::new(127, 0, net, 1);
+        let dicts: HashMap<[u8; 20], Vec<u8>> = (0..n)
+            .map(|k| {
+                let name = format!("Outage.Torrent.{k}.2024.720p");
+                let raw = info(&name, &"0".repeat(pad));
+                (sha1(&raw), raw)
+            })
+            .collect();
+        let hashes: Vec<[u8; 20]> = dicts.keys().copied().collect();
+        let behind = seeder(ip, dicts).await;
+        let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut a, _)) = l.accept().await {
+                c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut b = tokio::net::TcpStream::connect((ip, behind)).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                });
+            }
+        });
+        let at = Ipv4Addr::new(127, 0, net, 2);
+        let (store, _rx) = Dht::start(fake_cfg(at, Vec::new())).await.unwrap();
+        let boot = SocketAddrV4::new(at, store.local_ports()[0]);
+        let (client, _rx) = Dht::start(fake_cfg(ip, vec![boot])).await.unwrap();
+        for h in &hashes {
+            announce(&client, boot, *h, port).await;
+        }
+        Self {
+            hashes,
+            conns,
+            client,
+            store,
+            boot,
+        }
+    }
+
+    /// Ask the worker's node for peers of `hashes`: that is how it hears about them.
+    async fn mention(&self, node: SocketAddrV4, hashes: &[[u8; 20]]) {
+        use magnetar_core::dht::krpc::Query;
+        for h in hashes {
+            let mut heard = false;
+            for _ in 0..5 {
+                let q = Query::GetPeers { info_hash: *h };
+                heard = self.client.query(0, node, q).await.is_ok();
+                if heard {
+                    break;
+                }
+            }
+            assert!(heard);
+        }
+    }
+
+    /// The worker's engine: on `ip`, hearing only what [`Self::mention`] tells it.
+    fn tweak(&self, ip: Ipv4Addr) -> impl FnOnce(&mut EngineConfig) + use<> {
+        let t = tweak(ip, self.boot);
+        move |c: &mut EngineConfig| {
+            t(c);
+            c.sample = false;
+        }
+    }
+
+    async fn shutdown(self) {
+        self.client.shutdown().await;
+        self.store.shutdown().await;
+    }
+}
+
+/// A free loopback port nobody listens on yet.
+fn free_addr() -> std::net::SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
+}
+
+/// The server goes away for longer than three tries (a sleeping laptop, a redeploy): the worker
+/// connects to no peer meanwhile, and once the server is back it goes on by itself with every
+/// hash it heard about in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_outage_pauses_the_worker_and_loses_nothing() {
+    let main = Arc::new(FakeMain::default());
+    let addr = free_addr();
+    let up = main.serve(addr);
+    let swarm = Swarm::new(43, 12, 1).await;
+    let ip = Ipv4Addr::new(127, 0, 44, 1);
+    let (tx, stop) = tokio::sync::watch::channel(false);
+    let o = opts(
+        &format!("http://{addr}"),
+        W1,
+        Some(worker_dht(vec![0])),
+        None,
+    );
+    let dir = o.state_dir.clone();
+    let run = tokio::spawn(worker::run(o, stop, None, swarm.tweak(ip)));
+    while main.dht_port.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let node = SocketAddrV4::new(ip, main.dht_port.load(Ordering::SeqCst) as u16);
+    swarm.mention(node, &swarm.hashes[..4]).await;
+    main.has(4).await;
+
+    up.shutdown_background();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let before = swarm.conns.load(Ordering::SeqCst);
+    swarm.mention(node, &swarm.hashes[4..]).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        swarm.conns.load(Ordering::SeqCst),
+        before,
+        "no fetch meanwhile"
+    );
+    assert_eq!(main.leased.lock().unwrap().len(), 4);
+
+    let up = main.serve(addr);
+    main.has(12).await;
+    let _ = tx.send(true);
+    let r = run.await.unwrap().unwrap();
+    up.shutdown_background();
+    swarm.shutdown().await;
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let d = r.dht.unwrap();
+    assert!(d.held_secs >= 5.0, "{}", d.held_secs);
+    assert_eq!((d.triage_refused, d.triage_dropped), (0, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Uploads that do not get through fill the upload buffer and no more: fetching stops, and
+/// everything arrives once the server takes results again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_uploads_stop_the_fetches() {
+    let main = Arc::new(FakeMain::default());
+    main.refuse_results.store(true, Ordering::SeqCst);
+    let addr = free_addr();
+    let up = main.serve(addr);
+    let swarm = Swarm::new(45, 12, 30_000).await;
+    let ip = Ipv4Addr::new(127, 0, 46, 1);
+    let (tx, stop) = tokio::sync::watch::channel(false);
+    let mut dht = worker_dht(vec![0]);
+    dht.fetch_concurrency = 2;
+    let mut o = opts(&format!("http://{addr}"), W1, Some(dht), None);
+    // One 40 KB dict fits, a second does not.
+    o.upload_buffer = 64 << 10;
+    let dir = o.state_dir.clone();
+    let run = tokio::spawn(worker::run(o, stop, None, swarm.tweak(ip)));
+    while main.dht_port.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let node = SocketAddrV4::new(ip, main.dht_port.load(Ordering::SeqCst) as u16);
+    swarm.mention(node, &swarm.hashes).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let n = swarm.conns.load(Ordering::SeqCst);
+    assert!(
+        (1..=3).contains(&n),
+        "one in the buffer, two at its door: {n}"
+    );
+    main.refuse_results.store(false, Ordering::SeqCst);
+    main.has(12).await;
+    let _ = tx.send(true);
+    let r = run.await.unwrap().unwrap();
+    up.shutdown_background();
+    swarm.shutdown().await;
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Stage 3 (D53, D68, D69) on the path every dict now takes (D156: worker upload → fleet
+/// ingest): the real `core::blocklist` screen with neutral placeholder terms (`zorblax` hard,
+/// `wibblewob` context), the classifier deciding the context tier, at TRACE: blocked torrents
+/// leave only hashes, stored ones carry their category, and no torrent name or path ever
+/// appears in the server's logs or in the answer to the worker.
+///
+/// The capture covers every thread of this test's own runtime (workers and blocking pool)
+/// rather than the whole process: all integration tests share one process (D78), and a
+/// process-wide subscriber would also record the other tests' fixture names.
+#[test]
+fn ingest_blocklist_classifies_and_never_logs_names() {
+    let cap = Capture::default();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(cap.clone())
+        .with_ansi(false)
+        .finish();
+    // tracing-core takes a fast path while one dispatcher exists: callsite interest then
+    // comes from the registering thread's default, which is none for a scoped dispatcher (and
+    // for the other tests' threads), and every callsite would be disabled. A second live
+    // dispatcher makes interest the union over all of them, checked per event.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let dispatch = tracing::Dispatch::new(sub);
+    let on_start = dispatch.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || {
+            // Kept for the thread's lifetime: the runtime's threads end with the runtime.
+            std::mem::forget(tracing::dispatcher::set_default(&on_start));
+        })
+        .build()
+        .unwrap();
+    let _main = tracing::dispatcher::set_default(&dispatch);
+    rt.block_on(ingest_blocklist_run(cap));
+}
+
+async fn ingest_blocklist_run(cap: Capture) {
+    let Some(db) = test_db().await else { return };
+    let s = &db.serve_store().await;
+    let pool = db.pool();
+    let (base, _) = spawn(s, 900).await;
+    let c = Client::new(&base, W1).unwrap();
+    // (name, padding path, expected: Some(category) stored, None blocked)
+    let mut fixtures: Vec<(String, &str, Option<&str>)> = vec![
+        ("Plain.Show.2024.720p".into(), "zorblax", None), // hard, in a padding path
+        ("Studio.MILF.Scene.Wibblewob.1080p".into(), "0", None), // context, adult
+        ("Studio.XXX.Clip.12.yo".into(), "0", None),      // age rule, adult
+        (
+            "Wibblewob.Documentary.2020.1080p".into(),
+            "0",
+            Some("video"),
+        ), // context, not adult
+        ("Studio.XXX.Scene.2024.1080p".into(), "0", Some("porn")),
+        ("[Grp] Some Show - 05 (1080p)".into(), "0", Some("anime")),
+    ];
+    for k in 0..6 {
+        fixtures.push((format!("Filler.Torrent.{k}.2024.720p"), "0", Some("video")));
+    }
+    let mut expect = HashMap::new();
+    let mut items = Vec::new();
+    for (name, pad, want) in &fixtures {
+        let raw = info(name, pad);
+        let h = sha1(&raw);
+        expect.insert(hex::encode(h), *want);
+        triage_one(&c, h).await;
+        items.push(meta(h, &raw));
+    }
+    let ack = upload(&c, items).await;
+    let answer = serde_json::to_string(&ack).unwrap();
+    assert_eq!(
+        (ack.stored, ack.blocked, ack.rejected, ack.ignored),
+        (9, 3, 0, 0),
+        "{answer}"
+    );
+    let stored = categories(pool).await;
+    let blocked: Vec<String> =
+        sqlx::query_scalar("SELECT encode(infohash, 'hex') FROM blocked_infohashes")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(blocked.len(), 3);
+    for (h, want) in &expect {
+        match want {
+            Some(cat) => assert_eq!(stored.get(h).expect("stored"), cat),
+            None => {
+                assert!(!stored.contains_key(h));
+                assert!(blocked.contains(h));
+            }
+        }
+    }
+    // Nothing named in the logs (this test's runtime, TRACE) or in the answer.
+    let logs = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_lowercase();
+    assert!(
+        logs.len() > 1000,
+        "the capture saw the run ({} bytes)",
+        logs.len()
+    );
+    assert!(
+        logs.contains("/api/v1/worker/dht/"),
+        "the capture saw the upload requests"
+    );
+    for needle in [
+        "zorblax",
+        "wibblewob",
+        "studio",
+        "plain.show",
+        "filler",
+        "some show",
+        "documentary",
+        ".mkv",
+    ] {
+        assert!(!logs.contains(needle), "{needle:?} logged");
+        assert!(
+            !answer.to_lowercase().contains(needle),
+            "{needle:?} in the answer"
+        );
     }
 }

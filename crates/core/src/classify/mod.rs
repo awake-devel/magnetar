@@ -24,11 +24,14 @@ use crate::blocklist::{ngrams, normalize};
 use crate::model::{Category, TorrentFile};
 use crate::release;
 
-/// Stored per DHT row (`dht_torrents.classifier_version`): rows below it are re-classified.
+/// Rows stored under an older version are classified again.
 /// 0 = stored before any classifier (stage 2).
 /// 1: first version (stage 3). 2: CJK adult words, JAV code shape, game data files and words,
 /// CJK book hints, adult archives (tuned on the stage 3 live sample, docs/DHT.md §15).
-pub const CLASSIFIER_VERSION: i16 = 2;
+/// 3: a code must end at its digits (quality tags are not codes). It is enough on its own with a
+/// known label ([`JAV_LABELS`], labels.txt), or in a video whose name has the form of an adult
+/// release ([`product_code`]); any other unknown code is a weak signal.
+pub const CLASSIFIER_VERSION: i16 = 3;
 
 const ADULT_LIST: &str = include_str!("adult.txt");
 
@@ -106,17 +109,25 @@ pub fn class_of(ext: &str) -> Class {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Classification {
     pub category: Category,
-    /// Adult words/studios/codes in the name or paths, whatever the file types: the
-    /// blocklist's context tier uses this (wider than `category == Porn`, D53).
+    /// Adult words, studios or release codes in the name or paths, whatever the file types: wider
+    /// than `category == Porn` (D53).
     pub adult_signal: bool,
+    /// The name holds a code shape for screening ([`screen_shape`], looser than [`jav_shape`]).
+    pub code_shape: bool,
     /// Which step decided, for stats and tests (never the text).
     pub rule: Rule,
 }
 
 impl Classification {
-    /// Adult for the D52 filter and the blocklist's context tier.
+    /// Adult for the D52 filter.
     pub fn adult(&self) -> bool {
         self.category == Category::Porn || self.adult_signal
+    }
+
+    /// Whether the blocklist's context tier applies. Wider than [`Self::adult`]: an unknown
+    /// code is too weak to hide a torrent, not to screen it less strictly.
+    pub fn screen_adult(&self) -> bool {
+        self.adult() || self.code_shape
     }
 }
 
@@ -213,13 +224,67 @@ const CODE_STOP: &[&str] = &[
     "win", "id", "rev", "build", "ver", "covid", "top", "best", "hits", "track", "disc", "page",
     "chapter", "issue", "case", "file", "pack", "set", "vr", "ps", "gt", "mk", "rx", "fx", "gtx",
     "rtx", "tx", "sm", "lg", "av", "tv", "tt", "bwv", "kv", "hob",
+    // Source, quality and codec tags (`Bluray-1080`, `HDTV-720`).
+    "bluray", "bdrip", "brrip", "remux", "webdl", "webrip", "webcap", "hdtv", "pdtv", "sdtv",
+    "hdrip", "dvdrip", "hevc", "avc", "xvid", "divx", "hd", "fhd", "uhd", "hdr",
 ];
 
+/// Letters a release may glue to the number of a code with an unknown label (part, subtitles,
+/// uncensored, quality). A known label takes any letters.
+const CODE_SUFFIXES: &[&str] = &["a", "b", "c", "ch", "u", "uc", "hd", "fhd"];
+
+/// Numbers that are a picture height when `p` or `i` follows: `1080p`, `576i`.
+const RESOLUTIONS: &[&str] = &[
+    "240", "360", "480", "540", "576", "720", "1080", "1440", "2160", "4320",
+];
+
+/// More studio labels, trusted in the form `ABCD-123` only (not `abcd 123`, not `abcd123`): learned
+/// from names whose label came with other adult signals; the file says how.
+const LABEL_LIST: &str = include_str!("labels.txt");
+
+fn known_label(label: &str) -> bool {
+    static L: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    L.get_or_init(|| {
+        LABEL_LIST
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .chain(JAV_LABELS.iter().copied())
+            .collect()
+    })
+    .contains(label)
+}
+
+/// What the code shapes of a name say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Code {
+    None,
+    /// An unknown label with letters outside [`CODE_SUFFIXES`] glued on (`ABCD-123RM`): for
+    /// screening only.
+    Screen,
+    /// The shape with a label that is not a [`known_label`]: also course codes and titles.
+    Unknown,
+    Known,
+}
+
 /// A JAV-style product code in the raw name: 2–6 letters, `-`, 3–5 digits (not a year), as a
-/// whole word: `ABCD-123`, `[FHD]ABCD-123`, `site.com ABCD-123`.
+/// whole word: `ABCD-123`, `[FHD]ABCD-123-C`, `site.com ABCD-123`. Letters may be glued to the
+/// number: any for a [`known_label`], else only a [`CODE_SUFFIXES`] ending; never a
+/// resolution (`-1080p`). The shape alone proves nothing (`AZ-104`): see [`adult_signal`].
 pub fn jav_shape(name: &str) -> bool {
+    code_in(name) >= Code::Unknown
+}
+
+/// [`jav_shape`] for the blocklist's context tier: an unknown label takes any glued letters
+/// too. Too loose to count towards a category, and never narrower than [`product_code`].
+pub fn screen_shape(name: &str) -> bool {
+    code_in(name) != Code::None || product_code(name)
+}
+
+fn code_in(name: &str) -> Code {
     let n = name.to_ascii_lowercase();
     let b = n.as_bytes();
+    let mut found = Code::None;
     let mut i = 0;
     while i < b.len() {
         if !b[i].is_ascii_lowercase() || (i > 0 && b[i - 1].is_ascii_alphanumeric()) {
@@ -240,24 +305,362 @@ pub fn jav_shape(name: &str) -> bool {
             j += 1;
         }
         let digits = &n[d0..j];
-        let ends = j >= b.len() || !b[j].is_ascii_alphanumeric() || b[j].is_ascii_alphabetic();
+        let mut end = j;
+        while end < b.len() && b[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let suffix = &n[j..end];
+        let resolution = suffix.starts_with(['p', 'i']) && RESOLUTIONS.contains(&digits);
         if (3..=5).contains(&digits.len())
-            && ends
-            && !digits
-                .parse::<u32>()
-                .is_ok_and(|y| (1900..2100).contains(&y))
+            && suffix
+                .bytes()
+                .next()
+                .is_none_or(|c| c.is_ascii_alphabetic())
+            && !resolution
+            && !is_year(digits)
             && !CODE_STOP.contains(&letters)
             && !SERIAL_PREFIXES.contains(&letters)
         {
-            return true;
+            if known_label(letters) {
+                return Code::Known;
+            }
+            found = found.max(if suffix.is_empty() || CODE_SUFFIXES.contains(&suffix) {
+                Code::Unknown
+            } else {
+                Code::Screen
+            });
         }
         i = j.max(i + 1);
+    }
+    found
+}
+
+/// Whether the **form** of a name says that it is an adult release, whatever the label. Only for
+/// names of videos ([`classify`] checks the files): measured in ARCHITECTURE.md D196.
+/// 1. The code is the whole name once site tags, extension and part or quality marks are off:
+///    `ABCD-123`, `[site.com]ABCD-123-C.mp4`, `user@ABCD-123_4K`.
+/// 2. The code comes first and Chinese, Japanese or Korean text follows, or the number has four or
+///    five digits: `ABCD-123 日本語`, `AB-12345 Some Name`. Not when the rest reads like a film
+///    release (`AB-1234 (1971) 1080p BluRay`).
+/// 3. The name starts with `site.tld@`.
+/// 4. Three digits before the label: `123ABCD-456`.
+/// 5. A date code with its site: `010120-001-carib`, `010120_001-1pon`.
+/// 6. A code with a three-digit number alone in brackets, anywhere: `Some Name [ABCD-123]`.
+fn product_code(name: &str) -> bool {
+    let n = clip(name).trim().to_ascii_lowercase();
+    site_at(&n).is_some()
+        || number_first(&n)
+        || date_code(&n)
+        || leading_code(&n)
+        || bracket_code(&n)
+}
+
+/// Ends of a domain name before an at sign. No ordinary words: `Some.Band.Live@Some.Place`.
+const AT_TLDS: &[&str] = &["com", "net", "org", "cc", "xyz", "la", "vip", "info", "hk"];
+/// Ends of a domain name in a tag before a code.
+const SITE_TLDS: &[&str] = &[
+    "com", "net", "org", "cc", "xyz", "me", "la", "tv", "vip", "info", "top", "club", "live",
+    "app", "pw", "co", "in", "to", "one", "fun", "site", "icu", "link", "us", "cn", "wang", "tw",
+    "jp", "io", "hk", "pro", "biz", "ws", "im", "eu", "ru",
+];
+
+/// Exams and certificates: `AZ-104`, `CCNA-200`. Their numbers have three digits and no leading
+/// zero; studios that use the same letters write `MD-0123`.
+const EXAMS: &[&str] = &[
+    "az", "sc", "ms", "dp", "pl", "ai", "mb", "md", "ab", "ccna", "ccnp", "ccie", "lpic", "jn",
+    "nse", "clf", "saa", "sap", "soa", "dva", "dop", "ans", "mls", "xk", "xo", "cs", "cas", "pt",
+    "sy", "fc", "sk", "tk", "ds", "ex", "cis", "iia", "cism",
+];
+
+/// Ordinary words before a number, and codes that are titles: never an adult code when they stand
+/// alone.
+const PLAIN_LABELS: &[&str] = &[
+    "area", "boeing", "airbus", "flight", "agent", "lesson", "class", "course", "unit", "module",
+    "week", "day", "days", "ufc", "wwe", "nba", "nfl", "nhl", "mlb", "ncaa", "rfc", "iso", "ieee",
+    "ansi", "clip", "video", "movie", "film", "scene", "img", "dsc", "mvi", "mov", "gopr", "rec",
+    "cam", "photo", "rmvb", "blink", "test", "sample", "level", "stage", "round", "game", "book",
+    "song", "mix",
+    // Fiction, music, broadcasters, aircraft and space (`SCP-096`, `MH-370`, `NGC-1300`), and a
+    // long numbered series of sermons.
+    "scp", "nct", "cctv", "mh", "tu", "sts", "ngc", "apollo", "soyuz", "vas",
+];
+const PLAIN_CODES: &[(&str, &str)] = &[("room", "237"), ("thx", "1138")];
+
+/// `site.tld@rest` (also `[site.tld]@rest`) → `rest`.
+fn site_at(n: &str) -> Option<&str> {
+    let t = n.trim_start_matches(['[', '(', '【', ' ']);
+    let end = t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))?;
+    if !is_domain(&t[..end], AT_TLDS) {
+        return None;
+    }
+    t[end..]
+        .trim_start_matches([']', ')', '】', ' '])
+        .strip_prefix('@')
+}
+
+fn is_domain(t: &str, tlds: &[&str]) -> bool {
+    t.rsplit_once('.').is_some_and(|(host, tld)| {
+        tlds.contains(&tld)
+            && !host.is_empty()
+            && host.split('.').count() <= 3
+            && host.split('.').all(|p| !p.is_empty())
+    })
+}
+
+/// Length of the run of `b` from `i` for which `f` holds.
+fn run(b: &[u8], i: usize, f: fn(&u8) -> bool) -> usize {
+    b[i.min(b.len())..].iter().take_while(|c| f(c)).count()
+}
+
+/// `123ABCD-456` as a whole word.
+fn number_first(n: &str) -> bool {
+    let b = n.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let d = run(b, i, u8::is_ascii_digit);
+        if d == 0 {
+            i += 1;
+            continue;
+        }
+        let at = i;
+        i += d;
+        if d != 3 || (at > 0 && b[at - 1].is_ascii_alphanumeric()) {
+            continue;
+        }
+        let l = run(b, i, u8::is_ascii_lowercase);
+        let num = i + l + 1;
+        if !(2..=6).contains(&l) || b.get(i + l) != Some(&b'-') {
+            continue;
+        }
+        let k = run(b, num, u8::is_ascii_digit);
+        let label = &n[i..i + l];
+        if (3..=4).contains(&k)
+            && !is_year(&n[num..num + k])
+            && !RESOLUTIONS.contains(&&n[num..num + k])
+            && !matches!(
+                label,
+                "kbps" | "khz" | "hz" | "mb" | "gb" | "fps" | "min" | "px" | "dpi"
+            )
+            && !CODE_STOP.contains(&label)
+        {
+            return true;
+        }
     }
     false
 }
 
+/// `010120-001-carib`, `010120_001-1pon`.
+fn date_code(n: &str) -> bool {
+    const SITES: &[&str] = &["carib", "1pon", "10mu", "paco", "mura"];
+    let b = n.as_bytes();
+    let sep = |i: usize| matches!(b.get(i), Some(b'-' | b'_'));
+    let mut i = 0;
+    while i < b.len() {
+        let d = run(b, i, u8::is_ascii_digit);
+        if d == 6 && sep(i + 6) {
+            let k = run(b, i + 7, u8::is_ascii_digit);
+            if (2..=3).contains(&k)
+                && sep(i + 7 + k)
+                && SITES
+                    .iter()
+                    .any(|s| b[i + 8 + k..].starts_with(s.as_bytes()))
+            {
+                return true;
+            }
+        }
+        i += d.max(1);
+    }
+    false
+}
+
+/// `n` without the tags uploaders put first (`[site]`, `【x】`, `(x)`, `user@`, `site.com `), and
+/// whether one of them named a site. A tag that is all there is stays.
+fn strip_tags(n: &str) -> (&str, bool) {
+    const EDGE: [char; 5] = [' ', '-', '_', '.', '@'];
+    let mut t = n.trim_matches(EDGE);
+    let mut site = false;
+    for _ in 0..6 {
+        let close = [('[', ']'), ('【', '】'), ('(', ')')]
+            .into_iter()
+            .find_map(|(a, b)| t.strip_prefix(a).map(|r| (r, b)));
+        let (tag, rest) = if let Some((r, b)) = close {
+            let Some((tag, rest)) = r.split_once(b) else {
+                break;
+            };
+            (tag, rest)
+        } else if let Some((tag, rest)) = t.split_once('@')
+            && !tag.contains([' ', '[', ']'])
+        {
+            site = true;
+            (tag, rest)
+        } else {
+            // `site.com ABCD-123`, `www.site.com-ABCD-123`: the domain ends at its last known end.
+            let end = t
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+                .unwrap_or(t.len());
+            let Some(cut) = t[..end]
+                .match_indices(['-', ' '])
+                .map(|(i, _)| i)
+                .chain([end])
+                .find(|i| is_domain(&t[..*i], SITE_TLDS))
+            else {
+                break;
+            };
+            t.split_at(cut)
+        };
+        let rest = rest.trim_matches(EDGE);
+        if tag.chars().count() > 40 {
+            break;
+        }
+        if rest.is_empty() {
+            t = tag.trim_matches(EDGE);
+            continue;
+        }
+        site |= is_domain(tag.trim_matches(EDGE), SITE_TLDS);
+        t = rest;
+    }
+    (t, site)
+}
+
+/// Marks that may follow a code that is the whole name: one or two characters (part, subtitles),
+/// a short word with a digit (`4k60fps`, `cd1`, `1080p`), or one of these.
+fn is_tail(w: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "uncen",
+        "uncensored",
+        "unc",
+        "leak",
+        "leaked",
+        "fhd",
+        "uhd",
+        "sub",
+        "subs",
+        "eng",
+        "dvd",
+        "avi",
+        "wmv",
+        "mkv",
+        "hevc",
+        "avc",
+        "aac",
+        "xvid",
+        "full",
+        "jav",
+        "restored",
+        "ltx",
+    ];
+    let len = w.chars().count();
+    len <= 2 || WORDS.contains(&w) || (len <= 8 && w.bytes().any(|c| c.is_ascii_digit()))
+}
+
+/// Whether `label-digits` (and the letters glued to it) may be a studio's code at all: not a year,
+/// a picture height, an exam, a disc serial or an ordinary word.
+fn studio_code(label: &str, digits: &str, glued: &str) -> bool {
+    (3..=5).contains(&digits.len())
+        && !is_year(digits)
+        && !(glued.starts_with(['p', 'i']) && RESOLUTIONS.contains(&digits))
+        && !SERIAL_PREFIXES.contains(&label)
+        && !PLAIN_LABELS.contains(&label)
+        && !PLAIN_CODES.contains(&(label, digits))
+        && if EXAMS.contains(&label) {
+            digits.len() > 3 || digits.starts_with('0')
+        } else {
+            !CODE_STOP.contains(&label)
+        }
+}
+
+/// Form 6 of [`product_code`].
+fn bracket_code(n: &str) -> bool {
+    n.split(['[', '(', '【'])
+        .skip(1)
+        .filter_map(|p| p.split_once([']', ')', '】']))
+        .filter_map(|(code, _)| code.split_once('-'))
+        .any(|(label, number)| {
+            let digits = number.trim_end_matches(|c: char| c.is_ascii_lowercase());
+            (2..=6).contains(&label.len())
+                && label.bytes().all(|c| c.is_ascii_lowercase())
+                && digits.len() == 3
+                && digits.bytes().all(|c| c.is_ascii_digit())
+                && number.len() <= 4
+                && studio_code(label, digits, &number[3..])
+        })
+}
+
+/// Forms 1 and 2 of [`product_code`].
+fn leading_code(n: &str) -> bool {
+    let n = match extension(n).map(|e| class_of(&e)) {
+        Some(Class::Video | Class::Disc | Class::Archive) => strip_ext(n),
+        _ => n,
+    };
+    let (t, site) = strip_tags(n);
+    let b = t.as_bytes();
+    let l = run(b, 0, u8::is_ascii_lowercase);
+    let hyphen = b.get(l) == Some(&b'-');
+    // Without the hyphen (`abcd123`) only after a site tag: cameras write `dsc01234`.
+    if !(2..=6).contains(&l) || !(hyphen || site) {
+        return false;
+    }
+    let at = l + usize::from(hyphen);
+    let d = run(b, at, u8::is_ascii_digit);
+    let end = at + d + run(b, at + d, u8::is_ascii_lowercase);
+    if b.get(end).is_some_and(u8::is_ascii_digit)
+        || end - at - d > 3
+        || !studio_code(&t[..l], &t[at..at + d], &t[at + d..end])
+    {
+        return false;
+    }
+    let rest = &t[end..];
+    if film_title(rest) {
+        return false;
+    }
+    if rest.chars().any(crate::blocklist::is_cjk) || (hyphen && d > 3) {
+        return true;
+    }
+    // `ABCD-123.[4K]@user`: what follows the last `@` names the uploader.
+    let marks = match rest.split_once('@') {
+        Some((m, user)) if !user.contains(' ') => m,
+        _ => rest,
+    };
+    marks
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .all(is_tail)
+}
+
+/// Whether what follows a code reads like a film release: the year comes next (`ABC-1234 (1971)`),
+/// or a year and a source or codec tag are in it.
+fn film_title(rest: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "bluray", "blu", "web", "webrip", "webdl", "bdrip", "brrip", "dvdrip", "hdrip", "hdtv",
+        "remux", "x264", "x265", "h264", "h265", "hevc", "xvid",
+    ];
+    let year = |w: &str| w.len() == 4 && is_year(w);
+    let mut words = rest
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .peekable();
+    if words.peek().is_some_and(|w| year(w)) {
+        return true;
+    }
+    let (mut dated, mut tagged) = (false, false);
+    for w in words {
+        dated |= year(w);
+        tagged |= TAGS.contains(&w);
+    }
+    dated && tagged
+}
+
+fn is_year(digits: &str) -> bool {
+    digits
+        .parse::<u32>()
+        .is_ok_and(|y| (1900..2100).contains(&y))
+}
+
 fn jav_code(toks: &[String]) -> bool {
-    let digits = |t: &str| (3..=5).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit());
+    // A year is not a code number (`Jul 2021`).
+    let digits = |t: &str| {
+        (3..=5).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) && !is_year(t)
+    };
     for (i, t) in toks.iter().enumerate() {
         if JAV_LABELS.contains(&t.as_str()) && toks.get(i + 1).is_some_and(|n| digits(n)) {
             return true;
@@ -283,16 +686,28 @@ fn strip_ext(path: &str) -> &str {
     }
 }
 
-/// Adult words, studios or release codes in `texts`: one strong signal, or two distinct weak
-/// ones. `xxx` as the very first word of the name does not count (the film *xXx*).
+/// Adult words, studios or release codes in `texts`: one strong signal (a code with a known
+/// label is one), or two distinct weak ones (a code with an unknown label is one). `xxx` as the
+/// very first word of the name does not count (the film *xXx*). [`classify`] adds
+/// [`product_code`] for videos.
 pub fn adult_signal<S: AsRef<str>>(name: &str, paths: &[S]) -> bool {
     let l = adult_list();
     let mut weak: HashSet<String> = HashSet::new();
     let mut texts: Vec<&str> = vec![clip(name)];
     texts.extend(paths.iter().map(|p| clip(strip_ext(p.as_ref()))));
     for (k, text) in texts.iter().enumerate() {
-        if k == 0 && jav_shape(text) {
-            return true;
+        if k == 0 {
+            match code_in(text) {
+                Code::Known => return true,
+                Code::Unknown => {
+                    // No list word holds a space and a hyphen: never equal to one.
+                    weak.insert("- code".to_string());
+                    if weak.len() >= 2 {
+                        return true;
+                    }
+                }
+                Code::Screen | Code::None => {}
+            }
         }
         if text.chars().any(crate::blocklist::is_cjk) {
             let low = text.to_lowercase();
@@ -731,7 +1146,8 @@ pub fn classify(name: &str, files: &[TorrentFile]) -> Classification {
         .flatten();
 
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let adult_signal = adult_signal(name, &paths);
+    let adult_signal =
+        adult_signal(name, &paths) || (matches!(winner, Some(Class::Video)) && product_code(name));
     // Pictures, videos, or containers that may hold them (archives, disc images): not an
     // audio, book or software majority, where adult words are titles (`XXX hits`).
     let visual =
@@ -739,6 +1155,7 @@ pub fn classify(name: &str, files: &[TorrentFile]) -> Classification {
     let mk = |category, rule| Classification {
         category,
         adult_signal,
+        code_shape: screen_shape(name),
         rule,
     };
     if adult_signal && (total == 0 || visual * 2 >= total) {
@@ -1026,8 +1443,8 @@ mod tests {
         assert!(!jav_shape("Show.WEB-DL.1080p"));
         assert!(!jav_shape("Track-12"));
         assert!(!jav_shape("x264-123"));
-        assert_eq!(cat("ABCD-123", &clip), Category::Porn);
-        assert_eq!(cat("[FHD]ABCD-123", &clip), Category::Porn, "not anime");
+        assert_eq!(cat("SSIS-123", &clip), Category::Porn);
+        assert_eq!(cat("[FHD]SSIS-123", &clip), Category::Porn, "not anime");
         // CJK words as substrings.
         assert_eq!(cat("某某性爱视频", &clip), Category::Porn);
         assert_eq!(cat("某某偷拍美女", &clip), Category::Porn, "two weak");
@@ -1058,6 +1475,224 @@ mod tests {
             cat("[作者] 作品 [中国翻訳] [DL版].zip", &[f("a.zip", 90 * MB)]),
             Category::Book
         );
+    }
+
+    #[test]
+    fn codes_are_not_quality_tags_or_ordinary_names() {
+        let clip = [f("clip.mp4", 900 * MB)];
+        // (name, matches the shape)
+        for (name, shape) in [
+            ("Some.Film.Bluray-1080p", false),
+            ("Some Film (2019) WEBDL-1080p", false),
+            ("Some.Show.S01.HDTV-720p", false),
+            ("Some Film Bluray-2160p REMUX", false),
+            ("Some Film WEBRip-480p", false),
+            ("Some Film HDTV-720", false),
+            ("Some Film Remux-1080", false),
+            ("Spider-Man-720p", false),
+            ("The-Matrix-1080p", false),
+            ("Show-576i", false),
+            ("Film-1080px", false),
+            ("Top stars 2021", false),
+            ("Concert Jul 2021", false),
+            // Ordinary names with the shape: weak, never enough on their own.
+            ("AZ-104", true),
+            ("AZ-104 Azure Administrator", true),
+            ("SC-300", true),
+            ("CCNA-200", true),
+            ("CCNA-200-301 Course", true),
+            ("Room-237", true),
+            ("Spider-Man-720", true),
+        ] {
+            assert_eq!(jav_shape(name), shape, "{name}");
+            let c = classify(name, &clip);
+            assert_eq!(c.category, Category::Video, "{name}");
+            assert!(!c.adult(), "{name}");
+            assert_eq!(c.screen_adult(), shape, "{name}");
+        }
+        // Known labels, alone: still strong.
+        for name in [
+            "SSIS-123",
+            "ssis-123",
+            "[FHD]IPX-456",
+            "site.com@MIDV-789",
+            "ABP-123-C",
+            "SSNI-123C",
+            "STARS-123ch",
+            "PRED-123-UC",
+            "MEYD-123.HD",
+            "SSIS-123hd.1080p",
+            "JUL-456 1080p",
+            "SSIS 123",
+            "ssis123",
+            "AZ-104 SSIS-123",
+        ] {
+            let c = classify(name, &clip);
+            assert_eq!(c.category, Category::Porn, "{name}");
+            assert!(c.adult_signal, "{name}");
+        }
+        // A known label takes any glued letters.
+        for name in [
+            "SSIS-123RM",
+            "SSIS-123HHB",
+            "SSIS-123z",
+            "SSIS-123R",
+            "SSIS-123sub",
+            "SSIS-123FHDC",
+            "SSIS-1234K",
+            "MIDV-123V",
+        ] {
+            assert!(jav_shape(name), "{name}");
+            assert_eq!(cat(name, &clip), Category::Porn, "{name}");
+        }
+        // But not a resolution.
+        for name in ["Stars-1080p", "Start-720p", "Stars-1080i", "Start-2160px"] {
+            assert!(!jav_shape(name) && !screen_shape(name), "{name}");
+            assert_eq!(cat(name, &clip), Category::Video, "{name}");
+        }
+        // An unknown label with other letters inside a longer name: screened strictly, not a
+        // signal.
+        for name in [
+            "Some ABCD-123RM Film",
+            "Some ABCD-123z",
+            "ABCD-123FHDC Film",
+        ] {
+            assert!(!jav_shape(name), "{name}");
+            let c = classify(name, &clip);
+            assert_eq!(c.category, Category::Video, "{name}");
+            assert!(!c.adult() && c.screen_adult(), "{name}");
+            assert_eq!(cat(&format!("{name} naked"), &clip), Category::Video);
+        }
+        // An unknown label inside a longer name counts as one weak word.
+        assert_eq!(cat("Some Film ABCD-123 extra", &clip), Category::Video);
+        assert_eq!(cat("Some Film ABCD-123 naked", &clip), Category::Porn);
+    }
+
+    /// D196: a label nobody listed (`ABCD`, `QZX`) is adult by the form of the name.
+    #[test]
+    fn unlisted_codes_are_adult_by_the_form_of_the_name() {
+        let clip = [f("clip.mp4", 900 * MB)];
+        let adult = [
+            // 1. The code is the whole name.
+            "ABCD-123",
+            "abcd-123.mp4",
+            "QZX-969-C",
+            "QZX-856-U",
+            "ABCD-123RM",
+            "ABCD-123_FHD_CH",
+            "ABCD-123.1080p.mkv",
+            "ABCD-123.[4K]@someone",
+            "ABCD-123_4K60FPS",
+            "QZ-398",
+            "[site.com]ABCD-123",
+            "[Some User] ABCD-123",
+            "【site.cc】ABCD-123-C",
+            "user@board@ABCD-123",
+            "site.com 123456.xyz ABCD-123",
+            "www.site.com-ABCD-123.avi",
+            "site.com-abcd123c",
+            "[ABCD-123]",
+            // 2. The code comes first.
+            "ABCD-123 日本語のタイトル",
+            "ABCD-123-中文字幕",
+            "QZX-35942 Some Name and Other Name",
+            "QZX-35942 - Jan 7, 2015 - Some Name",
+            // 3. The uploader's site and an at sign.
+            "site.cc@QZXA123",
+            "[site.cc]@QZXA123C",
+            "www.site.com@some words",
+            // 4. Digits before the label.
+            "259ABCD-1234",
+            "[site.com]300ABCD-123-C",
+            // 5. Date codes.
+            "010120-001-carib-1080p",
+            "010120_001-1pon",
+            "[site.com]010120_01-10mu-1080p",
+            // 6. In brackets.
+            "Some Name - Some Title [ABCD-123]",
+            "(Maker)(ABCD-123)Some title",
+        ];
+        for name in adult {
+            let c = classify(name, &clip);
+            assert_eq!(c.category, Category::Porn, "{name}");
+            assert!(c.adult_signal && c.screen_adult(), "{name}");
+            assert!(screen_shape(name), "{name}");
+            // Only for videos: a record or a book may be called so.
+            let song = [f("01.flac", 90 * MB)];
+            assert_eq!(cat(name, &song), Category::Audio, "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_do_not_have_the_form_of_an_adult_release() {
+        let clip = [f("clip.mkv", 900 * MB)];
+        for name in [
+            "Bluray-1080p",
+            "[Some User] Film-1080p",
+            "Man-720p.mkv",
+            "AZ-104.mp4",
+            "[site.com] AZ-104 日本語",
+            "[site.com] - SC-300 Some Course",
+            "Room-237",
+            "Room-237.1080p.mkv",
+            "Area-088",
+            "UFC-300",
+            "Boeing-747",
+            "Film-1999",
+            "Film-2026.mp4",
+            "GOPR-0123.mp4",
+            "Clip-04523.wmv",
+            "dsc01234.mov",
+            "[site.com] - Some.Film.2019.1080p.WEB",
+            "Some.Film.2020.2160p.TrueHD.Atmos-123",
+            "Some Show - S01E01 [Bluray-1080p]",
+            "Some Film [1080p] [Group-1234]",
+            "Some Film (Rmvb-465M)",
+            "Some Course (AZ-104) Networking",
+            "ABCD-123 Some Latin Title",
+            "Some.Band.Live@Some.Place.2019",
+            "Team.A.vs.Team.B@Place.XviD",
+            "101 Dalmatians-1996",
+            "320kbps-2013 clips",
+            "123456-789 Some Film",
+            "THX-1138_Original_Cut.mkv",
+            "THX-1138 (1971) [1080p]",
+            "THX-1138.1971.1080p.BluRay.x264",
+            "SCP-096.mp4",
+            "MH-370.mp4",
+            "CCTV-10240 Docu",
+            "NCT-127 한국어 제목",
+            "ABCD-1234 (1971)",
+            "ABCD-1234 Some Title 1971 BluRay",
+            "ABCD-123 (1971) 한국어 제목",
+        ] {
+            assert!(!product_code(name), "{name}");
+            let c = classify(name, &clip);
+            assert!(!c.adult(), "{name}");
+            assert_eq!(c.category, Category::Video, "{name}");
+        }
+    }
+
+    /// A listed label is trusted anywhere in the name; the lists do not contradict each other.
+    #[test]
+    fn studio_label_list() {
+        let clip = [f("clip.mp4", 900 * MB)];
+        assert_eq!(cat("Some Title JUQ-123 Some Name", &clip), Category::Porn);
+        assert_eq!(cat("Some Title ZZQ-123 Some Name", &clip), Category::Video);
+        let labels: Vec<&str> = LABEL_LIST
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(labels.len() > 100);
+        assert!(labels.is_sorted_by(|a, b| a < b), "sorted, no label twice");
+        for l in labels {
+            assert!((3..=6).contains(&l.len()), "{l}");
+            assert!(l.bytes().all(|c| c.is_ascii_lowercase()), "{l}");
+            for other in [CODE_STOP, SERIAL_PREFIXES, EXAMS, PLAIN_LABELS, JAV_LABELS] {
+                assert!(!other.contains(&l), "{l}");
+            }
+        }
     }
 
     #[test]

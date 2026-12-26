@@ -1,61 +1,92 @@
 //! Embedded Tantivy search index (ARCHITECTURE.md D43).
 //!
 //! Postgres stays the source of truth; this index is derived from it and lives in
-//! `MAGNETAR_SEARCH_INDEX_DIR` (default `<state dir>/search-index`). One document per infohash
-//! (canonical event as in D6, blocked publishers' events left out). The index is rebuilt when
-//! it is missing, unreadable, from another database, or its `SCHEMA_VERSION` changed; a full
-//! build commits every `BUILD_COMMIT_EVERY` infohashes with its keyset cursor, so a restart
-//! resumes it. Until the first build completes, searches use the Postgres query.
+//! `MAGNETAR_SEARCH_INDEX_DIR` (default `<state dir>/search-index-v2`). One document per infohash
+//! (canonical event as in D6, blocked publishers' events left out).
 //!
-//! Updates: triggers append every relevant change (torrents, liveness, torrent_media, media,
-//! local_overrides) to `search_changes`; `index_loop` re-indexes the changed infohashes about
-//! every second in one commit, then deletes the log rows it read.
+//! **Build.** A new index is built when there is none, or the one there is damaged, from another
+//! database, of another version (`schema::VERSION`), or misses changes. It is built in a
+//! directory of its own (`dir`) while the old one keeps answering; the commit that completes it is
+//! the switch. With no old index that can answer, searches get the part that is ready, newest
+//! torrents first, marked as partial. Commits record the place of the walk, so a restart resumes it.
+//!
+//! **Updates.** Triggers append every relevant change (torrents, seed counts, torrent_media, media,
+//! local_overrides) to `search_changes`; `index_loop` re-indexes the changed torrents in one
+//! commit, then deletes the log rows it read (`source` says in which order). That happens every
+//! `Options::commit_every`, or when `APPLY_BATCH` changes wait, or at once after a user's edit
+//! (`SearchIndex::wake`). While a build runs, both indexes follow the log.
+//!
+//! **Damage.** There is no other search: when the index fails, the search fails. When that comes
+//! from damaged files, a new index is built at once. The damaged one goes on answering what it
+//! still can; the other searches get the part of the new one that is ready. Some damage makes
+//! Tantivy abort the process; so after a crash all files are checked before they are used.
 
 pub mod collect;
-pub mod load;
+pub mod dir;
+mod generation;
+mod merge;
 pub mod query;
+mod read;
 pub mod schema;
+pub mod source;
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use magnetar_core::api::{FacetCount, FacetSet, FacetsResponse, SearchIndexStatus};
 use magnetar_core::enrich::ids::split_media_token;
 use magnetar_core::error::{Error, Result};
-use magnetar_core::model::{MediaKind, Origin, TorrentSummary, npub};
+use magnetar_core::model::TorrentSummary;
 use magnetar_core::query::{SearchPage, SearchQuery, Sort};
-use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
-use tantivy::DocSet;
-use tantivy::SegmentMeta;
-use tantivy::index::SegmentId;
-use tantivy::merge_policy::{LogMergePolicy, MergeCandidate, MergePolicy};
-use tantivy::query::{BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermSetQuery};
-use tantivy::schema::{Field, Value};
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
-use self::collect::{
-    AttrFilter, FacetCounts, FacetField, FacetTally, Filter, Project, SortBy, TopFiltered,
-};
-use self::schema::{Fields, IndexDoc, NONE, SCHEMA_VERSION, TOKENIZER, analyzer};
+use self::collect::{AttrFilter, FacetTally, Filter, SortBy};
+use self::generation::{Generation, Opened, caught, is_lost};
+use self::schema::{IndexDoc, VERSION};
+use self::source::Source;
 use crate::daemons::stop_requested;
 
-/// Changes applied per commit (one `search_changes` read).
+pub use self::generation::{BUILD_THREADS, WRITER_MEMORY};
+
+/// Changes applied per commit (one `search_changes` read); this many waiting are applied
+/// without waiting for `Options::commit_every`.
 pub const APPLY_BATCH: i64 = 5000;
-/// Pause between change-log polls when the log was drained.
-pub const APPLY_EVERY: Duration = Duration::from_secs(1);
-/// Infohashes per document query during a full build, and queries in flight.
+/// `MAGNETAR_SEARCH_COMMIT_SECS`.
+pub const COMMIT_EVERY: Duration = Duration::from_secs(60);
+/// How often the loop looks whether `APPLY_BATCH` changes wait.
+const APPLY_POLL: Duration = Duration::from_secs(5);
+/// Pause after a pass that failed.
+const APPLY_RETRY: Duration = Duration::from_secs(10);
+/// A pass that takes longer is logged with its parts.
+const SLOW_PASS: Duration = Duration::from_secs(1);
+/// Torrents per document query during a full build, and queries in flight.
 pub const BUILD_CHUNK: usize = 2000;
 pub const BUILD_PARALLEL: usize = 4;
-/// A full build commits (and records its cursor) after this many infohashes.
+/// A full build commits (and records its place) after this many torrents. The first commits
+/// come sooner, each doubling what is there: the newest torrents are searchable at once.
 pub const BUILD_COMMIT_EVERY: u64 = 200_000;
-/// Indexing memory over all writer threads.
-pub const WRITER_MEMORY: usize = 128 << 20;
+/// Pause after a failed build, doubled up to the second value while the tries get nowhere.
+const BUILD_RETRY: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(3600));
+/// Bytes a build leaves free on the disk; it stops when less is left.
+pub const DISK_RESERVE: u64 = 256 << 20;
+/// Pauses between the tries of one database read of a build that fails for a passing reason.
+const PAGE_RETRY: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(10),
+];
+/// Bytes that must be free before the change log is written into the index. A commit that runs out
+/// of space leaves its files behind, and the database is often on the same disk.
+pub const APPLY_RESERVE: u64 = 64 << 20;
+/// Index bytes per document when no old index tells (0.7 KiB at 465 k torrents, D43).
+const DOC_BYTES: u64 = 1024;
+/// Paths looked at per hit for the "matched in file" line (packs list up to 5000 files).
+pub const MATCHED_FILE_PATHS: i32 = 1000;
 /// Facet values returned at most.
 pub const MAX_FACET_VALUES: usize = 200;
 /// Values of the `probe_file_kind` facet returned at most (D137): more than sniff's 348
@@ -71,99 +102,78 @@ pub fn max_facet_values(name: &str) -> usize {
     }
 }
 
+/// Only one index may follow the log: another one deletes the rows this one needs.
+pub(crate) fn check_acked(applied: usize, gone: u64) {
+    let applied = applied as u64;
+    if gone < applied {
+        tracing::error!(
+            "search index: {} of {applied} change log rows were already gone; is a second \
+             `serve` with its own index using this database?",
+            applied - gone
+        );
+    }
+}
+
 pub(crate) fn ix(e: impl std::fmt::Display) -> Error {
     Error::Other(format!("search index: {e}"))
 }
 
-/// Segments aim at this share of the index (at least `MIN_SEGMENT_DOCS`), so a query over
-/// every document fans out over ~16 segments on the search threads instead of a few huge ones:
-/// at 3.2 M documents Tantivy's default policy left segments of 1.04 M, 995 k and 684 k docs,
-/// and the biggest one bounded the latency of every broad query.
-pub const SEGMENTS_TARGET: u32 = 16;
-pub const MIN_SEGMENT_DOCS: u32 = 200_000;
-
-/// `LogMergePolicy`, with merges split so that no merged segment exceeds the cap.
-#[derive(Debug, Default)]
-struct CappedMergePolicy {
-    inner: LogMergePolicy,
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Changes wait at most this long for a commit.
+    pub commit_every: Duration,
+    /// Free bytes on the file system of a path.
+    pub free_bytes: fn(&Path) -> io::Result<u64>,
 }
 
-impl MergePolicy for CappedMergePolicy {
-    fn compute_merge_candidates(&self, segments: &[SegmentMeta]) -> Vec<MergeCandidate> {
-        let total: u32 = segments.iter().map(|s| s.num_docs()).sum();
-        let cap = (total / SEGMENTS_TARGET).max(MIN_SEGMENT_DOCS);
-        let docs: HashMap<SegmentId, u32> =
-            segments.iter().map(|s| (s.id(), s.num_docs())).collect();
-        let mut inner = self.inner.clone();
-        inner.set_max_docs_before_merge(cap as usize);
-        let mut out = Vec::new();
-        for MergeCandidate(ids) in inner.compute_merge_candidates(segments) {
-            if ids.len() == 1 {
-                // Rewriting one segment to drop its deleted documents.
-                out.push(MergeCandidate(ids));
-                continue;
-            }
-            let mut group: Vec<SegmentId> = Vec::new();
-            let mut sum = 0u32;
-            for id in ids {
-                let n = docs.get(&id).copied().unwrap_or(0);
-                if !group.is_empty() && sum + n > cap {
-                    if group.len() > 1 {
-                        out.push(MergeCandidate(std::mem::take(&mut group)));
-                    }
-                    group.clear();
-                    sum = 0;
-                }
-                group.push(id);
-                sum += n;
-            }
-            if group.len() > 1 {
-                out.push(MergeCandidate(group));
-            }
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            commit_every: COMMIT_EVERY,
+            free_bytes: dir::free_bytes,
         }
-        out
     }
-}
-
-/// Back to the last commit. Tantivy replaces the writer, merge policy included.
-fn rollback(w: &mut IndexWriter<TantivyDocument>) -> Result<()> {
-    w.rollback().map_err(ix)?;
-    w.set_merge_policy(Box::new(CappedMergePolicy::default()));
-    Ok(())
-}
-
-/// Commit payload: what the index is, and how far a full build got.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-struct Payload {
-    schema: u32,
-    db_id: String,
-    complete: bool,
-    /// Last infohash of the last committed build chunk (build incomplete).
-    cursor: Option<String>,
-    /// Highest `search_changes` id whose change the index holds (at a fresh build: the
-    /// `meta.search_applied` of its start). Compared with the database on open (`open_for`).
-    applied: i64,
 }
 
 #[derive(Default)]
 struct Progress {
-    building: bool,
     done: u64,
     total: u64,
     build_secs: Option<u64>,
     last_commit: Option<i64>,
     error: Option<String>,
+    /// Why the last pass over the change log failed.
+    pass_error: Option<String>,
+}
+
+/// At least one of the two indexes is there at any time.
+#[derive(Default)]
+struct Slots {
+    /// Complete: answers searches.
+    serving: Option<Arc<Generation>>,
+    /// Being built; answers for the part it holds when nothing is complete.
+    building: Option<Arc<Generation>>,
+    /// Why a new index has to be built.
+    wanted: Option<String>,
 }
 
 pub struct SearchIndex {
-    dir: PathBuf,
-    fields: Fields,
-    reader: IndexReader,
-    writer: Mutex<IndexWriter<TantivyDocument>>,
-    payload: Mutex<Payload>,
-    ready: AtomicBool,
+    root: PathBuf,
+    db_id: String,
+    options: Options,
+    slots: RwLock<Slots>,
     progress: Mutex<Progress>,
+    /// Loading documents and writing them is one step: a slower one must not overwrite newer
+    /// documents with older ones.
+    turn: tokio::sync::Mutex<()>,
+    /// One permit per search or count that runs ([`reading`]).
+    readers: Arc<tokio::sync::Semaphore>,
+    last_pass: Mutex<Option<Instant>>,
+    /// A user's edit waits.
+    urgent: AtomicBool,
+    wake: Notify,
+    /// Last: given up after the indexes are closed.
+    _claim: dir::Claim,
 }
 
 /// One index query: analysed words plus the resolved filters.
@@ -182,278 +192,510 @@ pub struct IndexHit {
     /// Not every word is in the title, and some word matched a file name: worth looking for
     /// the matching file (`matched_file`).
     pub file_matched: bool,
+    pub torrent_id: i64,
+    /// The file list of the names shown, None without files.
+    pub files_variant: Option<i16>,
+    /// The first `MATCHED_FILE_PATHS` files of a `file_matched` hit, from `Source::hydrate`.
+    pub paths: Vec<String>,
 }
 
 pub struct IndexResult {
     pub hits: Vec<IndexHit>,
     pub total: u64,
+    /// The index does not cover every torrent (`SearchIndex::is_whole`).
+    pub partial: bool,
 }
 
-fn dir_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok()?.metadata().ok())
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
-                .sum()
-        })
-        .unwrap_or(0)
-}
-
-/// Files Tantivy keeps in an index directory: only a directory holding one of them (or an
-/// empty one) is ever wiped, so a mistyped `MAGNETAR_SEARCH_INDEX_DIR` cannot delete user data.
-const INDEX_MARKERS: &[&str] = &["meta.json", ".managed.json"];
-
-pub fn is_index_dir(dir: &Path) -> bool {
-    INDEX_MARKERS.iter().any(|m| dir.join(m).exists())
-}
-
-/// Make `dir` an empty directory: created when missing, emptied when it holds an index.
-fn clear_dir(dir: &Path) -> Result<()> {
-    if dir.exists() {
-        let empty = std::fs::read_dir(dir).map_err(ix)?.next().is_none();
-        if !empty {
-            if !is_index_dir(dir) {
-                return Err(ix(format!(
-                    "{} is not empty and holds no search index: not deleting it",
-                    dir.display()
-                )));
-            }
-            std::fs::remove_dir_all(dir).map_err(ix)?;
-        }
-    }
-    std::fs::create_dir_all(dir).map_err(ix)
+fn at(path: &Path, e: impl std::fmt::Display) -> Error {
+    ix(format!("{}: {e}", path.display()))
 }
 
 impl SearchIndex {
-    /// Open the index in `dir`, or start an empty one (to be built) when there is none, it
-    /// cannot be read, or it belongs to another schema version or database. Blocking.
-    pub fn open(dir: &Path, db_id: &str) -> Result<Self> {
-        let fields = Fields::new();
-        match Self::open_existing(dir, &fields, db_id) {
-            Ok(Some((index, payload))) => {
-                match Self::with_index(dir, fields.clone(), index, payload) {
-                    Ok(idx) => return Ok(idx),
-                    // Another process holds the writer lock: its index, not ours to wipe.
-                    Err(e @ tantivy::TantivyError::LockFailure(..)) => return Err(ix(e)),
-                    Err(e) => {
-                        tracing::warn!("search index in {}: {e}; rebuilding", dir.display())
-                    }
+    /// Open what is in `root`: the index that answers and a build to go on with. Without
+    /// either, an empty one to build. A damaged index is moved aside. Err when the directory
+    /// cannot be used: its path and why. Blocking.
+    pub fn open(root: &Path, db_id: &str) -> Result<Self> {
+        Self::open_with_options(root, db_id, Options::default())
+    }
+
+    pub fn open_with_options(root: &Path, db_id: &str, options: Options) -> Result<Self> {
+        let claim = dir::claim(root)?;
+        let mut slots = Slots::default();
+        for number in dir::indexes(root)? {
+            // Older than the one that answers: its deletion was interrupted.
+            if slots.serving.is_some() {
+                dir::remove(root, number)?;
+                continue;
+            }
+            let path = dir::path(root, number);
+            match generation::open(root, number, db_id, claim.crashed) {
+                Ok(Opened::Complete(g)) => {
+                    let p = g.payload();
+                    // Whatever a newer one that did not survive said, this one decides.
+                    slots.wanted = if p.schema != VERSION {
+                        Some(format!(
+                            "version {} of the index is replaced by version {VERSION}",
+                            p.schema
+                        ))
+                    } else {
+                        p.stale.then(|| "the index misses changes".into())
+                    };
+                    slots.serving = Some(Arc::new(g));
+                }
+                Ok(Opened::Partial(g)) if slots.building.is_none() => {
+                    slots.building = Some(Arc::new(g));
+                }
+                Ok(Opened::Partial(_) | Opened::Useless) => dir::remove(root, number)?,
+                Ok(Opened::Unreadable(why)) => {
+                    tracing::warn!(
+                        "search index in {}: {why}; until a new one is built, searches cover \
+                         the part of it that is ready, newest torrents first",
+                        path.display()
+                    );
+                    slots.wanted.get_or_insert(why);
+                }
+                Err(e) if !is_lost(&path, &e) => return Err(at(&path, e)),
+                Err(e) => {
+                    let to = dir::set_aside(root, number)?;
+                    tracing::warn!(
+                        "search index in {}: damaged ({e}); moved to {}, which can be deleted",
+                        path.display(),
+                        to.display()
+                    );
+                    slots
+                        .wanted
+                        .get_or_insert(format!("the index was damaged: {e}"));
                 }
             }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("search index in {}: {e}; rebuilding", dir.display()),
         }
-        clear_dir(dir)?;
-        let index = Index::create_in_dir(dir, fields.schema.clone()).map_err(ix)?;
-        let p = Payload {
-            schema: SCHEMA_VERSION,
+        if slots.serving.is_none() {
+            slots.wanted.get_or_insert("there was no index".into());
+        }
+        let idx = SearchIndex {
+            root: root.to_path_buf(),
             db_id: db_id.to_string(),
-            ..Payload::default()
-        };
-        Self::with_index(dir, fields, index, p).map_err(ix)
-    }
-
-    fn open_existing(dir: &Path, fields: &Fields, db_id: &str) -> Result<Option<(Index, Payload)>> {
-        if !dir.join("meta.json").exists() {
-            return Ok(None);
-        }
-        let index = Index::open_in_dir(dir).map_err(ix)?;
-        let p: Payload = index
-            .load_metas()
-            .map_err(ix)?
-            .payload
-            .and_then(|p| serde_json::from_str(&p).ok())
-            .unwrap_or_default();
-        if p.schema != SCHEMA_VERSION || p.db_id != db_id || index.schema() != fields.schema {
-            tracing::info!(
-                "search index in {}: schema {} (want {SCHEMA_VERSION}) or database changed; rebuilding",
-                dir.display(),
-                p.schema
-            );
-            return Ok(None);
-        }
-        Ok(Some((index, p)))
-    }
-
-    /// Writer first (it takes the directory lock), then the reader, which opens every segment
-    /// and so fails on missing or damaged files.
-    fn with_index(
-        dir: &Path,
-        fields: Fields,
-        mut index: Index,
-        payload: Payload,
-    ) -> tantivy::Result<Self> {
-        index.tokenizers().register(TOKENIZER, analyzer());
-        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
-        // Queries fan out over segments; leave a core or two for Postgres and the API.
-        index.set_multithread_executor(cpus.saturating_sub(2).clamp(1, 16))?;
-        let writer: IndexWriter<TantivyDocument> =
-            index.writer_with_num_threads(cpus.clamp(1, 4), WRITER_MEMORY)?;
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
-        writer.set_merge_policy(Box::new(CappedMergePolicy::default()));
-        let ready = payload.complete;
-        Ok(SearchIndex {
-            dir: dir.to_path_buf(),
-            fields,
-            reader,
-            writer: Mutex::new(writer),
-            payload: Mutex::new(payload),
-            ready: AtomicBool::new(ready),
+            options,
+            slots: RwLock::new(slots),
             progress: Mutex::default(),
-        })
-    }
-
-    /// Async wrapper of `open` (it reads the directory and may wipe it).
-    pub async fn open_async(dir: PathBuf, db_id: String) -> Result<Arc<Self>> {
-        tokio::task::spawn_blocking(move || Self::open(&dir, &db_id).map(Arc::new))
-            .await
-            .map_err(ix)?
-    }
-
-    /// `open_async` for the database behind `pool`, checked against its change log
-    /// (`rebuild_if_out_of_step`). What `serve` uses.
-    pub async fn open_for(pool: &PgPool, dir: PathBuf) -> Result<Arc<Self>> {
-        let id = load::database_id(pool).await?;
-        let idx = Self::open_async(dir, id).await?;
-        let (acked, last_id) = load::log_position(pool).await?;
-        idx.rebuild_if_out_of_step(acked, last_id);
+            turn: tokio::sync::Mutex::default(),
+            readers: Arc::new(tokio::sync::Semaphore::new(most_readers())),
+            last_pass: Mutex::default(),
+            urgent: AtomicBool::new(false),
+            wake: Notify::new(),
+            _claim: claim,
+        };
+        if idx.is_ready() {
+            // Left by a build that is no longer needed.
+            idx.drop_build();
+        } else if idx.serving().is_none() {
+            idx.building_or_new()?;
+        }
         Ok(idx)
     }
 
+    /// `open_with` and the default options.
+    pub async fn open_for<S: Source>(src: &S, dir: PathBuf) -> Result<Arc<Self>> {
+        Self::open_with(src, dir, Options::default()).await
+    }
+
+    /// Open the index of the database behind `src` and compare it with the change log
+    /// (`rebuild_if_out_of_step`). What `serve` uses. Err also when nothing is searchable and
+    /// the disk has no room for a build.
+    pub async fn open_with<S: Source>(
+        src: &S,
+        dir: PathBuf,
+        options: Options,
+    ) -> Result<Arc<Self>> {
+        let id = src.database_id().await?;
+        let (acked, last_id) = src.log_position().await?;
+        let total = src.count().await?;
+        let idx =
+            blocking(move || Self::open_with_options(&dir, &id, options).map(Arc::new)).await?;
+        let (i, stale) = blocking(move || {
+            let stale = idx.rebuild_if_out_of_step(acked, last_id)?;
+            Ok((idx, stale))
+        })
+        .await?;
+        if stale && i.serving().is_some() {
+            // It may have missed a block, and it answers until the new one is complete.
+            let blocked = src.blocked().await?;
+            let idx = i.clone();
+            blocking(move || idx.hide(&blocked.infohashes, &blocked.pubkeys)).await?;
+        }
+        if i.num_docs() == 0 && !i.is_ready() {
+            let idx = i.clone();
+            blocking(move || idx.check_space(total)).await?;
+        }
+        Ok(i)
+    }
+
+    fn serving(&self) -> Option<Arc<Generation>> {
+        self.slots.read().unwrap().serving.clone()
+    }
+
+    fn building(&self) -> Option<Arc<Generation>> {
+        self.slots.read().unwrap().building.clone()
+    }
+
+    /// The index that answers: the complete one, else the part of a build that is ready.
+    fn answering(&self) -> Result<Arc<Generation>> {
+        let s = self.slots.read().unwrap();
+        s.serving
+            .as_ref()
+            .or(s.building.as_ref())
+            .cloned()
+            .ok_or_else(|| at(&self.root, "no index is open"))
+    }
+
+    /// A current, complete index answers and no build is needed.
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        let s = self.slots.read().unwrap();
+        s.serving.is_some() && s.wanted.is_none()
+    }
+
+    /// Whether searches cover every torrent (changes that still wait aside). False during a
+    /// first build, and for an old index that misses changes.
+    pub fn is_whole(&self) -> bool {
+        self.serving().is_some_and(|g| g.is_whole())
+    }
+
+    /// Whether a complete index answers, current or old: facets and totals mean something.
+    pub fn is_complete(&self) -> bool {
+        self.serving().is_some()
     }
 
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.root
     }
 
+    /// Documents searchable now.
     pub fn num_docs(&self) -> u64 {
-        self.reader.searcher().num_docs()
+        self.answering().map_or(0, |g| g.num_docs())
     }
 
-    fn commit(&self, w: &mut IndexWriter<TantivyDocument>, p: &Payload) -> Result<()> {
-        let mut pc = w.prepare_commit().map_err(ix)?;
-        pc.set_payload(&serde_json::to_string(p).map_err(ix)?);
-        pc.commit().map_err(ix)?;
-        self.reader.reload().map_err(ix)?;
-        self.progress.lock().unwrap().last_commit = Some(magnetar_core::now());
-        Ok(())
+    /// Segments of the index that answers.
+    pub fn segments(&self) -> usize {
+        self.answering().map_or(0, |g| g.segments())
     }
 
-    /// Start or resume a full build; returns the keyset cursor to continue after. Blocking.
-    pub fn begin_build(&self) -> Result<String> {
-        let p = self.payload.lock().unwrap().clone();
-        let mut w = self.writer.lock().unwrap();
-        // A failed attempt in this process may have left documents after its last commit.
-        rollback(&mut w)?;
-        let cursor = match &p.cursor {
-            Some(c) if !p.complete => c.clone(),
-            _ => {
-                w.delete_all_documents().map_err(ix)?;
-                let fresh = Payload {
-                    complete: false,
-                    cursor: None,
-                    ..p
-                };
-                self.commit(&mut w, &fresh)?;
-                *self.payload.lock().unwrap() = fresh;
-                String::new()
-            }
+    /// Apply the queued changes at once: a user edited something (block, trust, correction) and
+    /// expects to see it. Call it after the edit is committed.
+    pub fn wake(&self) {
+        self.urgent.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    fn building_or_new(&self) -> Result<Arc<Generation>> {
+        if let Some(g) = self.building() {
+            return Ok(g);
+        }
+        let number = dir::indexes(&self.root)?.first().map_or(1, |n| n + 1);
+        let path = dir::create(&self.root, number)?;
+        let g = Generation::create(path.clone(), number, &self.db_id).map_err(|e| at(&path, e))?;
+        let g = Arc::new(g);
+        self.slots.write().unwrap().building = Some(g.clone());
+        Ok(g)
+    }
+
+    /// Give up the build and its files. The caller knows that another index answers.
+    fn drop_build(&self) {
+        let Some(g) = self.slots.write().unwrap().building.take() else {
+            return;
         };
-        self.ready.store(false, Ordering::Release);
+        g.stop_writing();
+        if let Err(e) = dir::remove(&self.root, g.number) {
+            tracing::warn!("{e}; tried again at the next start");
+        }
+    }
+
+    /// Start or resume a full build; returns the place of the walk to go on after. `acked` =
+    /// the changes acknowledged so far (`Source::log_position`), which a walk from the start will
+    /// meet in the database. Blocking.
+    pub fn begin_build(&self, acked: i64) -> Result<String> {
+        if let Some(g) = self.serving().filter(|g| g.is_damaged())
+            // Without the mark a restart would take it for a good one and drop the build.
+            && let Err(e) = g.mark_stale(&[], &[])
+        {
+            tracing::warn!("search index in {}: {e}", g.path.display());
+        }
+        let g = self.building_or_new()?;
+        let cursor = g.resume(acked).map_err(|e| self.build_error(&g, e))?;
+        self.slots
+            .write()
+            .unwrap()
+            .wanted
+            .get_or_insert("a rebuild was asked for".into());
         let mut pr = self.progress.lock().unwrap();
-        pr.building = true;
         pr.error = None;
-        pr.done = self.num_docs();
+        pr.done = g.num_docs();
         Ok(cursor)
     }
 
-    /// Add one build chunk whose last infohash is `cursor`; commit when asked. Blocking.
-    pub fn add_build_chunk(&self, docs: Vec<IndexDoc>, cursor: &str, commit: bool) -> Result<()> {
-        let mut w = self.writer.lock().unwrap();
-        for d in &docs {
-            w.add_document(self.fields.document(d)).map_err(ix)?;
-        }
-        if commit {
-            let mut p = self.payload.lock().unwrap().clone();
-            p.cursor = Some(cursor.to_string());
-            self.commit(&mut w, &p)?;
-            *self.payload.lock().unwrap() = p;
-        }
-        Ok(())
-    }
-
-    /// Mark the build complete: searches switch to the index. Blocking.
-    pub fn finish_build(&self, secs: u64) -> Result<()> {
-        let mut w = self.writer.lock().unwrap();
-        let mut p = self.payload.lock().unwrap().clone();
-        p.complete = true;
-        p.cursor = None;
-        self.commit(&mut w, &p)?;
-        *self.payload.lock().unwrap() = p;
-        self.ready.store(true, Ordering::Release);
-        let mut pr = self.progress.lock().unwrap();
-        pr.building = false;
-        pr.build_secs = Some(secs);
-        Ok(())
-    }
-
-    /// Replace the documents of `infohashes` with `docs` (absent = deleted) in one commit that
-    /// records `applied`, the highest change log id they cover. Blocking.
-    pub fn replace(&self, infohashes: &[String], docs: Vec<IndexDoc>, applied: i64) -> Result<()> {
-        let mut w = self.writer.lock().unwrap();
-        for ih in infohashes {
-            w.delete_term(self.fields.infohash_term(ih));
-        }
-        let mut res = docs
-            .iter()
-            .try_for_each(|d| w.add_document(self.fields.document(d)).map(drop))
-            .map_err(ix);
-        if res.is_ok() {
-            let mut p = self.payload.lock().unwrap().clone();
-            p.applied = p.applied.max(applied);
-            res = self.commit(&mut w, &p);
-            if res.is_ok() {
-                *self.payload.lock().unwrap() = p;
+    /// After writing to the build failed. Damaged files would fail every further try, so the
+    /// next one starts over.
+    fn build_error(&self, g: &Arc<Generation>, e: tantivy::TantivyError) -> Error {
+        if g.is_damage(&e) {
+            self.drop_build();
+            if self.serving().is_none()
+                && let Err(e) = self.building_or_new()
+            {
+                tracing::warn!("{e}");
             }
         }
-        if res.is_err() {
-            // Half a batch must not ride along with the next commit; the batch is retried.
-            let _ = rollback(&mut w);
-        }
-        res
+        at(&g.path, e)
     }
 
-    /// A complete index out of step with the change log of its database is rebuilt: the log
+    /// What the next commit of the build says it holds of the change log.
+    fn build_applied(&self) -> i64 {
+        self.building().map_or(0, |g| g.payload().applied)
+    }
+
+    /// Add one build chunk that takes the walk to `cursor`; commit when asked. Blocking.
+    pub fn add_build_chunk(&self, docs: Vec<IndexDoc>, cursor: &str, commit: bool) -> Result<()> {
+        let g = self
+            .building()
+            .ok_or_else(|| at(&self.root, "no build is running"))?;
+        g.add(&docs, cursor, commit)
+            .map_err(|e| self.build_error(&g, e))?;
+        if commit {
+            self.committed();
+        }
+        Ok(())
+    }
+
+    /// Complete the build: its commit makes the new index the one that answers, now and after
+    /// a restart. Then the old one is deleted. Blocking.
+    pub fn finish_build(&self, secs: u64) -> Result<()> {
+        let g = self
+            .building()
+            .ok_or_else(|| at(&self.root, "no build is running"))?;
+        g.complete().map_err(|e| self.build_error(&g, e))?;
+        let old = {
+            let mut s = self.slots.write().unwrap();
+            s.building = None;
+            s.wanted = None;
+            s.serving.replace(g.clone())
+        };
+        self.committed();
+        {
+            let mut pr = self.progress.lock().unwrap();
+            pr.build_secs = Some(secs);
+            pr.error = None;
+        }
+        // The new index answers: nothing below can fail the build. What stays behind goes at
+        // the next start.
+        if let Err(e) = g.follow_log() {
+            tracing::warn!("search index in {}: writer: {e}", g.path.display());
+        }
+        if let Some(old) = old {
+            old.stop_writing();
+        }
+        self.remove_older(g.number);
+        Ok(())
+    }
+
+    /// Delete the indexes numbered below `number`.
+    fn remove_older(&self, number: u64) {
+        let gone = dir::indexes(&self.root).and_then(|all| {
+            all.into_iter()
+                .filter(|n| *n < number)
+                .try_for_each(|n| dir::remove(&self.root, n))
+        });
+        if let Err(e) = gone {
+            tracing::warn!("{e}; tried again at the next start");
+        }
+    }
+
+    fn committed(&self) {
+        self.progress.lock().unwrap().last_commit = Some(magnetar_core::now());
+    }
+
+    /// Replace the documents of the torrents `ids` with `docs` (absent = deleted) in one commit
+    /// that records `applied`, the highest change log id they cover; in the index that answers
+    /// and in the one being built. Blocking.
+    pub fn replace(&self, ids: &[i64], docs: Vec<IndexDoc>, applied: i64) -> Result<()> {
+        let building = self.building();
+        let mut answers = false;
+        if let Some(g) = self.serving() {
+            match g.replace(ids, &docs, applied) {
+                Ok(()) => answers = true,
+                Err(e) => {
+                    let damaged = self.has_damage(&g, &e);
+                    let e = at(&g.path, e);
+                    if !damaged || !building.as_ref().is_some_and(|b| b.has_begun()) {
+                        return Err(e);
+                    }
+                    // It would go on showing what these changes hide.
+                    tracing::warn!("{e}; searches cover the part of the new index that is ready");
+                    self.slots.write().unwrap().serving = None;
+                }
+            }
+        }
+        if let Some(g) = building
+            && let Err(e) = g.replace(ids, &docs, applied)
+        {
+            if !answers {
+                return Err(self.build_error(&g, e));
+            }
+            let e = at(&g.path, e);
+            // The index that answers has these changes: the build must not hold up the next.
+            tracing::warn!("{e}; the build starts over");
+            self.drop_build();
+        }
+        self.committed();
+        Ok(())
+    }
+
+    /// Take blocked content out of an index that missed changes.
+    fn hide(&self, infohashes: &[String], pubkeys: &[String]) -> Result<()> {
+        let Some(g) = self.serving() else {
+            return Ok(());
+        };
+        let Err(e) = g.mark_stale(infohashes, pubkeys) else {
+            return Ok(());
+        };
+        if !self.has_damage(&g, &e) {
+            return Err(at(&g.path, e));
+        }
+        // Not a reason to refuse every start: like an index too damaged to open.
+        tracing::warn!(
+            "search index in {}: {e}; it no longer answers",
+            g.path.display()
+        );
+        self.building_or_new()?;
+        self.slots.write().unwrap().serving = None;
+        Ok(())
+    }
+
+    /// An index out of step with the change log of its database has to be built anew: the log
     /// was acknowledged beyond what it holds (an index directory restored from an older backup,
     /// or a second index following the same log), or the log is behind it (the database was
-    /// restored from an older dump). `acked` = `meta.search_applied`, `last_id` = the last id
-    /// handed out. Returns whether a rebuild was scheduled.
-    pub fn rebuild_if_out_of_step(&self, acked: i64, last_id: i64) -> bool {
-        let mut p = self.payload.lock().unwrap();
-        if !p.complete || (acked <= p.applied && p.applied <= last_id) {
-            return false;
+    /// restored from an older dump). `acked` and `last_id` are `Source::log_position`. A complete
+    /// one answers meanwhile; a partial one is dropped. Returns whether a rebuild was scheduled.
+    /// Blocking.
+    pub fn rebuild_if_out_of_step(&self, acked: i64, last_id: i64) -> Result<bool> {
+        let out = |g: &Generation| {
+            let applied = g.payload().applied;
+            let out = acked > applied || applied > last_id;
+            if out {
+                tracing::warn!(
+                    "search index in {}: holds changes up to {applied}, the database's change log \
+                     is at {acked} acknowledged / {last_id} issued; rebuilding",
+                    g.path.display(),
+                );
+            }
+            out
+        };
+        // A build without a commit has no place in the log yet.
+        if let Some(g) = self.building()
+            && g.payload() != self.fresh_payload()
+            && out(&g)
+        {
+            self.drop_build();
+            if self.serving().is_none() {
+                self.building_or_new()?;
+            }
         }
-        tracing::warn!(
-            "search index in {}: holds changes up to {}, the database's change log is at {acked} \
-             acknowledged / {last_id} issued; rebuilding",
-            self.dir.display(),
-            p.applied
-        );
-        p.complete = false;
-        p.cursor = None;
-        self.ready.store(false, Ordering::Release);
-        true
+        let Some(g) = self.serving().filter(|g| out(g)) else {
+            return Ok(false);
+        };
+        g.mark_stale(&[], &[]).map_err(|e| at(&g.path, e))?;
+        self.slots.write().unwrap().wanted = Some("the index misses changes".into());
+        Ok(true)
     }
 
-    /// A fresh build reflects the database from now on: the changes acknowledged so far are in.
-    fn start_applied_at(&self, acked: i64) {
-        self.payload.lock().unwrap().applied = acked;
+    fn fresh_payload(&self) -> generation::Payload {
+        generation::Payload {
+            schema: VERSION,
+            db_id: self.db_id.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Err when the rest of a build of `total` documents does not fit on the disk. A damaged
+    /// index and those that cannot answer are deleted first; the one that answers never is.
+    /// Blocking.
+    fn check_space(&self, total: u64) -> Result<()> {
+        let serving = self.serving();
+        let per_doc = serving
+            .as_ref()
+            .map(|g| (g.bytes(), g.num_docs()))
+            .filter(|(_, n)| *n >= 10_000)
+            .map_or(DOC_BYTES, |(bytes, n)| (bytes / n).max(DOC_BYTES / 2));
+        let done = self.building().map_or(0, |g| g.num_docs());
+        // Half as much again: a merge writes the new segment before it deletes the old ones.
+        let need = total.saturating_sub(done) * per_doc * 3 / 2 + DISK_RESERVE;
+        let mut free = self.free()?;
+        if free < need {
+            dir::remove_damaged(&self.root)?;
+            free = self.free()?;
+        }
+        if free < need && serving.is_none() {
+            let keep = self.building().map(|g| g.number);
+            for n in dir::indexes(&self.root)? {
+                if Some(n) != keep {
+                    dir::remove(&self.root, n)?;
+                }
+            }
+            free = self.free()?;
+        }
+        if free < need {
+            if serving.is_some() {
+                // What an earlier try left would only take room.
+                self.drop_build();
+            }
+            return Err(at(
+                &self.root,
+                format!(
+                    "a build of {total} torrents needs {} MiB free, {} MiB are{}",
+                    need >> 20,
+                    free >> 20,
+                    if serving.is_some() {
+                        "; the old index stays and keeps answering"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Err when a running build has used up the disk. Blocking.
+    fn check_reserve(&self) -> Result<()> {
+        let free = self.free()?;
+        if free >= DISK_RESERVE {
+            return Ok(());
+        }
+        if self.is_complete() {
+            self.drop_build();
+        }
+        Err(at(
+            &self.root,
+            format!("the build stopped, only {} MiB are free", free >> 20),
+        ))
+    }
+
+    fn free(&self) -> Result<u64> {
+        (self.options.free_bytes)(&self.root)
+            .map_err(|e| at(&self.root, format!("free space: {e}")))
+    }
+
+    /// Err when too little disk is left to write the changes of a pass. Blocking.
+    fn check_apply_reserve(&self) -> Result<()> {
+        let free = self.free()?;
+        if free >= APPLY_RESERVE {
+            return Ok(());
+        }
+        Err(at(
+            &self.root,
+            format!("changes wait, only {} MiB are free", free >> 20),
+        ))
+    }
+
+    /// The place of the walk that the build has committed.
+    fn committed_place(&self) -> Option<String> {
+        self.building().and_then(|g| g.payload().cursor)
     }
 
     fn set_build_progress(&self, done: u64, total: u64) {
@@ -462,97 +704,60 @@ impl SearchIndex {
         pr.total = total;
     }
 
-    fn set_error(&self, e: &Error) {
+    fn build_failed(&self, e: &Error) {
         self.progress.lock().unwrap().error = Some(e.to_string());
-    }
-
-    fn query(&self, searcher: &tantivy::Searcher, words: &[String]) -> Box<dyn Query> {
-        let max_df = query::fuzzy_max_df(searcher.num_docs());
-        query::build(
-            &self.fields,
-            words,
-            &|t| searcher.doc_freq(t).unwrap_or(0),
-            max_df,
-        )
-    }
-
-    /// The text query intersected with one term set per keyword filter (D122), each scoring 0
-    /// so relevance is unchanged: the posting lists of the wanted values drive the match, so a
-    /// rare filter visits its few documents instead of every match of the text (a browse visits
-    /// the whole index). The collector still tests every filter on the fast columns; the term
-    /// sets hold the same values (both come from the same `add_text`), so the hits and totals
-    /// are those of the collector alone. Not for facet counts: a document failing one filter
-    /// still counts for that filter's facet.
-    fn filtered_query(
-        &self,
-        searcher: &tantivy::Searcher,
-        words: &[String],
-        filter: &Filter,
-    ) -> Box<dyn Query> {
-        let base = self.query(searcher, words);
-        if filter.attrs.is_empty() {
-            return base;
-        }
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, base)];
-        for a in &filter.attrs {
-            let Ok(field) = self.fields.schema.get_field(&a.field) else {
-                continue;
-            };
-            let terms = a.values.iter().map(|v| Term::from_field_text(field, v));
-            clauses.push((
-                Occur::Must,
-                Box::new(ConstScoreQuery::new(
-                    Box::new(TermSetQuery::new(terms)),
-                    0.0,
-                )),
-            ));
-        }
-        Box::new(BooleanQuery::new(clauses))
     }
 
     /// Run one query. Blocking (CPU-bound: call through `spawn_blocking`).
     pub fn search(&self, q: &IndexQuery) -> Result<IndexResult> {
-        let searcher = self.reader.searcher();
-        let query = self.filtered_query(&searcher, &q.words, &q.filter);
-        let collector = TopFiltered {
-            filter: q.filter.clone(),
-            sort: q.sort,
-            descending: q.descending,
-            k: q.offset + q.limit,
-        };
-        let (total, top) = searcher.search(&*query, &collector).map_err(ix)?;
-        // Which hits matched a word in their file names (most text hits match in the title, and
-        // many of the others only in the description): one seek per hit.
-        let files = (!q.words.is_empty())
-            .then(|| {
-                query::files_any(&self.fields, &q.words)
-                    .weight(EnableScoring::disabled_from_searcher(&searcher))
+        let run = |g: &Generation| {
+            let partial = !g.is_whole();
+            Ok(IndexResult {
+                partial,
+                ..caught(|| g.search(q))?
             })
-            .transpose()
-            .map_err(ix)?;
-        let mut hits = Vec::with_capacity(q.limit);
-        for r in top.into_iter().skip(q.offset).take(q.limit) {
-            let doc: TantivyDocument = searcher.doc(r.addr).map_err(ix)?;
-            let rank = if q.sort == SortBy::Relevance {
-                r.key.0 as f32
-            } else {
-                0.0
-            };
-            let (summary, titles) = self.summary(&doc, rank, &q.filter);
-            let file_matched = match &files {
-                Some(w) if !query::all_match(&q.words, &titles) => {
-                    let seg = searcher.segment_reader(r.addr.segment_ord);
-                    let mut sc = w.scorer(seg, 1.0).map_err(ix)?;
-                    sc.seek(r.addr.doc_id) == r.addr.doc_id
-                }
-                _ => false,
-            };
-            hits.push(IndexHit {
-                summary,
-                file_matched,
-            });
+        };
+        let g = self.answering()?;
+        run(&g).or_else(|e| match self.read_failed(&g, &e) {
+            Some(other) => run(&other).map_err(|e| at(&other.path, e)),
+            None => Err(at(&g.path, e)),
+        })
+    }
+
+    /// Whether `e` came from damage in `g`, while it is the index that answers. Then a new one
+    /// is built.
+    fn has_damage(&self, g: &Arc<Generation>, e: &tantivy::TantivyError) -> bool {
+        // Without holding the slots: `is_damage` may read the whole index.
+        let answers = self.serving().is_some_and(|x| Arc::ptr_eq(&x, g));
+        if !answers || !g.is_damage(e) {
+            return false;
         }
-        Ok(IndexResult { hits, total })
+        let mut s = self.slots.write().unwrap();
+        if s.wanted.is_none() && s.serving.as_ref().is_some_and(|x| Arc::ptr_eq(x, g)) {
+            s.wanted = Some(format!("the index was damaged: {e}"));
+            self.wake.notify_one();
+        }
+        true
+    }
+
+    /// After a search on `g` failed: the index to ask instead. A damaged one stays, for the
+    /// searches that do not meet the damage; the others get the part of the new one that is
+    /// ready, and fail as long as there is none.
+    fn read_failed(
+        &self,
+        g: &Arc<Generation>,
+        e: &tantivy::TantivyError,
+    ) -> Option<Arc<Generation>> {
+        let damaged = self.has_damage(g, e);
+        let s = self.slots.read().unwrap();
+        let other = match &s.serving {
+            Some(x) if Arc::ptr_eq(x, g) => {
+                s.building.as_ref().filter(|b| damaged && b.has_begun())
+            }
+            Some(x) => Some(x),
+            None => s.building.as_ref(),
+        }?;
+        (!Arc::ptr_eq(other, g)).then(|| other.clone())
     }
 
     /// Full tallies of facets `names` over the hits of `q` (limit/offset/sort ignored), each
@@ -563,32 +768,12 @@ impl SearchIndex {
         q: &IndexQuery,
         names: &[String],
     ) -> Result<Option<(u64, Vec<FacetTally>)>> {
-        let mut fields = Vec::with_capacity(names.len());
-        for name in names {
-            let Some(field) = self.fields.facet(name) else {
-                return Ok(None);
-            };
-            let field = self.fields.schema.get_field_name(field).to_string();
-            // D125: with a language + kind pair filter, the language and kind facets of that
-            // family are counted on the pair column, projected (one track having both).
-            if let Some(projected) = projected_facet(&q.filter, name) {
-                fields.push(projected);
-                continue;
-            }
-            let filter = q.filter.attrs.iter().position(|a| a.field == field);
-            fields.push(FacetField {
-                field,
-                filter,
-                project: None,
-            });
-        }
-        let searcher = self.reader.searcher();
-        let query = self.query(&searcher, &q.words);
-        let collector = FacetCounts {
-            filter: q.filter.clone(),
-            fields,
-        };
-        Ok(Some(searcher.search(&*query, &collector).map_err(ix)?))
+        let g = self.answering()?;
+        caught(|| g.facet_tallies(q, names)).map_err(|e| {
+            // Counts over a part would be wrong: no other index is asked.
+            self.has_damage(&g, &e);
+            at(&g.path, e)
+        })
     }
 
     /// Value counts of facets `names` (`facet_tallies`, most frequent `sizes[i]` values for
@@ -632,93 +817,22 @@ impl SearchIndex {
             .and_then(|mut s| s.facets.pop()))
     }
 
-    /// Stored fields → summary, plus all titles joined (for the title-match check).
-    fn summary(
-        &self,
-        doc: &TantivyDocument,
-        rank: f32,
-        filter: &Filter,
-    ) -> (TorrentSummary, String) {
-        let now = filter.now;
-        let f = &self.fields;
-        let text = |field: Field| -> Option<String> {
-            doc.get_first(field)
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        };
-        let int = |field: Field| -> i64 {
-            doc.get_first(field)
-                .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
-                .unwrap_or(NONE)
-        };
-        let opt_u32 = |field: Field| u32::try_from(int(field)).ok();
-        let titles: Vec<&str> = doc.get_all(f.title).filter_map(|v| v.as_str()).collect();
-        let pubkey = text(f.pubkey).unwrap_or_default();
-        let best = int(f.best_peers);
-        let expires = int(f.expires_at);
-        let dead = (best != NONE && now < expires).then_some(best == 0);
-        let origin = match text(f.origin).as_deref() {
-            Some("dht") => Origin::Dht,
-            Some("both") => Origin::Both,
-            _ => Origin::Nostr,
-        };
-        let summary = TorrentSummary {
-            infohash: text(f.infohash).unwrap_or_default(),
-            event_id: text(f.event_id).unwrap_or_default(),
-            title: titles.first().map(|t| t.to_string()).unwrap_or_default(),
-            category: schema::category_from_code(u64::try_from(int(f.category)).unwrap_or(0)),
-            total_size: u64::try_from(int(f.total_size)).ok(),
-            file_count: opt_u32(f.file_count).unwrap_or(0),
-            created_at: int(f.created_at),
-            npub: npub(&pubkey),
-            pubkey,
-            seeders: opt_u32(f.seeders),
-            leechers: opt_u32(f.leechers),
-            dead,
-            trust: int(f.trust).clamp(0, 100) as u8,
-            pow_bits: int(f.pow_bits).clamp(0, 255) as u8,
-            // Publishers with an event passing the threshold, as the Postgres search counts;
-            // a DHT-only document has none (D51).
-            publisher_count: if origin == Origin::Dht {
-                0
-            } else {
-                doc.get_all(f.publisher_trust)
-                    .filter_map(|v| v.as_i64())
-                    .filter(|t| *t >= filter.min_trust)
-                    .count()
-                    .max(1) as u32
-            },
-            source_url: text(f.source_url),
-            rank,
-            pinned: false,
-            hidden: false,
-            media_title: text(f.media_title),
-            media_year: i32::try_from(int(f.media_year)).ok().filter(|y| *y >= 0),
-            media_kind: text(f.media_kind).and_then(|k| k.parse::<MediaKind>().ok()),
-            matched_file: None,
-            media_id: Some(int(f.media_id)).filter(|id| *id != NONE),
-            media_rating: Some(int(f.media_rating))
-                .filter(|r| *r != NONE)
-                .map(|r| r as f32 / 10.0),
-            attrs: text(f.attrs).and_then(|j| serde_json::from_str(&j).ok()),
-            origin,
-            best_peers: u32::try_from(best).ok(),
-        };
-        (summary, titles.join(" "))
-    }
-
     /// Index-side status (the change-log backlog is added by the caller).
     pub fn status(&self) -> SearchIndexStatus {
+        let (serving, building, wanted) = {
+            let s = self.slots.read().unwrap();
+            (s.serving.clone(), s.building.clone(), s.wanted.clone())
+        };
         let pr = self.progress.lock().unwrap();
-        let state = if pr.error.is_some() && !self.is_ready() {
-            "error"
-        } else if self.is_ready() {
-            "ready"
-        } else {
-            "building"
+        let state = match &wanted {
+            None => "ready",
+            Some(_) if pr.error.is_some() => "error",
+            Some(_) => "building",
         };
         SearchIndexStatus {
             state: state.into(),
+            coverage: if self.is_whole() { "all" } else { "part" }.into(),
+            reason: wanted,
             docs: self.num_docs(),
             build_done: pr.done,
             build_total: pr.total,
@@ -726,53 +840,40 @@ impl SearchIndex {
             last_commit: pr.last_commit,
             pending: 0,
             lag_secs: None,
-            bytes: dir_bytes(&self.dir),
-            error: pr.error.clone(),
+            bytes: [serving, building]
+                .iter()
+                .flatten()
+                .map(|g| g.bytes())
+                .sum(),
+            error: pr.error.clone().or_else(|| pr.pass_error.clone()),
         }
     }
 }
 
-/// The language or kind facet `name` counted on its family's pair column (D125), so that each
-/// chip's count is what picking it returns, or None (counted as usual):
-/// - with a pair filter (language and kind both set), on that filter's values: the pair
-///   filter's values are every `{lang}:{kind}` asked (`probes::search_filters`), so both sides
-///   come back from them;
-/// - with only the other side set (a language filter when `name` is the kind facet, or the
-///   reverse), on that side's values, without that filter: picking a value of `name` would
-///   turn both into one pair filter (review of D125). With only the same side set, or neither,
-///   the usual count is already right.
-fn projected_facet(filter: &Filter, name: &str) -> Option<FacetField> {
-    let (lang, kind, pair) = crate::probes::PAIR_FACETS
-        .iter()
-        .find(|(l, k, _)| *l == name || *k == name)?;
-    let field = schema::facet_field_name(pair);
-    let keep_left = name == *lang;
-    if let Some(at) = filter.attrs.iter().position(|a| a.field == field) {
-        let mut other: Vec<String> = Vec::new();
-        for v in &filter.attrs[at].values {
-            if let Some((l, k)) = v.split_once(':') {
-                let side = if keep_left { k } else { l };
-                if !other.iter().any(|o| o == side) {
-                    other.push(side.to_string());
-                }
-            }
-        }
-        return Some(FacetField {
-            field,
-            filter: Some(at),
-            project: Some(Project { keep_left, other }),
-        });
-    }
-    let other_side = schema::facet_field_name(if keep_left { kind } else { lang });
-    let at = filter.attrs.iter().position(|a| a.field == other_side)?;
-    Some(FacetField {
-        field,
-        filter: Some(at),
-        project: Some(Project {
-            keep_left,
-            other: filter.attrs[at].values.clone(),
-        }),
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(ix)?
+}
+
+/// Searches and counts that run at once: as many as there are processors, more would only make each
+/// of them slower.
+fn most_readers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().max(4))
+}
+
+/// [`blocking`] for a search or a count, when it is its turn. What runs cannot be stopped, but a
+/// request that its client gave up while it waited never starts (a page asks at each pause in the
+/// typing).
+async fn reading<T: Send + 'static>(
+    idx: &Arc<SearchIndex>,
+    f: impl FnOnce(&SearchIndex) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let turn = idx.readers.clone().acquire_owned().await.map_err(ix)?;
+    let idx = idx.clone();
+    blocking(move || {
+        let _turn = turn;
+        f(&idx)
     })
+    .await
 }
 
 /// Most frequent first, ties by value.
@@ -785,17 +886,12 @@ pub fn sorted_counts(values: HashMap<String, u64>) -> Vec<FacetCount> {
     counts
 }
 
-fn join_err(e: tokio::task::JoinError) -> Error {
-    ix(e)
-}
-
 /// `SearchQuery` → `IndexQuery` (`text` already stripped of a media token).
 pub fn index_query(
     q: &SearchQuery,
     text: &str,
     min_trust: u8,
     media_id: Option<i64>,
-    now: i64,
 ) -> IndexQuery {
     let sort = match q.effective_sort() {
         Sort::Relevance if !query::tokens(text).is_empty() => SortBy::Relevance,
@@ -842,10 +938,9 @@ pub fn index_query(
                 .collect(),
             hide_adult: q.hides_adult(),
             hide_unchecked_dht: q.browse_hides_unchecked_dht(),
-            now,
         },
         sort,
-        // Relevance is always best-first (as the Postgres search).
+        // Relevance is always best-first.
         descending: sort == SortBy::Relevance || q.descending,
         limit: q.effective_limit() as usize,
         // The store refuses deeper offsets (D110); clamped again so no caller of this index
@@ -855,97 +950,59 @@ pub fn index_query(
 }
 
 /// Resolve a media token; Ok(None) = it names nothing, so nothing can match.
-async fn media_filter(pool: &PgPool, text: &str) -> Result<Option<(String, Option<i64>)>> {
+async fn media_filter(src: &impl Source, text: &str) -> Result<Option<(String, Option<i64>)>> {
     let (rest, media) = split_media_token(text);
     match media {
         None => Ok(Some((rest, None))),
-        Some(r) => Ok(load::resolve_media(pool, &r)
-            .await?
-            .map(|id| (rest, Some(id)))),
+        Some(r) => Ok(src.resolve_media(&r).await?.map(|id| (rest, Some(id)))),
     }
 }
 
-/// `PgStore::search` through the index (D43).
+/// `PgStore::search` (D43).
 pub async fn search(
-    pool: &PgPool,
+    src: &impl Source,
     idx: &Arc<SearchIndex>,
     q: &SearchQuery,
     min_trust: u8,
     now: i64,
 ) -> Result<SearchPage> {
-    let empty = SearchPage {
-        hits: Vec::new(),
-        total: 0,
-        source: "server".into(),
-        total_is_lower_bound: false,
-    };
-    let Some((text, media_id)) = media_filter(pool, &q.text).await? else {
-        return Ok(empty);
-    };
-    let iq = index_query(q, &text, min_trust, media_id, now);
-    let words = iq.words.clone();
-    let res = {
-        let idx = idx.clone();
-        tokio::task::spawn_blocking(move || idx.search(&iq))
-            .await
-            .map_err(join_err)??
-    };
-    // Matched file names: from the canonical event, or the DHT row of a DHT-only hit (keyed by
-    // infohash; event ids and infohashes never collide, 64 vs 40 characters).
-    let (need_dht, need): (Vec<&IndexHit>, Vec<&IndexHit>) = res
-        .hits
-        .iter()
-        .filter(|h| h.file_matched)
-        .partition(|h| h.summary.event_id.is_empty());
-    let need: Vec<String> = need.iter().map(|h| h.summary.event_id.clone()).collect();
-    let need_dht: Vec<String> = need_dht
-        .iter()
-        .map(|h| h.summary.infohash.clone())
-        .collect();
-    let mut files = load::event_files(pool, &need).await?;
-    files.extend(load::dht_files(pool, &need_dht).await?);
-    let total = res.total;
-    // Tokenising up to MATCHED_FILE_PATHS paths per hit is CPU work: off the runtime.
-    let hits = tokio::task::spawn_blocking(move || {
-        res.hits
-            .into_iter()
-            .map(|h| {
-                let mut s = h.summary;
-                if h.file_matched {
-                    let key = if s.event_id.is_empty() {
-                        &s.infohash
-                    } else {
-                        &s.event_id
-                    };
-                    s.matched_file = files
-                        .get(key)
-                        .and_then(|f| query::best_file(&words, f.iter().map(String::as_str)));
-                }
-                s
-            })
-            .collect()
-    })
-    .await
-    .map_err(join_err)?;
-    Ok(SearchPage {
+    let page = |hits, total, partial| SearchPage {
         hits,
         total,
-        ..empty
+        source: "server".into(),
+        total_is_lower_bound: partial,
+        partial,
+    };
+    let Some((text, media_id)) = media_filter(src, &q.text).await? else {
+        return Ok(page(Vec::new(), 0, false));
+    };
+    let iq = index_query(q, &text, min_trust, media_id);
+    let words = iq.words.clone();
+    let mut res = reading(idx, move |idx| idx.search(&iq)).await?;
+    src.hydrate(&mut res.hits, now).await?;
+    // Tokenising up to MATCHED_FILE_PATHS paths per hit is CPU work: off the runtime.
+    blocking(move || {
+        let hits = res.hits.into_iter().map(|h| {
+            let mut s = h.summary;
+            s.matched_file = query::best_file(&words, h.paths.iter().map(String::as_str));
+            s
+        });
+        Ok(page(hits.collect(), res.total, res.partial))
     })
+    .await
 }
 
 /// Facet counts through the index (D44: several at once, disjunctive); Ok(None) for an
 /// unknown facet name.
 pub async fn facet_set(
-    pool: &PgPool,
+    src: &impl Source,
     idx: &Arc<SearchIndex>,
     q: &SearchQuery,
     names: &[String],
     sizes: &[usize],
     min_trust: u8,
-    now: i64,
 ) -> Result<Option<FacetSet>> {
-    let Some((text, media_id)) = media_filter(pool, &q.text).await? else {
+    let Some((text, media_id)) = media_filter(src, &q.text).await? else {
         // A media token naming nothing: every facet is empty.
         let facets = names
             .iter()
@@ -956,58 +1013,60 @@ pub async fn facet_set(
             .collect();
         return Ok(Some(FacetSet { total: 0, facets }));
     };
-    let iq = index_query(q, &text, min_trust, media_id, now);
-    let idx = idx.clone();
+    let iq = index_query(q, &text, min_trust, media_id);
     let names = names.to_vec();
     let sizes = sizes.to_vec();
-    tokio::task::spawn_blocking(move || idx.facet_set(&iq, &names, &sizes))
-        .await
-        .map_err(join_err)?
+    reading(idx, move |idx| idx.facet_set(&iq, &names, &sizes)).await
 }
 
 /// Full facet tallies through the index (D47 breakdowns: top values, the rest, results without
 /// a value); Ok(None) for an unknown facet name.
 pub async fn facet_tallies(
-    pool: &PgPool,
+    src: &impl Source,
     idx: &Arc<SearchIndex>,
     q: &SearchQuery,
     names: &[String],
     min_trust: u8,
-    now: i64,
 ) -> Result<Option<(u64, Vec<FacetTally>)>> {
-    let Some((text, media_id)) = media_filter(pool, &q.text).await? else {
+    let Some((text, media_id)) = media_filter(src, &q.text).await? else {
         return Ok(Some((0, vec![FacetTally::default(); names.len()])));
     };
-    let mut iq = index_query(q, &text, min_trust, media_id, now);
+    let mut iq = index_query(q, &text, min_trust, media_id);
     // Stats breakdowns describe the whole catalogue: the browse-only DHT rule (D76) is not
     // applied there.
     iq.filter.hide_unchecked_dht = false;
-    let idx = idx.clone();
     let names = names.to_vec();
-    tokio::task::spawn_blocking(move || idx.facet_tallies(&iq, &names))
-        .await
-        .map_err(join_err)?
+    reading(idx, move |idx| idx.facet_tallies(&iq, &names)).await
 }
 
-/// Full build (or resume): walks `torrent_infohashes`, documents loaded `BUILD_PARALLEL`
-/// chunks at a time; indexing happens on blocking threads, never on the runtime.
-pub async fn build(pool: &PgPool, idx: &Arc<SearchIndex>) -> Result<u64> {
+/// Full build (or resume): walks the torrents newest first, documents loaded `BUILD_PARALLEL`
+/// chunks at a time; indexing happens on blocking threads, never on the runtime. Between two
+/// pages it applies the queued changes, so what answers meanwhile stays current.
+pub async fn build(src: &impl Source, idx: &Arc<SearchIndex>) -> Result<u64> {
+    let res = walk(src, idx).await;
+    if let Err(e) = &res {
+        idx.build_failed(e);
+    }
+    res
+}
+
+async fn walk(src: &impl Source, idx: &Arc<SearchIndex>) -> Result<u64> {
     let started = Instant::now();
-    let total = load::infohash_count(pool).await?;
-    let (acked, _) = load::log_position(pool).await?;
+    let total = patient(|| src.count()).await?;
+    // Read before the walk starts: what comes later is still in the log.
+    let (acked, _) = patient(|| src.log_position()).await?;
     let mut cursor = {
         let idx = idx.clone();
-        tokio::task::spawn_blocking(move || idx.begin_build())
-            .await
-            .map_err(join_err)??
+        blocking(move || {
+            idx.check_space(total)?;
+            idx.begin_build(acked)
+        })
+        .await?
     };
-    if cursor.is_empty() {
-        idx.start_applied_at(acked);
-    }
-    let mut done = idx.num_docs();
+    let mut done = idx.building().map_or(0, |g| g.num_docs());
     idx.set_build_progress(done, total);
     tracing::info!(
-        "search index: building {total} infohashes into {}{}",
+        "search index: building {total} torrents in {}{}",
         idx.dir().display(),
         if cursor.is_empty() {
             String::new()
@@ -1015,115 +1074,240 @@ pub async fn build(pool: &PgPool, idx: &Arc<SearchIndex>) -> Result<u64> {
             format!(" (resuming after {cursor})")
         }
     );
-    let mut since_commit = 0u64;
+    // Walked at the last commit, and since.
+    let mut at_commit = done;
     loop {
-        let page = load::infohashes_after(pool, &cursor, (BUILD_CHUNK * BUILD_PARALLEL * 2) as i64)
-            .await?;
-        let Some(last) = page.last().cloned() else {
-            break;
-        };
-        let chunks: Vec<Vec<String>> = page.chunks(BUILD_CHUNK).map(<[String]>::to_vec).collect();
-        let mut loaded = futures::stream::iter(chunks)
-            .map(|c| async move {
-                let docs = load::load_docs(pool, &c).await?;
-                Ok::<_, Error>((c, docs))
-            })
-            .buffered(BUILD_PARALLEL);
-        while let Some(res) = loaded.next().await {
-            let (chunk, docs) = res?;
-            let chunk_last = chunk.last().cloned().unwrap_or_default();
-            since_commit += chunk.len() as u64;
-            let commit = since_commit >= BUILD_COMMIT_EVERY;
-            if commit {
-                since_commit = 0;
+        {
+            let _turn = idx.turn.lock().await;
+            let limit = (BUILD_CHUNK * BUILD_PARALLEL * 2) as i64;
+            let page = patient(|| src.newest_after(&cursor, limit)).await?;
+            let Some(next) = page.cursor else { break };
+            let mut chunks: Vec<Vec<i64>> =
+                page.ids.chunks(BUILD_CHUNK).map(<[i64]>::to_vec).collect();
+            if chunks.is_empty() {
+                // Only rows passed over: the walk still moves on.
+                chunks.push(Vec::new());
             }
-            let idx2 = idx.clone();
-            tokio::task::spawn_blocking(move || idx2.add_build_chunk(docs, &chunk_last, commit))
-                .await
-                .map_err(join_err)??;
-            done += chunk.len() as u64;
-            idx.set_build_progress(done, total.max(done));
+            let last = chunks.len() - 1;
+            let mut loaded = futures::stream::iter(chunks)
+                .map(|c| async move {
+                    let docs = patient(|| src.load(&c)).await?;
+                    Ok::<_, Error>((c.len() as u64, docs))
+                })
+                .buffered(BUILD_PARALLEL)
+                .enumerate();
+            while let Some((i, res)) = loaded.next().await {
+                let (n, docs) = res?;
+                done += n;
+                // The place of the walk is known at the end of a page: commits happen there.
+                let place = if i == last {
+                    next.clone()
+                } else {
+                    cursor.clone()
+                };
+                let commit = i == last && done - at_commit >= at_commit.min(BUILD_COMMIT_EVERY);
+                if commit {
+                    let applied = idx.build_applied();
+                    patient(|| src.intent(applied)).await?;
+                    at_commit = done;
+                }
+                let idx2 = idx.clone();
+                blocking(move || idx2.add_build_chunk(docs, &place, commit)).await?;
+                idx.set_build_progress(done, total.max(done));
+            }
+            cursor = next;
         }
-        cursor = last;
+        // First: a half-built index on a full disk goes before a pass is refused for the disk.
+        let idx2 = idx.clone();
+        blocking(move || idx2.check_reserve()).await?;
+        if patient(|| follow(src, idx, true)).await? {
+            at_commit = done;
+        }
     }
     let secs = started.elapsed().as_secs();
     {
+        let _turn = idx.turn.lock().await;
+        let applied = idx.build_applied();
+        patient(|| src.intent(applied)).await?;
         let idx = idx.clone();
-        tokio::task::spawn_blocking(move || idx.finish_build(secs))
-            .await
-            .map_err(join_err)??;
+        blocking(move || idx.finish_build(secs)).await?;
     }
+    // What came during the last page.
+    *idx.last_pass.lock().unwrap() = None;
     let docs = idx.num_docs();
     tracing::info!("search index: ready, {docs} documents, built in {secs} s");
     Ok(docs)
 }
 
-/// Re-index the infohashes of the oldest queued changes; returns how many log rows were done.
-pub async fn apply_changes(pool: &PgPool, idx: &Arc<SearchIndex>) -> Result<usize> {
-    let (ids, infohashes) = load::pending_changes(pool, APPLY_BATCH).await?;
-    if ids.is_empty() {
-        return Ok(0);
+/// A database read of the build, made again after a short pause when it failed for a passing
+/// reason (`Error::Timeout`, `Error::Network`: see `Source`). Only reads go through here, which
+/// leaves nothing half done in the index.
+async fn patient<T, F: Future<Output = Result<T>>>(read: impl Fn() -> F) -> Result<T> {
+    for pause in PAGE_RETRY {
+        match read().await {
+            Err(e @ (Error::Timeout(_) | Error::Network(_))) => {
+                tracing::warn!("search index: {e}; trying again in {} s", pause.as_secs());
+                tokio::time::sleep(pause).await;
+            }
+            res => return res,
+        }
     }
-    let docs = load::load_docs(pool, &infohashes).await?;
-    let applied = ids.iter().copied().max().unwrap_or(0);
+    read().await
+}
+
+/// One read of the change log and its commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pass {
+    /// Log rows, the torrents they name, and the documents written for them.
+    pub changes: usize,
+    pub torrents: usize,
+    pub docs: usize,
+    pub load: Duration,
+    pub commit: Duration,
+}
+
+impl Pass {
+    /// What to log about a pass that took long, None for one that did not.
+    pub fn slow(&self) -> Option<String> {
+        (self.load + self.commit > SLOW_PASS).then(|| {
+            format!(
+                "{} changes to {} torrents ({} documents): load {} ms, commit {} ms",
+                self.changes,
+                self.torrents,
+                self.docs,
+                self.load.as_millis(),
+                self.commit.as_millis()
+            )
+        })
+    }
+}
+
+/// Re-index the torrents of the oldest queued changes; returns how many log rows were done.
+pub async fn apply_changes(src: &impl Source, idx: &Arc<SearchIndex>) -> Result<usize> {
+    Ok(apply_pass(src, idx, false).await?.changes)
+}
+
+/// `apply_changes`, or with `newest` the newest changes first.
+async fn apply_pass(src: &impl Source, idx: &Arc<SearchIndex>, newest: bool) -> Result<Pass> {
+    let res = one_pass(src, idx, newest).await;
+    idx.progress.lock().unwrap().pass_error = res.as_ref().err().map(Error::to_string);
+    res
+}
+
+async fn one_pass(src: &impl Source, idx: &Arc<SearchIndex>, newest: bool) -> Result<Pass> {
+    let _turn = idx.turn.lock().await;
+    let started = Instant::now();
+    let (log, torrents) = src.pending(APPLY_BATCH, newest).await?;
+    let Some(applied) = log.iter().copied().max() else {
+        return Ok(Pass::default());
+    };
+    let idx2 = idx.clone();
+    blocking(move || idx2.check_apply_reserve()).await?;
+    let docs = src.load(&torrents).await?;
+    let mut pass = Pass {
+        changes: log.len(),
+        torrents: torrents.len(),
+        docs: docs.len(),
+        load: started.elapsed(),
+        commit: Duration::ZERO,
+    };
+    let started = Instant::now();
+    src.intent(applied).await?;
     {
         let idx = idx.clone();
-        tokio::task::spawn_blocking(move || idx.replace(&infohashes, docs, applied))
-            .await
-            .map_err(join_err)??;
+        blocking(move || idx.replace(&torrents, docs, applied)).await?;
     }
-    load::ack_changes(pool, &ids).await?;
-    Ok(ids.len())
+    pass.commit = started.elapsed();
+    src.ack(&log).await?;
+    if let Some(line) = pass.slow() {
+        tracing::info!("search index: {line}");
+    }
+    Ok(pass)
 }
 
-/// Builds the index when needed, then follows the change log until shutdown.
-pub async fn index_loop(pool: PgPool, idx: Arc<SearchIndex>, mut shutdown: watch::Receiver<bool>) {
+/// Apply the queued changes when it is time: `commit_every` after the last pass, when
+/// `APPLY_BATCH` of them wait, or after `wake`. All of them, or with `one_pass` at most one
+/// batch. Returns whether anything was committed.
+async fn follow(src: &impl Source, idx: &Arc<SearchIndex>, one_pass: bool) -> Result<bool> {
+    let mut urgent = idx.urgent.swap(false, Ordering::AcqRel);
+    let elapsed = idx.last_pass.lock().unwrap().map(|t| t.elapsed());
+    let due = urgent || elapsed.is_none_or(|t| t >= idx.options.commit_every);
+    if !due && !src.has_pending(APPLY_BATCH).await? {
+        return Ok(false);
+    }
+    let mut committed = false;
     loop {
-        if !idx.is_ready() {
-            let res = tokio::select! {
-                res = build(&pool, &idx) => res,
-                _ = stop_requested(&mut shutdown) => return,
-            };
-            if let Err(e) = res {
-                tracing::warn!("search index build: {e}; retrying in 60 s");
-                idx.set_error(&e);
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
-                    _ = stop_requested(&mut shutdown) => return,
+        // An edit is the newest change; with a long backlog it would come last.
+        let pass = match apply_pass(src, idx, urgent).await {
+            Ok(p) => p,
+            Err(e) => {
+                if urgent {
+                    idx.urgent.store(true, Ordering::Release);
+                }
+                return Err(e);
+            }
+        };
+        committed |= pass.changes > 0;
+        if (pass.changes as i64) < APPLY_BATCH {
+            break;
+        }
+        if one_pass {
+            if urgent {
+                // The edit may be longer than one batch: the next call goes on with it.
+                idx.urgent.store(true, Ordering::Release);
+            }
+            break;
+        }
+        urgent |= idx.urgent.swap(false, Ordering::AcqRel);
+    }
+    *idx.last_pass.lock().unwrap() = Some(Instant::now());
+    Ok(committed)
+}
+
+/// Builds the index when needed, and follows the change log until shutdown, also while a build
+/// waits to be tried again.
+pub async fn index_loop(
+    src: impl Source,
+    idx: Arc<SearchIndex>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let work = async {
+        // The clock of the sleeps below, which a test can move.
+        let mut try_at = tokio::time::Instant::now();
+        let mut delay = BUILD_RETRY.0;
+        loop {
+            if !idx.is_ready() && tokio::time::Instant::now() >= try_at {
+                let before = idx.committed_place();
+                match build(&src, &idx).await {
+                    Ok(_) => delay = BUILD_RETRY.0,
+                    Err(e) => {
+                        // A try that got further is no reason to wait longer.
+                        let after = idx.committed_place();
+                        if after.is_some() && after != before {
+                            delay = BUILD_RETRY.0;
+                        }
+                        tracing::warn!("{e}; building again in {} s", delay.as_secs());
+                        try_at = tokio::time::Instant::now() + delay;
+                        delay = (delay * 2).min(BUILD_RETRY.1);
+                    }
                 }
             }
-        }
-        let res = tokio::select! {
-            res = apply_changes(&pool, &idx) => res,
-            _ = stop_requested(&mut shutdown) => return,
-        };
-        let pause = match res {
-            Ok(n) if n as i64 >= APPLY_BATCH => Duration::ZERO,
-            Ok(_) => APPLY_EVERY,
-            Err(e) => {
-                tracing::warn!("search index update: {e}");
-                Duration::from_secs(10)
+            let pause = match follow(&src, &idx, false).await {
+                Ok(_) => APPLY_POLL.min(idx.options.commit_every),
+                Err(e) => {
+                    tracing::warn!("search index update: {e}");
+                    APPLY_RETRY
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(pause) => {}
+                _ = idx.wake.notified() => {}
             }
-        };
-        tokio::select! {
-            _ = tokio::time::sleep(pause) => {}
-            _ = stop_requested(&mut shutdown) => return,
         }
-    }
-}
-
-/// With the index disabled nothing reads the change log: keep it empty (hourly).
-pub async fn discard_loop(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
-    loop {
-        match load::clear_changes(&pool).await {
-            Ok(n) if n > 0 => tracing::debug!("search index off: dropped {n} queued changes"),
-            Ok(_) => {}
-            Err(e) => tracing::warn!("search changes: {e}"),
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
-            _ = stop_requested(&mut shutdown) => return,
-        }
+    };
+    tokio::select! {
+        _ = work => {}
+        _ = stop_requested(&mut shutdown) => {}
     }
 }
 
@@ -1132,6 +1316,106 @@ mod tests {
     use super::*;
     use magnetar_core::query::MAX_OFFSET;
 
+    /// A commit of the change log takes seconds on a big index, a merge at the end of a build
+    /// longer: neither may hold up a search.
+    #[test]
+    fn a_search_never_waits_for_a_write() {
+        let dir = std::env::temp_dir().join(format!("magnetar-ix-{:016x}", rand::random::<u64>()));
+        let idx = Arc::new(SearchIndex::open(&dir, "db").unwrap());
+        idx.begin_build(0).unwrap();
+        idx.finish_build(0).unwrap();
+        idx.begin_build(0).unwrap();
+        let (serving, building) = (idx.serving().unwrap(), idx.building().unwrap());
+        let writes = (serving.writing(), building.writing());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let i = idx.clone();
+        std::thread::spawn(move || {
+            let q = index_query(&SearchQuery::default(), "word", 0, None);
+            let page = i.search(&q).unwrap();
+            i.facet_tallies(&q, &["category".into()]).unwrap();
+            tx.send((page.partial, i.status().state)).unwrap();
+        });
+        let got = rx.recv_timeout(Duration::from_secs(20));
+        drop(writes);
+        assert_eq!(got.unwrap(), (false, "building".to_string()));
+        drop((serving, building, idx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A search that its client gave up before its turn never runs; the others do.
+    #[tokio::test]
+    async fn a_search_given_up_before_its_turn_never_runs() {
+        let dir = std::env::temp_dir().join(format!("magnetar-ix-{:016x}", rand::random::<u64>()));
+        let idx = Arc::new(SearchIndex::open(&dir, "db").unwrap());
+        let all = u32::try_from(most_readers()).unwrap();
+        let others = idx.readers.clone().acquire_many_owned(all).await.unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let gone = {
+            let (idx, ran) = (idx.clone(), ran.clone());
+            tokio::spawn(async move {
+                let run = move |_: &SearchIndex| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                };
+                reading(&idx, run).await
+            })
+        };
+        let waits = {
+            let idx = idx.clone();
+            tokio::spawn(async move { reading(&idx, |i| Ok(i.num_docs())).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waits.is_finished(), "no permit is free");
+        gone.abort();
+        drop(others);
+        assert_eq!(waits.await.unwrap().unwrap(), 0);
+        assert!(!ran.load(Ordering::SeqCst));
+        drop(idx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A query that this program cannot run must not cost a build after a build, nor a read of
+    /// all files each time.
+    #[test]
+    fn an_error_with_sound_files_costs_no_build() {
+        let dir = std::env::temp_dir().join(format!("magnetar-ix-{:016x}", rand::random::<u64>()));
+        let idx = SearchIndex::open(&dir, "db").unwrap();
+        idx.begin_build(0).unwrap();
+        idx.finish_build(0).unwrap();
+        let g = idx.serving().unwrap();
+        let panic = caught::<()>(|| panic!("a bug {}", 1)).unwrap_err();
+        assert!(panic.to_string().contains("a bug 1"), "{panic}");
+        assert!(idx.read_failed(&g, &panic).is_none());
+        assert!(idx.is_ready());
+
+        let number = g.number;
+        std::fs::remove_file(dir::path(&dir, number).join("meta.json")).unwrap();
+        assert!(!idx.has_damage(&g, &panic), "not looked into again so soon");
+        assert!(idx.is_ready());
+        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(idx.has_damage(&g, &eof.into()), "says it itself");
+        assert!(!idx.is_ready());
+        drop((g, idx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_slow_pass_is_logged() {
+        let mut p = Pass {
+            changes: 4200,
+            torrents: 3100,
+            docs: 3090,
+            load: Duration::from_millis(400),
+            commit: Duration::from_millis(600),
+        };
+        assert_eq!(p.slow(), None);
+        p.commit = Duration::from_millis(601);
+        assert_eq!(
+            p.slow().unwrap(),
+            "4200 changes to 3100 torrents (3090 documents): load 400 ms, commit 601 ms"
+        );
+    }
+
     #[test]
     fn index_offset_is_clamped() {
         // D110: the collector keeps offset + limit documents per segment.
@@ -1139,12 +1423,12 @@ mod tests {
             offset: u32::MAX,
             ..Default::default()
         };
-        let iq = index_query(&q, "", 0, None, 0);
+        let iq = index_query(&q, "", 0, None);
         assert_eq!(iq.offset, MAX_OFFSET as usize);
         let q = SearchQuery {
             offset: 120,
             ..Default::default()
         };
-        assert_eq!(index_query(&q, "", 0, None, 0).offset, 120);
+        assert_eq!(index_query(&q, "", 0, None).offset, 120);
     }
 }

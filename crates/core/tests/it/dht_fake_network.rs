@@ -5,10 +5,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 
 use magnetar_core::dht::krpc::Query;
-use magnetar_core::dht::{Dht, EngineConfig, Identity, Mode, Sighting, Via, collect_peers};
+use magnetar_core::dht::{
+    Dht, EngineConfig, Identity, Mode, Sighting, Via, collect_peers, collect_peers_within,
+};
+use magnetar_core::linebudget::{Kind, LOOKUP_NODES, Limits};
+use magnetar_core::netledger::Ledger;
 use tokio::sync::mpsc;
 
 fn cfg(mode: Mode, ip: Ipv4Addr, ports: usize, bootstrap: Vec<SocketAddrV4>) -> EngineConfig {
@@ -224,7 +229,19 @@ async fn crawl_fake_network() {
         8,
     )
     .await;
-    assert!(c.peers.is_empty(), "{c:?}");
+    assert!(c.peers.is_empty() && !c.cut_short, "{c:?}");
+    // With room for one node on the line, one is asked, and finding nothing proves nothing.
+    let line = Arc::new(Ledger::new());
+    line.count_local(true);
+    line.set_limits(Some(Limits {
+        dests: Some(7),
+        ..Limits::default()
+    }));
+    let unit = line.try_start(Kind::Lookup, LOOKUP_NODES).unwrap();
+    let long = Duration::from_secs(3);
+    let c = collect_peers_within(&crawler, rand::random(), None, None, long, 8, &unit).await;
+    assert!(c.peers.is_empty() && c.cut_short, "{c:?}");
+    assert_eq!((c.queries, line.line_state().unwrap().dests), (1, 1));
 
     // Passive capture: incoming get_peers and announce_peer to the crawler's own ports.
     let target = SocketAddrV4::new(crawler_ip, crawler.local_ports()[1]);

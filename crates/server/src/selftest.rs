@@ -8,7 +8,7 @@ use magnetar_core::magnet::DEFAULT_TRACKERS;
 use tokio::net::UdpSocket;
 
 use crate::config::Config;
-use crate::store::PgStore;
+use crate::db::{guard, migrate, pools};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// BEP 15 connect magic.
@@ -22,17 +22,28 @@ fn report(name: &str, res: &anyhow::Result<String>) -> bool {
     res.is_ok()
 }
 
+/// Changes nothing: a database that `serve` would refuse, or one with an index or a constraint
+/// left half made (rule R14), fails here with the reason.
 async fn check_db(cfg: &Config) -> anyhow::Result<String> {
-    let store = PgStore::connect(cfg.database_url()?, cfg.db_pool).await?;
+    let mut conn = pools::maintenance(cfg.database_url()?).await?;
     let version: String = sqlx::query_scalar("SHOW server_version")
-        .fetch_one(store.pool())
+        .fetch_one(&mut conn)
         .await?;
     let trgm: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_trgm')",
     )
-    .fetch_one(store.pool())
+    .fetch_one(&mut conn)
     .await?;
     anyhow::ensure!(trgm, "PostgreSQL {version} has no pg_trgm extension");
+    guard::check(&mut conn, &migrate::SCHEMA).await??;
+    guard::import_finished(&mut conn).await??;
+    let unfinished = migrate::unfinished(&mut conn).await?;
+    let _ = sqlx::Connection::close(conn).await;
+    anyhow::ensure!(
+        unfinished.is_empty(),
+        "PostgreSQL {version}: not valid: {}",
+        unfinished.join(", ")
+    );
     Ok(format!("PostgreSQL {version}, pg_trgm available"))
 }
 

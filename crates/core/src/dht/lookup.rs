@@ -13,8 +13,9 @@
 //! answered, silent twice) are not walked at all. Asking nodes that answered recently *first*
 //! was measured and lost a fifth of the output (§19).
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -22,10 +23,11 @@ use futures::stream::FuturesUnordered;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::engine::{Dht, FARM_PREFIX_BITS, QueryError};
+use super::engine::{Dht, FARM_PREFIX_BITS, QueryError, SourceQuery};
 use super::id::{common_prefix_bits, distance};
 use super::krpc::{CompactNode, Id, Query, Response};
 use super::pool::Tier;
+use crate::linebudget::Unit;
 
 const WIDTH: usize = 16;
 const DONE: usize = 8;
@@ -62,6 +64,7 @@ struct Cand {
 
 #[derive(Clone, Debug, Default)]
 pub struct LookupResult {
+    /// Likeliest to answer first ([`rank_peers`]).
     pub peers: Vec<SocketAddrV4>,
     pub queried: u32,
     pub answered: u32,
@@ -88,8 +91,9 @@ pub async fn lookup(
     want_peers: usize,
 ) -> LookupResult {
     let mut res = LookupResult::default();
+    let unit = Unit::free();
     lookup_into(
-        dht, node, target, method, seeds, extra, budget, want_peers, &mut res,
+        dht, node, target, method, seeds, extra, budget, want_peers, &unit, &mut res,
     )
     .await;
     res
@@ -119,6 +123,9 @@ impl Drop for Meter<'_> {
 /// to finish; its answer is still used if it comes before the hard query timeout (4 s). Answers
 /// arrive within 1 s 99.75 % of the time, so a silent node (35–52 % of them) used to hold a
 /// slot for 4 s and most walks ran their whole 10 s budget.
+///
+/// Every node asked comes out of `unit`: once that is used up and the line has no more room, only
+/// nodes the line already pays for are asked ([`Unit::cut_short`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn lookup_into(
     dht: &Dht,
@@ -129,6 +136,7 @@ pub async fn lookup_into(
     extra: Vec<SocketAddrV4>,
     budget: Duration,
     want_peers: usize,
+    unit: &Unit,
     res: &mut LookupResult,
 ) -> usize {
     let started = Instant::now();
@@ -227,12 +235,18 @@ pub async fn lookup_into(
             .collect();
         order.sort_by_key(|(l, t, _)| (*l, *t)); // stable: distance order within
         let order: Vec<SocketAddrV4> = order.into_iter().map(|(_, _, a)| a).collect();
+        let mut refused = false;
         for a in &order {
             if waiting >= ALPHA || inflight.len() >= MAX_OUT {
                 break;
             }
             let c = cands.get_mut(a).expect("window from cands");
             if c.st != St::New {
+                continue;
+            }
+            if !unit.take(IpAddr::V4(*a.ip())) {
+                c.st = St::Failed;
+                refused = true;
                 continue;
             }
             c.st = St::InFlight;
@@ -257,6 +271,9 @@ pub async fn lookup_into(
             });
         }
         if inflight.is_empty() {
+            if refused {
+                continue; // the next candidates may be free
+            }
             break;
         }
         while due
@@ -349,18 +366,11 @@ pub async fn lookup_into(
     }
     dht.note_dead_skipped(dead);
     res.dead_skipped += dead as u32;
-    let mut peers: Vec<SocketAddrV4> = Vec::new();
-    let mut seen = HashSet::new();
-    for (a, c) in &cands {
-        if suspicious(&ports, a, c.id) {
-            continue;
-        }
-        for p in &c.values {
-            if seen.insert(*p) {
-                peers.push(*p);
-            }
-        }
-    }
+    let told = cands
+        .iter()
+        .filter(|(a, c)| !suspicious(&ports, a, c.id))
+        .flat_map(|(a, c)| c.values.iter().map(|p| (*p, *a.ip())));
+    let peers = rank_peers(told, |peers| dht.tiers_of(peers));
     let mut answered: Vec<CompactNode> = cands
         .iter()
         .filter(|(_, c)| c.st == St::Answered)
@@ -371,6 +381,30 @@ pub async fn lookup_into(
     res.closest = answered;
     res.peers = peers;
     res.peers.len()
+}
+
+/// The distinct peers of `told` (peer, address of the node that told it), likeliest to answer a
+/// connection first: named by the most nodes, then by what the DHT knows of the same `ip:port`
+/// (many clients use one port for both: a node that answered lately is a host that is up). A dead
+/// node there only puts the peer last: it says nothing sure about its TCP port.
+pub(super) fn rank_peers(
+    told: impl Iterator<Item = (SocketAddrV4, Ipv4Addr)>,
+    tiers: impl Fn(&[SocketAddrV4]) -> Vec<Tier>,
+) -> Vec<SocketAddrV4> {
+    let mut peers: Vec<SocketAddrV4> = Vec::new();
+    let mut nodes: HashMap<SocketAddrV4, HashSet<Ipv4Addr>> = HashMap::new();
+    for (p, node) in told {
+        let by = nodes.entry(p).or_default();
+        if by.is_empty() {
+            peers.push(p);
+        }
+        by.insert(node);
+    }
+    let tiers = tiers(&peers);
+    let mut ranked: Vec<_> = peers.into_iter().zip(tiers).collect();
+    // Stable: otherwise in the order they came.
+    ranked.sort_by_key(|(p, t)| (*t == Tier::Dead, Reverse(nodes[p].len()), *t));
+    ranked.into_iter().map(|(p, _)| p).collect()
 }
 
 const K_RESULT: usize = 8;
@@ -418,6 +452,8 @@ pub struct Collected {
     /// An iterative lookup ran.
     pub looked_up: bool,
     pub queries: u32,
+    /// The line had no room for all of the lookup: no peers then proves nothing.
+    pub cut_short: bool,
 }
 
 /// Collect peers for `info_hash`: the announcer when known, then a `get_peers` to the node that
@@ -435,6 +471,20 @@ pub async fn collect_peers(
     budget: Duration,
     want: usize,
 ) -> Collected {
+    let unit = Unit::free();
+    collect_peers_within(dht, info_hash, announcer, source, budget, want, &unit).await
+}
+
+/// [`collect_peers`] out of the room set aside for it ([`crate::linebudget::Kind::Lookup`]).
+pub async fn collect_peers_within(
+    dht: &Dht,
+    info_hash: Id,
+    announcer: Option<SocketAddrV4>,
+    source: Option<SocketAddrV4>,
+    budget: Duration,
+    want: usize,
+    unit: &Unit,
+) -> Collected {
     let mut out = Collected::default();
     let mut seen = HashSet::new();
     let allow = |p: &SocketAddrV4| dht.allows(p);
@@ -449,11 +499,12 @@ pub async fn collect_peers(
     }
     let node = dht.next_node();
     let mut pending = None;
-    if let Some(src) = source {
+    if let Some(src) = source.filter(|s| unit.take(IpAddr::V4(*s.ip()))) {
         out.queries += 1;
         let (sent_tx, sent_rx) = tokio::sync::oneshot::channel::<()>();
         let mut q = Box::pin(
             dht.query_then(node, src, Query::GetPeers { info_hash }, move || {
+                dht.note_source(SourceQuery::Sent);
                 let _ = sent_tx.send(());
             }),
         );
@@ -474,8 +525,12 @@ pub async fn collect_peers(
                     push(&mut out, p);
                 }
                 out.from_source = !out.peers.is_empty();
+                dht.note_source(SourceQuery::Answered {
+                    peers: out.from_source,
+                });
                 dht.learn_nodes(&r.nodes, &info_hash);
             }
+            Ok(Err(QueryError::RateLimited)) => dht.note_source(SourceQuery::Limited),
             Ok(Err(_)) => {}
             Err(_) => pending = Some(q),
         }
@@ -504,6 +559,7 @@ pub async fn collect_peers(
                 extra,
                 budget,
                 want,
+                unit,
                 &mut lr,
             );
             tokio::pin!(walk);
@@ -516,6 +572,9 @@ pub async fn collect_peers(
                             dht.learn_nodes(&r.nodes, &info_hash);
                             let mut v = r.values.clone();
                             dht.retain_allowed(&mut v);
+                            dht.note_source(SourceQuery::Answered {
+                                peers: !v.is_empty(),
+                            });
                             if !v.is_empty() {
                                 late = Some(r);
                                 break; // the walk is dropped: the sampling node had peers
@@ -550,6 +609,7 @@ pub async fn collect_peers(
             }
         }
     }
+    out.cut_short = unit.cut_short();
     out
 }
 
@@ -570,6 +630,35 @@ mod tests {
             tier,
             limited,
         }
+    }
+
+    #[test]
+    fn peers_named_often_or_known_alive_come_first() {
+        let p = |i: u8| SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, i), 6881);
+        let node = |i: u8| Ipv4Addr::new(8, 8, 8, i);
+        let told = [
+            (p(1), node(1)), // dead in the DHT, though two nodes name it
+            (p(1), node(2)),
+            (p(2), node(1)),
+            (p(3), node(1)), // silent since its last answer
+            (p(4), node(1)), // answered lately
+            (p(5), node(1)), // named twice by one address: once
+            (p(5), node(1)),
+            (p(6), node(2)), // two nodes
+            (p(6), node(3)),
+        ];
+        let tiers = |v: &[SocketAddrV4]| {
+            v.iter()
+                .map(|a| match a.ip().octets()[3] {
+                    1 => Tier::Dead,
+                    3 => Tier::Struck,
+                    4 => Tier::Fresh,
+                    _ => Tier::Unknown,
+                })
+                .collect()
+        };
+        let got = rank_peers(told.into_iter(), tiers);
+        assert_eq!(got, [6, 4, 2, 5, 3, 1].map(p));
     }
 
     /// An id sharing `bits` leading bits with `t`.

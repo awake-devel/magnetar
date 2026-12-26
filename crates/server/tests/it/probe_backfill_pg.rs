@@ -1,82 +1,214 @@
-//! Header-probe backfill (D118, docs/PROBES.md §10) against a scratch schema: the queue is
-//! filled from every indexed infohash (DHT and Nostr-only) without probed or blocked rows (adult
-//! and private ones included, D119), in value order (known seeders first, then newest), leases
-//! are exclusive and come back on release; a leased hash counts as held for
-//! `dht/results` (the dict is stored for a Nostr-only torrent, an existing DHT row is never
+//! Header-probe backfill (D118, docs/PROBES.md §10) through the worker endpoints on the database
+//! schema: a lease fills the queue with every indexed infohash (dicts and listed-only torrents)
+//! without a current probe or a block (adult and private ones included, D119); a leased hash counts
+//! as held for `dht/results` (the dict is stored for a listed torrent, a stored dict is never
 //! rewritten, the probe is stored and the lease closed), unreachable hashes are retried with
-//! backoff then closed; then an in-process worker with DHT discovery off and backfill on probes
-//! a Nostr-only torrent and a stored DHT torrent from loopback fake seeders on a fake DHT, with
-//! no sampling and no triage. Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED). Loopback only.
+//! backoff; then an in-process worker with DHT discovery off and backfill on probes a listed-only
+//! torrent and a stored dict from loopback fake seeders on a fake DHT, with no sampling and no
+//! triage. The queue itself, its order and its job are `db_probes`. Needs
+//! MAGNETAR_TEST_DATABASE_URL (else SKIPPED). Loopback only.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 
-use magnetar_core::dht::Dht;
+use magnetar_core::dht::{Dht, Via};
+use magnetar_core::hash::InfoHash;
 use magnetar_core::probe::{PROBE_VERSION, ProbeConfig};
+use magnetar_server::db::jobs::Jobs;
+use magnetar_server::db::probes::finish;
+use magnetar_server::db::probes::queue::{
+    Answer, BACKOFF_SECS, Fill, Filler, MAX_ATTEMPTS, lease, outcome,
+};
+use magnetar_server::db::torrents::{Dict, Supply, insert_dicts};
+use magnetar_server::dht::screen;
+use magnetar_server::fleet::Fleet;
 use magnetar_server::fleet::proto::*;
-use magnetar_server::probe_backfill::{self as bf, Answer};
-use magnetar_server::store::PgStore;
 use magnetar_server::worker::client::Client;
 use magnetar_server::worker::{self};
+use magnetar_server::{AppState, PgStore};
 use serde_json::Value as J;
+use sqlx::{FromRow, PgPool};
 
+use crate::common::fixtures::*;
+use crate::common::fleet::*;
 use crate::common::*;
-use crate::dht_fetch_pg::{announce, fake_cfg, info, sha1};
+use crate::db_probes::{store, upload as probe_of};
 use crate::fake_seeder::{self as fs, Opts, Torrent};
-use crate::probe_pg::{detail, dht_row, mkv, mkv_file, report, with_probe};
-use crate::workers::{W1, W2, count, http, opts, spawn, tweak, upload, worker_dht};
 
-async fn seeders(s: &PgStore, h: &str, n: Option<i32>) {
-    sqlx::query(
-        "INSERT INTO liveness (infohash, seeders, leechers, completed, dht_peers_est, source,
-             trackers_ok, trackers_failed, checked_at, expires_at)
-         VALUES ($1, $2, 0, 0, NULL, 'tracker', 1, 0, $3, $3)",
-    )
-    .bind(h)
-    .bind(n)
-    .bind(NOW)
-    .execute(s.pool())
-    .await
-    .unwrap();
+const PROBE_ROWS: &str = "SELECT count(*) FROM probes p JOIN torrents t ON t.id = p.torrent_id
+                          WHERE t.infohash = $1";
+const DICT_ROWS: &str =
+    "SELECT count(*) FROM torrents WHERE infohash = $1 AND fetched_at IS NOT NULL";
+const TTL: Duration = Duration::from_secs(900);
+
+/// The fleet of a `serve`: a lease of a worker fills the queue.
+async fn spawn_filling(store: &PgStore) -> (String, Bodies) {
+    let crawl = store.pools().crawl.clone();
+    let filler = Filler::new(crawl.clone(), runner(&crawl));
+    let fleet = Fleet::new(fleet_config(900), screen::global_screen()).with_probe_filler(filler);
+    spawn_state(AppState::new(Arc::new(store.clone()), TOKEN).with_fleet(Arc::new(fleet))).await
 }
 
-/// A Nostr torrent from publisher 7, at a trust a default search shows (50 >= 20).
-async fn nostr(s: &PgStore, id: u64, h: &str, title: &str, created: i64, files: &[(&str, u64)]) {
-    nostr_from(s, id, 7, 50, h, title, created, files).await;
+fn runner(pool: &PgPool) -> Jobs {
+    Jobs::new(pool.clone(), tokio::sync::watch::channel(false).1)
 }
 
+/// One pass of `probe.fill`, without a lease.
+async fn fill_pass(pool: &PgPool) {
+    runner(pool).run(&mut Fill::default()).await.unwrap();
+}
+
+/// Lease over HTTP until `n` hashes came: the first lease starts the pass in the background.
+async fn lease_over_http(c: &Client, n: usize) -> Vec<String> {
+    let mut got = Vec::new();
+    let ask = LeaseRequest {
+        max: 10,
+        ..Default::default()
+    };
+    for _ in 0..200 {
+        let l: ProbeLease = c.post(PROBE_LEASE, &ask).await.unwrap();
+        got.extend(l.infohashes);
+        if got.len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    got.sort();
+    got
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+/// A listed torrent of publisher `key`, at a trust a default search shows (50 >= 20) unless given.
 #[allow(clippy::too_many_arguments)]
-async fn nostr_from(
-    s: &PgStore,
+async fn listed_from(
+    pool: &PgPool,
     id: u64,
-    pubkey: u64,
+    key: u64,
     trust: i16,
     h: &str,
     title: &str,
     created: i64,
     files: &[(&str, u64)],
 ) {
-    let mut t = torrent(id, pubkey, created, 0, title).files(files);
+    let mut t = torrent(id, key, created, 0, title).files(files);
     t.p.infohash = h.to_string();
-    let (p, _) = put(s, t).await;
-    sqlx::query("UPDATE torrents SET trust = $2 WHERE event_id = $1")
-        .bind(&p.event_id)
+    let l = listing(pool, t).await;
+    sqlx::query("UPDATE listings SET trust = $2 WHERE id = $1")
+        .bind(l.listing_id)
         .bind(trust)
-        .execute(s.pool())
+        .execute(pool)
         .await
         .unwrap();
 }
 
-async fn block_publisher(s: &PgStore, pubkey: u64) {
+async fn listed(pool: &PgPool, id: u64, h: &str, title: &str, files: &[(&str, u64)]) {
+    listed_from(pool, id, 7, 50, h, title, NOW, files).await;
+}
+
+/// A stored dict under the infohash `h`.
+async fn dict_of(pool: &PgPool, h: [u8; 20], name: &str, files: &[(&str, u64)]) {
+    let mut f = fetched(1, name, files);
+    (f.sighted, f.v1) = (h, h);
+    let mut tx = pool.begin().await.unwrap();
+    let d = Dict::new(&f, Via::Sample, 3).0;
+    let stored = insert_dicts(&mut tx, &[d], Supply::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(stored.len(), 1);
+}
+
+async fn block_publisher(pool: &PgPool, key: u64) {
+    sqlx::query("INSERT INTO local_overrides (pubkey, action) VALUES (decode($1, 'hex'), 'block')")
+        .bind(hex64(key))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn block_hash(pool: &PgPool, h: &str) {
     sqlx::query(
-        "INSERT INTO local_overrides (pubkey, action, created_at) VALUES ($1, 'block', $2)",
+        "INSERT INTO blocked_infohashes (infohash, rule_version, origin) VALUES ($1, 1, 'nostr')",
     )
-    .bind(hex64(pubkey))
-    .bind(NOW)
-    .execute(s.pool())
+    .bind(h.parse::<InfoHash>().unwrap())
+    .execute(pool)
     .await
     .unwrap();
+}
+
+#[derive(Debug, FromRow)]
+struct Row {
+    state: i16,
+    attempts: i16,
+    worker: Option<String>,
+    last_outcome: Option<String>,
+    /// Unix seconds. None: closed, or waiting in the queue.
+    due: Option<i64>,
+}
+
+async fn queue_row(pool: &PgPool, h: &str) -> Option<Row> {
+    sqlx::query_as(
+        "SELECT q.state, q.attempts, q.worker, q.last_outcome,
+                extract(epoch FROM q.due_at)::int8 AS due
+         FROM probe_queue q JOIN torrents t ON t.id = q.torrent_id WHERE t.infohash = $1",
+    )
+    .bind(h.parse::<InfoHash>().unwrap())
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// A retried row: tries so far, outcome, nobody holds it, and due later.
+async fn assert_retry(pool: &PgPool, h: &str, attempts: i16, why: &str) {
+    let r = queue_row(pool, h).await.expect("queued");
+    assert_eq!(
+        (r.state, r.attempts, r.last_outcome.as_deref(), &r.worker),
+        (2, attempts, Some(why), &None),
+        "{r:?}"
+    );
+    let wait = r.due.expect("due") - magnetar_core::now();
+    assert!(wait > BACKOFF_SECS[0] - 60, "{wait}");
+}
+
+fn status(h: &str, outcome: DhtOutcome) -> DhtResult {
+    DhtResult {
+        sighted: h.to_string(),
+        via: "get_peers".into(),
+        peers_seen: 3,
+        outcome,
+        probe: None,
+    }
+}
+
+fn failure(h: &str, code: &str) -> DhtResult {
+    status(h, DhtOutcome::Failed { code: code.into() })
+}
+
+async fn stats(base: &str) -> J {
+    http()
+        .get(format!("{base}/api/v1/stats"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+fn worker_stats<'a>(st: &'a J, name: &str) -> &'a J {
+    st["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == name)
+        .unwrap()
 }
 
 async fn search(base: &str, q: &str) -> Vec<J> {
@@ -86,393 +218,94 @@ async fn search(base: &str, q: &str) -> Vec<J> {
         .send()
         .await
         .unwrap()
+        .error_for_status()
+        .unwrap()
         .json()
         .await
         .unwrap();
     j["hits"].as_array().cloned().unwrap_or_default()
 }
 
-async fn series(s: &PgStore, metric: &str) -> i64 {
-    sqlx::query_scalar("SELECT coalesce(sum(value), 0)::bigint FROM stats_series WHERE metric = $1")
-        .bind(metric)
-        .fetch_one(s.pool())
-        .await
-        .unwrap()
-}
-
-async fn queue_row(
-    s: &PgStore,
-    h: &str,
-) -> Option<(i64, Option<i64>, i16, Option<String>, Option<String>)> {
-    sqlx::query_as(
-        "SELECT rank, due_at, attempts, last_outcome, worker FROM probe_backfill WHERE infohash = $1",
-    )
-    .bind(h)
-    .fetch_optional(s.pool())
-    .await
-    .unwrap()
-}
-
-/// A probe of the current [`PROBE_VERSION`] stored for `h`.
-async fn probed(s: &PgStore, h: &str) {
-    probed_v(s, h, PROBE_VERSION).await;
-}
-
-async fn probed_v(s: &PgStore, h: &str, v: u16) {
-    sqlx::query(
-        "INSERT INTO probe_attrs (infohash, probe_version, probed_at, status, files_probed,
-             files_verified, bytes_in) VALUES ($1, $3, $2, 'ok', 1, 1, 1000)
-         ON CONFLICT (infohash) DO UPDATE SET probe_version = EXCLUDED.probe_version",
-    )
-    .bind(h)
-    .bind(NOW)
-    .bind(i16::try_from(v).unwrap())
-    .execute(s.pool())
-    .await
-    .unwrap();
-}
-
 /// D127: a torrent probed before the current probe version (no track kinds) is queued again,
-/// after every never-tried torrent and before the retries; it stays queued while only the old
-/// probe exists (a failed re-probe is retried, not taken as probed) and leaves the queue once
-/// a current probe is stored. A torrent probed at the current version is never queued.
+/// after every never-tried torrent; a failed re-probe is retried, not taken as probed, and the row
+/// leaves the queue once a current probe is stored. A torrent probed at the current version is
+/// never queued.
 #[tokio::test]
 async fn old_probe_versions_are_probed_again_after_never_tried() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let now = magnetar_core::now();
-    let (fresh, old, current, retry) = (ih(0x11), ih(0x12), ih(0x13), ih(0x14));
-    for (h, t) in [
-        (&fresh, "Fresh.Film"),
-        (&old, "Old.Probe.Film"),
-        (&current, "Current.Film"),
-        (&retry, "Retry.Film"),
-    ] {
-        dht_row(s, h, t, "video", &[("f.mkv", 10)]).await;
-        seeders(s, h, Some(4)).await;
-    }
-    probed_v(s, &old, 1).await;
-    probed(s, &current).await;
-    assert_eq!(bf::fill_pass(s.pool()).await.unwrap(), 3);
-    assert!(
-        queue_row(s, &current).await.is_none(),
-        "current version is not queued"
-    );
-    let (rank, due, ..) = queue_row(s, &old).await.unwrap();
-    assert_eq!((rank, due), (bf::REPROBE_RANK, Some(bf::REPROBE_RANK)));
-    assert!(queue_row(s, &fresh).await.unwrap().1.unwrap() < 0);
-    // retry: tried once already, due again now (a unix time).
-    sqlx::query("UPDATE probe_backfill SET attempts = 1, due_at = $2 WHERE infohash = $1")
-        .bind(&retry)
-        .bind(now - 10)
-        .execute(s.pool())
-        .await
-        .unwrap();
-    // Order: never tried, then the re-probe, then the retry.
-    let l = bf::lease(s.pool(), "w1", now, 3, 900).await.unwrap();
-    assert_eq!(l.items, vec![fresh.clone(), old.clone(), retry.clone()]);
+    let pool = db.pool();
+    const FILES: &[(&str, u64)] = &[("f.mkv", 10)];
+    let probe = |n, v| {
+        let mut r = report(vec![mkv_file(0, 10)]);
+        r.v = v;
+        probe_of(n, FILES, r)
+    };
+    let (fresh, old, current) = (hash(0x11), hash(0x12), hash(0x13));
+    let fresh_id = dht_torrent(pool, 0x11, "Fresh.Film", FILES).await;
+    dht_torrent(pool, 0x12, "Old.Probe.Film", FILES).await;
+    dht_torrent(pool, 0x13, "Current.Film", FILES).await;
+    checked(pool, fresh_id, 4).await;
+    assert!(store(pool, probe(0x12, 1)).await);
+    assert!(store(pool, probe(0x13, PROBE_VERSION)).await);
+    fill_pass(pool).await;
+    assert!(queue_row(pool, &current.to_string()).await.is_none());
+
+    // Never tried, then the re-probe.
+    let l = lease(pool, "w1", 2, TTL).await.unwrap();
+    assert_eq!(l.items, [fresh, old]);
     assert_eq!(l.probed, 0, "the old probe does not end the lease");
     // A dict without a new probe: the old probe does not count, the row is retried.
-    let r = bf::record(s.pool(), "w1", &[(old.clone(), Answer::Dict)], now)
+    let r = finish(pool, "w1", &[], &[(old, Answer::Dict)])
         .await
         .unwrap();
-    assert_eq!(r.probed, 0);
-    let (_, due, attempts, outcome, _) = queue_row(s, &old).await.unwrap();
-    assert_eq!(attempts, 1);
-    assert!(due.unwrap() > now);
-    assert_eq!(outcome.as_deref(), Some(bf::outcome::NO_PROBE));
+    assert_eq!(r.queue.probed, 0);
+    assert_retry(pool, &old.to_string(), 1, outcome::NO_PROBE).await;
     // The current probe arrives (stored from a new find): the row leaves the queue.
-    probed(s, &old).await;
-    assert_eq!(
-        bf::forget_probed(s.pool(), std::slice::from_ref(&old))
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(queue_row(s, &old).await.is_none());
+    assert!(store(pool, probe(0x12, PROBE_VERSION)).await);
+    assert!(queue_row(pool, &old.to_string()).await.is_none());
 }
 
-/// The queue: who is in it, in which order, what a lease closes, exclusivity and release.
-#[tokio::test]
-async fn queue_fills_in_value_order_and_leases_exclusively() {
-    let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let now = magnetar_core::now();
-    let (a, b, c, d, e, f, g, dead, newer) = (
-        ih(0xa1),
-        ih(0xb1),
-        ih(0xc1),
-        ih(0xd1),
-        ih(0xe1),
-        ih(0xf1),
-        ih(0x91),
-        ih(0x81),
-        ih(0x71),
-    );
-    // a: Nostr only, 50 seeders; b: DHT, 3 seeders; newer: DHT, 3 seeders, born later;
-    // c: DHT, never checked; dead: Nostr, 0 seeders.
-    nostr(
-        s,
-        1,
-        &a,
-        "Some.Film.2020.1080p",
-        NOW - 5000,
-        &[("f.mkv", 10)],
-    )
-    .await;
-    seeders(s, &a, Some(50)).await;
-    dht_row(s, &b, "Dht.Show.S01", "video", &[("e1.mkv", 10)]).await;
-    seeders(s, &b, Some(3)).await;
-    dht_row(s, &newer, "Dht.Show.S02", "video", &[("e1.mkv", 10)]).await;
-    sqlx::query("UPDATE liveness_schedule SET born = born + 100 WHERE infohash = $1")
-        .bind(&newer)
-        .execute(s.pool())
-        .await
-        .unwrap();
-    seeders(s, &newer, Some(2)).await;
-    dht_row(s, &c, "Dht.Album.2019", "audio", &[("01.flac", 10)]).await;
-    nostr(s, 2, &dead, "Dead.Film.1999", NOW - 9000, &[]).await;
-    seeders(s, &dead, Some(0)).await;
-    // D119: d: Nostr, adult by its name only; e: DHT, category porn. Both known dead (the
-    // last tier), queued and leased like any other.
-    nostr(s, 3, &d, "Studio.XXX.Scene.2024", NOW - 100, &[]).await;
-    seeders(s, &d, Some(0)).await;
-    dht_row(s, &e, "Something", "porn", &[("x.mp4", 10)]).await;
-    seeders(s, &e, Some(0)).await;
-    // f: blocked; g: already probed. Never queued.
-    nostr(s, 4, &f, "Blocked.Film", NOW, &[]).await;
-    sqlx::query(
-        "INSERT INTO blocked_infohashes (infohash, blocked_at, rule_version, origin)
-         VALUES ($1, $2, 1, 'nostr')",
-    )
-    .bind(&f)
-    .bind(NOW)
-    .execute(s.pool())
-    .await
-    .unwrap();
-    dht_row(s, &g, "Probed.Film", "video", &[("p.mkv", 10)]).await;
-    probed(s, &g).await;
-
-    let n = bf::fill_pass(s.pool()).await.unwrap();
-    assert_eq!(n, 7, "a, b, newer, c, dead, d, e");
-    for h in [&f, &g] {
-        assert!(queue_row(s, h).await.is_none(), "{h} not queued");
-    }
-    // The SQL rank is the documented one.
-    let born = |h: &str| {
-        let h = h.to_string();
-        async move {
-            sqlx::query_scalar::<_, i64>("SELECT born FROM liveness_schedule WHERE infohash = $1")
-                .bind(h)
-                .fetch_one(s.pool())
-                .await
-                .unwrap()
-        }
-    };
-    for (h, peers) in [(&a, Some(50)), (&b, Some(3)), (&c, None), (&dead, Some(0))] {
-        let (rank, due, ..) = queue_row(s, h).await.unwrap();
-        assert_eq!(rank, bf::rank(peers, born(h).await), "{h}");
-        assert_eq!(due, Some(rank));
-    }
-    // Filling again changes nothing.
-    assert_eq!(bf::fill_pass(s.pool()).await.unwrap(), 0);
-
-    // Value order: 50 seeders, then the 2–3 tier (newest first), never checked, dead.
-    let l = bf::lease(s.pool(), "w1", now, 4, 900).await.unwrap();
-    assert_eq!(
-        l.items,
-        vec![a.clone(), newer.clone(), b.clone(), c.clone()]
-    );
-    let l2 = bf::lease(s.pool(), "w2", now, 10, 900).await.unwrap();
-    let mut got = l2.items.clone();
-    got.sort();
-    let mut want = vec![dead.clone(), d.clone(), e.clone()];
-    want.sort();
-    assert_eq!(
-        got, want,
-        "never a hash leased to w1; the adult rows are leased"
-    );
-    assert_eq!(l2.closed, 0, "nothing closed");
-    for h in [&d, &e] {
-        let (_, _, _, out, w) = queue_row(s, h).await.unwrap();
-        assert_eq!((out, w.as_deref()), (None, Some("w2")), "{h}");
-    }
-    assert!(
-        bf::lease(s.pool(), "w2", now, 10, 900)
-            .await
-            .unwrap()
-            .items
-            .is_empty()
-    );
-
-    // Holds: only the worker it was leased to.
-    let raw = |h: &str| -> [u8; 20] { parse_hash(h).unwrap() };
-    let held = bf::held(s.pool(), "w1", &[raw(&a), raw(&dead)])
-        .await
-        .unwrap();
-    assert!(held.contains(&raw(&a)) && !held.contains(&raw(&dead)));
-    // A release puts a never-tried hash back in its first place; another worker takes it.
-    assert_eq!(
-        bf::release(s.pool(), "w2", std::slice::from_ref(&c), now)
-            .await
-            .unwrap(),
-        0,
-        "not w2's"
-    );
-    assert_eq!(
-        bf::release(s.pool(), "w1", std::slice::from_ref(&c), now)
-            .await
-            .unwrap(),
-        1
-    );
-    let (rank, due, ..) = queue_row(s, &c).await.unwrap();
-    assert_eq!(due, Some(rank));
-    assert_eq!(
-        bf::lease(s.pool(), "w2", now, 10, 900).await.unwrap().items,
-        vec![c.clone()]
-    );
-    // Expired leases come back for anyone.
-    let later = bf::lease(s.pool(), "w2", now + 901, 10, 900).await.unwrap();
-    assert_eq!(later.items.len(), 7, "{later:?}");
-
-    // A probe stored meanwhile (a new find's probe): the row is deleted at the next lease.
-    let p = ih(0x61);
-    dht_row(s, &p, "Late.Probe", "video", &[("l.mkv", 10)]).await;
-    bf::fill_pass(s.pool()).await.unwrap();
-    probed(s, &p).await;
-    let l = bf::lease(s.pool(), "w1", now + 2000, 10, 900)
-        .await
-        .unwrap();
-    assert!(!l.items.contains(&p));
-    assert!(queue_row(s, &p).await.is_none());
-
-    // Retries: backoff after each attempt, closed after the last one; answered once.
-    let r = bf::record(
-        s.pool(),
-        "w2",
-        &[(dead.clone(), Answer::Retry("no_peers".into()))],
-        now,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        (r.retried, r.closed),
-        (0, 0),
-        "dead is leased to w1 now, not w2"
-    );
-    let mut t = now + 3000;
-    for attempt in 1..=bf::MAX_ATTEMPTS {
-        let l = bf::lease(s.pool(), "w1", t, 10, 900).await.unwrap();
-        assert!(l.items.contains(&dead), "attempt {attempt}: {l:?}");
-        let ans = vec![(dead.clone(), Answer::Retry("no_peers".into()))];
-        let r = bf::record(s.pool(), "w1", &ans, t).await.unwrap();
-        let (_, due, n, out, w) = queue_row(s, &dead).await.unwrap();
-        assert_eq!((n, out.as_deref(), w), (attempt, Some("no_peers"), None));
-        if attempt < bf::MAX_ATTEMPTS {
-            assert_eq!(r.retried, 1);
-            assert_eq!(
-                due,
-                Some(t + bf::BACKOFF_SECS[(attempt as usize - 1).min(2)])
-            );
-            assert_eq!(
-                bf::record(s.pool(), "w1", &ans, t).await.unwrap().retried,
-                0,
-                "once"
-            );
-            t = due.unwrap();
-        } else {
-            assert_eq!((r.closed, due), (1, None), "closed after the last attempt");
-        }
-    }
-    let st = bf::stats(s.pool(), t).await.unwrap();
-    assert!(
-        st.closed.iter().any(|(o, n)| o == "no_peers" && *n == 1),
-        "{st:?}"
-    );
-    assert!(!st.closed.iter().any(|(o, _)| o == "adult"), "{st:?}");
-    assert_eq!(st.probed, 2);
-}
-
-/// `probe/lease` and the hold rule on `dht/results`: a Nostr-only torrent gets its DHT row and
-/// probe, an existing DHT row keeps its data and gets the probe, a dead hash is retried later;
-/// another worker's upload for the same hashes is ignored, and so is a second answer.
+/// `probe/lease` and the hold rule on `dht/results`: a listed torrent gets its dict and probe, a
+/// stored dict is kept and gets the probe, a dead hash is retried later; another worker's upload
+/// for the same hashes is ignored, and so is a second answer.
 #[tokio::test]
 async fn leased_hashes_are_held_stored_probed_and_closed() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (base, _) = spawn(s, 900).await;
-    let c1 = Client::new(&base, W1).unwrap();
-    let c2 = Client::new(&base, W2).unwrap();
+    let pool = db.pool();
+    let (base, _) = spawn_filling(&db.store).await;
+    let (c1, c2) = (client(&base, W1), client(&base, W2));
+    const SIZE: u64 = INFO_SIZE;
 
-    // n: Nostr only; x: a DHT row stored long ago (its title differs from the dict's name);
-    // dead: Nostr only, nobody seeds it.
+    // n: listed only; x: a dict stored long ago under another title; dead: listed only.
     let n_raw = info("Backfill.Nostr.Film.2021.1080p", "0");
     let n = hex::encode(sha1(&n_raw));
-    nostr(
-        s,
-        11,
-        &n,
-        "Backfill Nostr Film (2021)",
-        NOW,
-        &[("Backfill.Nostr.Film.2021.1080p.mkv", 1_500_000_000)],
-    )
-    .await;
+    let n_files = [("Backfill.Nostr.Film.2021.1080p.mkv", SIZE)];
+    listed(pool, 11, &n, "Backfill Nostr Film (2021)", &n_files).await;
     let x_raw = info("Backfill.Dht.Film.2022.2160p", "0");
     let x = hex::encode(sha1(&x_raw));
-    dht_row(
-        s,
-        &x,
-        "Stored.Title.Kept",
-        "video",
-        &[("Backfill.Dht.Film.2022.2160p.mkv", 1_500_000_000)],
-    )
-    .await;
+    let x_files = [("Backfill.Dht.Film.2022.2160p.mkv", SIZE)];
+    dict_of(pool, sha1(&x_raw), "Stored.Title.Kept", &x_files).await;
     let dead = ih(0xdead);
-    nostr(s, 12, &dead, "Nobody.Seeds.This", NOW, &[]).await;
+    listed(pool, 12, &dead, "Nobody.Seeds.This", &[]).await;
 
-    // The first lease starts the fill in the background: lease until it is done.
-    let mut got: Vec<String> = Vec::new();
-    for _ in 0..100 {
-        let l: ProbeLease = c1
-            .post(PROBE_LEASE, &LeaseRequest { max: 10 })
-            .await
-            .unwrap();
-        got.extend(l.infohashes);
-        if got.len() >= 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    got.sort();
     let mut want = vec![n.clone(), x.clone(), dead.clone()];
     want.sort();
-    assert_eq!(got, want);
-    let none: ProbeLease = c2
-        .post(PROBE_LEASE, &LeaseRequest { max: 10 })
-        .await
-        .unwrap();
+    assert_eq!(lease_over_http(&c1, 3).await, want);
+    let ask = LeaseRequest {
+        max: 10,
+        ..Default::default()
+    };
+    let none: ProbeLease = c2.post(PROBE_LEASE, &ask).await.unwrap();
     assert!(none.infohashes.is_empty(), "all leased to w1");
 
-    let probe = |raw: &[u8]| with_probe(sha1(raw), raw, report(vec![mkv_file(0, 1_500_000_000)]));
+    let probe = |raw: &[u8]| with_probe(sha1(raw), raw, report(vec![mkv_file(0, SIZE)]));
     // w2 holds none of them: everything is ignored.
     let a = upload(&c2, vec![probe(&n_raw)]).await;
     assert_eq!((a.ignored, a.stored, a.probe_stored), (1, 0, 0));
 
     let a = upload(
         &c1,
-        vec![
-            probe(&n_raw),
-            probe(&x_raw),
-            DhtResult {
-                sighted: dead.clone(),
-                via: "get_peers".into(),
-                peers_seen: 0,
-                outcome: DhtOutcome::Failed {
-                    code: "no_peers".into(),
-                },
-                probe: None,
-            },
-        ],
+        vec![probe(&n_raw), probe(&x_raw), failure(&dead, "no_peers")],
     )
     .await;
     assert_eq!(
@@ -487,92 +320,55 @@ async fn leased_hashes_are_held_stored_probed_and_closed() {
         (0, 1, 1, 2, 1, 0),
         "{a:?}"
     );
-    // The Nostr-only torrent has its DHT row now (origin both), supplied by w1.
-    let (title, by): (String, Option<String>) =
-        sqlx::query_as("SELECT title, supplied_by FROM dht_torrents WHERE infohash = $1")
-            .bind(&n)
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!(
-        (title.as_str(), by.as_deref()),
-        ("Backfill.Nostr.Film.2021.1080p", Some("w1"))
-    );
-    // The stored row is not rewritten.
-    let (title, by): (String, Option<String>) =
-        sqlx::query_as("SELECT title, supplied_by FROM dht_torrents WHERE infohash = $1")
-            .bind(&x)
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-    assert_eq!((title.as_str(), by), ("Stored.Title.Kept", None));
+    // The listed torrent has its dict now, supplied by w1; the stored one is not rewritten.
+    for (h, want) in [
+        (&n, ("Backfill.Nostr.Film.2021.1080p", Some("w1"))),
+        (&x, ("Stored.Title.Kept", None)),
+    ] {
+        let (title, by): (String, Option<String>) =
+            sqlx::query_as("SELECT title, supplied_by FROM torrents WHERE infohash = $1")
+                .bind(h.parse::<InfoHash>().unwrap())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!((title.as_str(), by.as_deref()), want);
+    }
     // Both probed and shown; their queue rows are gone.
     for h in [&n, &x] {
-        assert_eq!(
-            count(s, "SELECT count(*) FROM probe_attrs WHERE infohash = $1", h).await,
-            1,
-            "{h}"
-        );
-        assert!(queue_row(s, h).await.is_none());
+        assert_eq!(count(pool, PROBE_ROWS, parse(h)).await, 1, "{h}");
+        assert!(queue_row(pool, h).await.is_none());
     }
     let d = detail(&base, &n).await;
     assert_eq!(d["probe"]["files"][0]["label"], "video.mkv", "{d}");
     assert_eq!(d["probe"]["files"][0]["index"], 0);
     // The dead hash waits for a retry; a second answer for it is ignored (lease consumed).
-    let (_, due, attempts, out, w) = queue_row(s, &dead).await.unwrap();
-    assert_eq!((attempts, out.as_deref(), w), (1, Some("no_peers"), None));
-    assert!(due.unwrap() > magnetar_core::now() + bf::BACKOFF_SECS[0] - 60);
-    let again = DhtResult {
-        sighted: dead.clone(),
-        via: "get_peers".into(),
-        peers_seen: 0,
-        outcome: DhtOutcome::Failed {
-            code: "no_peers".into(),
-        },
-        probe: None,
-    };
-    assert_eq!(upload(&c1, vec![again]).await.ignored, 1);
-    // A backfill status never reaches dht_seen.
+    assert_retry(pool, &dead, 1, "no_peers").await;
     assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM dht_seen WHERE encode(infohash, 'hex') = $1",
-            &dead
-        )
-        .await,
-        0
+        upload(&c1, vec![failure(&dead, "no_peers")]).await.ignored,
+        1
     );
+    // A backfill status never reaches dht_seen.
+    let seen_dead = "SELECT count(*) FROM dht_seen WHERE infohash = $1";
+    assert_eq!(count(pool, seen_dead, parse(&dead)).await, 0);
 
     // Nothing else is due.
-    let l: ProbeLease = c1
-        .post(PROBE_LEASE, &LeaseRequest { max: 10 })
-        .await
-        .unwrap();
+    let l: ProbeLease = c1.post(PROBE_LEASE, &ask).await.unwrap();
     assert!(l.infohashes.is_empty(), "nothing due: {l:?}");
 
     // Progress in /api/v1/stats.
-    let st: J = http()
-        .get(format!("{base}/api/v1/stats"))
-        .bearer_auth(TOKEN)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let st = stats(&base).await;
     let pb = &st["probe_backfill"];
     assert_eq!(pb["retrying"], 1, "{pb}");
     assert_eq!(pb["remaining"], 1);
     assert_eq!(pb["probed"], 2);
-    let w1 = st["workers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["name"] == "w1")
-        .unwrap();
+    let w1 = worker_stats(&st, "w1");
     assert_eq!(w1["backfill_leased_total"], 3, "{w1}");
     assert_eq!(w1["backfill_probed_total"], 2);
     assert_eq!(w1["backfill_unprobed_total"], 1);
+}
+
+fn parse(h: &str) -> [u8; 20] {
+    h.parse::<InfoHash>().unwrap().0
 }
 
 /// D119 (user decisions of 2026-11-03): adult torrents (category `porn`, or the adult signal on
@@ -581,80 +377,59 @@ async fn leased_hashes_are_held_stored_probed_and_closed() {
 #[tokio::test]
 async fn adult_and_private_leases_are_probed_stored_and_shown() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (base, _) = spawn(s, 900).await;
-    let c1 = Client::new(&base, W1).unwrap();
-    const SIZE: u64 = 1_500_000_000;
+    let pool = db.pool();
+    let (base, _) = spawn_filling(&db.store).await;
+    let c1 = client(&base, W1);
+    const SIZE: u64 = INFO_SIZE;
 
-    // porn: a DHT row, category porn; xxx: a DHT row whose name carries the adult signal.
+    // porn: a dict, category porn; xxx: a dict whose name carries the adult signal.
     let porn_raw = info("Backfill.Porn.2024.1080p", "0");
     let porn = hex::encode(sha1(&porn_raw));
-    dht_row(
-        s,
-        &porn,
-        "Plain.Scene.2024",
-        "porn",
-        &[("Backfill.Porn.2024.1080p.mkv", SIZE)],
-    )
-    .await;
+    let porn_files = [("Backfill.Porn.2024.1080p.mkv", SIZE)];
+    dict_of(pool, sha1(&porn_raw), "Plain.Scene.2024", &porn_files).await;
+    sqlx::query("UPDATE torrents SET category = 'porn' WHERE infohash = $1")
+        .bind(InfoHash(sha1(&porn_raw)))
+        .execute(pool)
+        .await
+        .unwrap();
     let xxx_raw = info("Studio.XXX.Backfill.2024.1080p", "0");
     let xxx = hex::encode(sha1(&xxx_raw));
-    dht_row(
-        s,
-        &xxx,
+    let xxx_files = [("Studio.XXX.Backfill.2024.1080p.mkv", SIZE)];
+    dict_of(
+        pool,
+        sha1(&xxx_raw),
         "Studio.XXX.Backfill.2024.1080p",
-        "video",
-        &[("Studio.XXX.Backfill.2024.1080p.mkv", SIZE)],
+        &xxx_files,
     )
     .await;
-    // private: Nostr only, its info dict has `private = 1` ("private" sorts last).
+    // private: listed only, its info dict has `private = 1` ("private" sorts last).
     let mut private_raw = info("Backfill.Private.2024.1080p", "0");
     assert_eq!(private_raw.pop(), Some(b'e'));
     private_raw.extend_from_slice(b"7:privatei1ee");
     let private = hex::encode(sha1(&private_raw));
-    nostr(
-        s,
-        41,
-        &private,
-        "Backfill Private 2024",
-        NOW,
-        &[("Backfill.Private.2024.1080p.mkv", SIZE)],
-    )
-    .await;
-    // legacy: Nostr only, answered `private` by a worker older than D119.
+    let private_files = [("Backfill.Private.2024.1080p.mkv", SIZE)];
+    listed(pool, 41, &private, "Backfill Private 2024", &private_files).await;
+    // legacy: listed only, answered `private` by a worker older than D119.
     let legacy = ih(0x1e6a);
-    nostr(s, 43, &legacy, "Backfill Legacy 2024", NOW, &[]).await;
-    // blocked: a Nostr row whose hash is on the hard blocklist.
+    listed(pool, 43, &legacy, "Backfill Legacy 2024", &[]).await;
+    // blocked: a listed torrent whose hash is on the hard blocklist.
     let blocked = ih(0xb10c);
-    nostr(s, 42, &blocked, "Backfill Blocked", NOW, &[]).await;
-    sqlx::query(
-        "INSERT INTO blocked_infohashes (infohash, blocked_at, rule_version, origin)
-         VALUES ($1, $2, 1, 'nostr')",
-    )
-    .bind(&blocked)
-    .bind(NOW)
-    .execute(s.pool())
-    .await
-    .unwrap();
+    listed(pool, 42, &blocked, "Backfill Blocked", &[]).await;
+    block_hash(pool, &blocked).await;
 
-    let mut got: Vec<String> = Vec::new();
-    for _ in 0..100 {
-        let l: ProbeLease = c1
-            .post(PROBE_LEASE, &LeaseRequest { max: 10 })
-            .await
-            .unwrap();
-        got.extend(l.infohashes);
-        if got.len() >= 4 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    got.sort();
-    let mut want = vec![porn.clone(), xxx.clone(), private.clone(), legacy.clone()];
-    want.sort();
-    assert_eq!(got, want, "adult and private leased");
+    let want = sorted(vec![
+        porn.clone(),
+        xxx.clone(),
+        private.clone(),
+        legacy.clone(),
+    ]);
+    assert_eq!(
+        lease_over_http(&c1, 4).await,
+        want,
+        "adult and private leased"
+    );
     assert!(
-        queue_row(s, &blocked).await.is_none(),
+        queue_row(pool, &blocked).await.is_none(),
         "blocked never queued"
     );
 
@@ -667,13 +442,7 @@ async fn adult_and_private_leases_are_probed_stored_and_shown() {
             probe(&xxx_raw),
             probe(&private_raw),
             probe(&blocked_raw),
-            DhtResult {
-                sighted: legacy.clone(),
-                via: "get_peers".into(),
-                peers_seen: 1,
-                outcome: DhtOutcome::Private,
-                probe: None,
-            },
+            status(&legacy, DhtOutcome::Private),
         ],
     )
     .await;
@@ -689,17 +458,11 @@ async fn adult_and_private_leases_are_probed_stored_and_shown() {
         "{a:?}"
     );
     // An old worker's `private` answer is retried later (an updated worker probes it).
-    let (_, due, attempts, out, w) = queue_row(s, &legacy).await.unwrap();
-    assert_eq!((attempts, out.as_deref(), w), (1, Some("private"), None));
-    assert!(due.is_some(), "retried, not closed");
+    assert_retry(pool, &legacy, 1, "private").await;
     for h in [&porn, &xxx, &private] {
-        assert_eq!(
-            count(s, "SELECT count(*) FROM probe_attrs WHERE infohash = $1", h).await,
-            1,
-            "{h}"
-        );
+        assert_eq!(count(pool, PROBE_ROWS, parse(h)).await, 1, "{h}");
         assert!(
-            queue_row(s, h).await.is_none(),
+            queue_row(pool, h).await.is_none(),
             "{h}: lease closed as probed"
         );
         let d = detail(&base, h).await;
@@ -707,262 +470,117 @@ async fn adult_and_private_leases_are_probed_stored_and_shown() {
         assert_eq!(d["probe"]["files"][0]["index"], 0, "{h}: {d}");
     }
     assert_eq!(detail(&base, &porn).await["summary"]["category"], "porn");
-    // The private torrent's dict is stored as its DHT row.
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM dht_torrents WHERE infohash = $1",
-            &private
-        )
-        .await,
-        1
-    );
+    assert_eq!(count(pool, DICT_ROWS, parse(&private)).await, 1);
     // Nothing for the blocked hash, nor for the hash of the dict sent in its place.
-    for h in [&blocked, &hex::encode(sha1(&blocked_raw))] {
-        assert_eq!(
-            count(s, "SELECT count(*) FROM probe_attrs WHERE infohash = $1", h).await,
-            0
-        );
-        assert_eq!(
-            count(
-                s,
-                "SELECT count(*) FROM dht_torrents WHERE infohash = $1",
-                h
-            )
-            .await,
-            0
-        );
+    for h in [parse(&blocked), sha1(&blocked_raw)] {
+        assert_eq!(count(pool, PROBE_ROWS, h).await, 0);
+        assert_eq!(count(pool, DICT_ROWS, h).await, 0);
     }
 }
 
-/// D119: migration 20261107000000 reopens rows closed as `adult` or `private` the way a fresh
-/// row is queued (due_at = rank, no attempts, no outcome, no lease); other closed rows stay
-/// closed; the reopened rows are leased, a blocked hash is not.
-#[tokio::test]
-async fn migration_reopens_adult_and_private_rows() {
-    let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let now = magnetar_core::now();
-    let (adult, private, blocked, dead) = (ih(0xa7), ih(0xa8), ih(0xa9), ih(0xaa));
-    nostr(s, 51, &adult, "Studio.XXX.Closed.2024", NOW, &[]).await;
-    dht_row(
-        s,
-        &private,
-        "Private.Closed.2024",
-        "video",
-        &[("p.mkv", 10)],
-    )
-    .await;
-    nostr(s, 52, &blocked, "Blocked.Closed.2024", NOW, &[]).await;
-    sqlx::query(
-        "INSERT INTO blocked_infohashes (infohash, blocked_at, rule_version, origin)
-         VALUES ($1, $2, 1, 'nostr')",
-    )
-    .bind(&blocked)
-    .bind(NOW)
-    .execute(s.pool())
-    .await
-    .unwrap();
-    nostr(s, 53, &dead, "Dead.Closed.2024", NOW, &[]).await;
-    for (h, rank, attempts, out) in [
-        (&adult, -11i64, 1i16, "adult"),
-        (&private, -12, 2, "private"),
-        (&blocked, -13, 0, "blocked"),
-        (&dead, -14, 4, "no_peers"),
-    ] {
-        sqlx::query(
-            "INSERT INTO probe_backfill (infohash, rank, due_at, attempts, last_outcome, worker,
-                 leased_at, expires_at)
-             VALUES ($1, $2, NULL, $3, $4, NULL, $5, $5)",
-        )
-        .bind(h)
-        .bind(rank)
-        .bind(attempts)
-        .bind(out)
-        .bind(now - 100)
-        .execute(s.pool())
-        .await
-        .unwrap();
-    }
-    let m = magnetar_server::store::MIGRATOR
-        .iter()
-        .find(|m| m.version == 20261107000000)
-        .expect("the D119 migration");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(m.sql.as_str().to_string()))
-        .execute(s.pool())
-        .await
-        .unwrap();
-    for (h, rank) in [(&adult, -11i64), (&private, -12)] {
-        let (_, due, attempts, out, w) = queue_row(s, h).await.unwrap();
-        assert_eq!((due, attempts, out, w), (Some(rank), 0, None, None), "{h}");
-        let lease: (Option<i64>, Option<i64>) =
-            sqlx::query_as("SELECT leased_at, expires_at FROM probe_backfill WHERE infohash = $1")
-                .bind(h)
-                .fetch_one(s.pool())
-                .await
-                .unwrap();
-        assert_eq!(lease, (None, None), "{h}");
-    }
-    for (h, out) in [(&blocked, "blocked"), (&dead, "no_peers")] {
-        let (_, due, _, o, _) = queue_row(s, h).await.unwrap();
-        assert_eq!((due, o.as_deref()), (None, Some(out)), "{h} stays closed");
-    }
-    let l = bf::lease(s.pool(), "w1", now, 10, 900).await.unwrap();
-    assert_eq!(
-        l.items,
-        vec![private.clone(), adult.clone()],
-        "due order: {l:?}"
-    );
-    assert_eq!(l.closed, 0);
-}
-
-/// Review of D118: a backfill DHT row must not bring back a torrent no default search shows
-/// (blocked publisher, below the trust threshold), must keep the torrent's Nostr age (no new
-/// hit for `since` or the saved-search poll), and is not a DHT discovery (stats series, the
-/// worker's `stored_total`).
+/// Review of D118: a backfill dict must not bring back a torrent no default search shows (blocked
+/// publisher, below the trust threshold), must keep the torrent's Nostr age (no new hit for `since`
+/// or the saved-search poll), and is not a DHT discovery (its own counter, not the worker's
+/// `stored_total`).
 #[tokio::test]
 async fn backfill_keeps_moderation_age_and_discovery_counts() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (base, _) = spawn(s, 900).await;
-    let c1 = Client::new(&base, W1).unwrap();
+    let pool = db.pool();
+    let (base, _) = spawn_filling(&db.store).await;
+    let c1 = client(&base, W1);
     let old = NOW - 10_000_000;
+    const SIZE: u64 = INFO_SIZE;
 
     // ok: shown (trust 50); late: shown at lease time, its publisher blocked before the upload;
     // spam: blocked publisher; low: below the threshold; trusted: low trust, trusted publisher.
     let ok_raw = info("Review.Okfilm.2020.1080p", "0");
     let ok = hex::encode(sha1(&ok_raw));
-    nostr_from(
-        s,
-        21,
-        21,
-        50,
-        &ok,
-        "Review Okfilm",
-        old,
-        &[("Review.Okfilm.2020.1080p.mkv", 1_500_000_000)],
-    )
-    .await;
+    let ok_files = [("Review.Okfilm.2020.1080p.mkv", SIZE)];
+    listed_from(pool, 21, 21, 50, &ok, "Review Okfilm", old, &ok_files).await;
     let late_raw = info("Review.Latefilm.2020.1080p", "0");
     let late = hex::encode(sha1(&late_raw));
-    nostr_from(
-        s,
-        22,
-        22,
-        50,
-        &late,
-        "Review Latefilm",
-        old,
-        &[("Review.Latefilm.2020.1080p.mkv", 1_500_000_000)],
-    )
-    .await;
+    let late_files = [("Review.Latefilm.2020.1080p.mkv", SIZE)];
+    listed_from(pool, 22, 22, 50, &late, "Review Latefilm", old, &late_files).await;
     let spam = ih(0x5a);
-    nostr_from(s, 23, 23, 50, &spam, "Review Spamfilm", old, &[]).await;
-    block_publisher(s, 23).await;
+    listed_from(pool, 23, 23, 50, &spam, "Review Spamfilm", old, &[]).await;
+    block_publisher(pool, 23).await;
     let low = ih(0x5b);
-    nostr_from(s, 24, 24, 5, &low, "Review Lowfilm", old, &[]).await;
+    listed_from(pool, 24, 24, 5, &low, "Review Lowfilm", old, &[]).await;
     let trusted = ih(0x5c);
-    nostr_from(s, 25, 25, 5, &trusted, "Review Trustedfilm", old, &[]).await;
-    sqlx::query(
-        "INSERT INTO local_overrides (pubkey, action, created_at) VALUES ($1, 'trust', $2)",
-    )
-    .bind(hex64(25))
-    .bind(NOW)
-    .execute(s.pool())
-    .await
-    .unwrap();
-
-    // Only shown torrents are queued.
-    bf::fill_pass(s.pool()).await.unwrap();
-    for h in [&spam, &low] {
-        assert!(queue_row(s, h).await.is_none(), "{h} not queued");
-    }
-    for h in [&ok, &late, &trusted] {
-        assert!(queue_row(s, h).await.is_some(), "{h} queued");
-    }
-    // A row queued before its torrent was hidden leaves the queue at lease time.
-    sqlx::query("INSERT INTO probe_backfill (infohash, rank, due_at) VALUES ($1, -5, -5)")
-        .bind(&low)
-        .execute(s.pool())
+    listed_from(pool, 25, 25, 5, &trusted, "Review Trustedfilm", old, &[]).await;
+    sqlx::query("INSERT INTO local_overrides (pubkey, action) VALUES (decode($1, 'hex'), 'trust')")
+        .bind(hex64(25))
+        .execute(pool)
         .await
         .unwrap();
-    let mut got: Vec<String> = Vec::new();
-    for _ in 0..100 {
-        let l: ProbeLease = c1
-            .post(PROBE_LEASE, &LeaseRequest { max: 10 })
-            .await
-            .unwrap();
-        got.extend(l.infohashes);
-        if got.len() >= 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let first_seen = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT extract(epoch FROM first_seen_at)::int8 FROM torrents WHERE infohash = $1",
+        )
+        .bind(InfoHash(sha1(&ok_raw)))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let born = first_seen().await;
+
+    // Only shown torrents are queued.
+    fill_pass(pool).await;
+    for h in [&spam, &low] {
+        assert!(queue_row(pool, h).await.is_none(), "{h} not queued");
     }
-    got.sort();
-    let mut want = vec![ok.clone(), late.clone(), trusted.clone()];
-    want.sort();
-    assert_eq!(got, want);
+    for h in [&ok, &late, &trusted] {
+        assert!(queue_row(pool, h).await.is_some(), "{h} queued");
+    }
+    // A row queued before its torrent was hidden leaves the queue at lease time.
+    sqlx::query(
+        "INSERT INTO probe_queue (torrent_id, rank)
+         SELECT id, 5 FROM torrents WHERE infohash = $1",
+    )
+    .bind(low.parse::<InfoHash>().unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    let want = sorted(vec![ok.clone(), late.clone(), trusted.clone()]);
+    assert_eq!(lease_over_http(&c1, 3).await, want);
     assert!(
-        queue_row(s, &low).await.is_none(),
+        queue_row(pool, &low).await.is_none(),
         "hidden: dropped from the queue"
     );
 
     // late's publisher is blocked while it is leased: its dict is not stored.
-    block_publisher(s, 22).await;
-    let probe = |raw: &[u8]| with_probe(sha1(raw), raw, report(vec![mkv_file(0, 1_500_000_000)]));
+    block_publisher(pool, 22).await;
+    deltas(pool).await;
+    let probe = |raw: &[u8]| with_probe(sha1(raw), raw, report(vec![mkv_file(0, SIZE)]));
     let a = upload(&c1, vec![probe(&ok_raw), probe(&late_raw)]).await;
     assert_eq!(
         (a.stored, a.backfill_stored, a.probe_stored, a.applied),
         (0, 1, 1, 1),
         "{a:?}"
     );
-    assert_eq!(
-        count(
-            s,
-            "SELECT count(*) FROM dht_torrents WHERE infohash = $1",
-            &late
-        )
-        .await,
-        0
-    );
+    assert_eq!(count(pool, DICT_ROWS, parse(&late)).await, 0);
     assert!(
-        queue_row(s, &late).await.is_none(),
+        queue_row(pool, &late).await.is_none(),
         "dropped, queued again once shown"
     );
+    // Not a discovery: its own counter, not dht_torrents_added / dht_stored_*.
+    let d = deltas(pool).await;
+    assert_eq!(d.get("probe_backfill_dht_rows"), Some(&1), "{d:?}");
+    assert_eq!(d.get("dht_torrents_added"), None, "{d:?}");
+    assert_eq!(d.get("dht_stored_get_peers"), None, "{d:?}");
+
+    let _ix = TestIndex::of(&db.store).await;
     for q in ["q=latefilm", "q=spamfilm", "q=lowfilm"] {
         assert!(search(&base, q).await.is_empty(), "{q}");
     }
-
-    // ok keeps its Nostr age: the DHT row's first_seen is the event's, so it is no new hit.
-    let first: i64 = sqlx::query_scalar("SELECT first_seen FROM dht_torrents WHERE infohash = $1")
-        .bind(&ok)
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(first, old);
+    // ok keeps its Nostr age: the dict does not move it, so it is no new hit.
+    assert_eq!(first_seen().await, born);
     assert_eq!(search(&base, "q=okfilm").await.len(), 1);
     let since = format!("q=okfilm&since={}", NOW - 1000);
     assert!(search(&base, &since).await.is_empty(), "not new");
 
-    // Not a discovery: its own series, not dht_torrents_added / dht_stored_*; not stored_total.
-    assert_eq!(series(s, bf::DHT_ROWS_SERIES).await, 1);
-    assert_eq!(series(s, "dht_torrents_added").await, 0);
-    assert_eq!(series(s, "dht_stored_get_peers").await, 0);
-    let st: J = http()
-        .get(format!("{base}/api/v1/stats"))
-        .bearer_auth(TOKEN)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let w1 = st["workers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["name"] == "w1")
-        .unwrap();
+    let st = stats(&base).await;
+    let w1 = worker_stats(&st, "w1");
     assert_eq!(w1["stored_total"], 0, "{w1}");
 }
 
@@ -971,9 +589,9 @@ async fn backfill_keeps_moderation_age_and_discovery_counts() {
 #[tokio::test]
 async fn small_worker_oversize_is_retried_not_closed() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (base, _) = spawn(s, 900).await;
-    let c1 = Client::new(&base, W1).unwrap();
+    let pool = db.pool();
+    let (base, _) = spawn_filling(&db.store).await;
+    let c1 = client(&base, W1);
     let _: HelloResponse = c1
         .post(
             HELLO,
@@ -986,31 +604,11 @@ async fn small_worker_oversize_is_retried_not_closed() {
         .await
         .unwrap();
     let big = ih(0xb16);
-    nostr(s, 31, &big, "Big.Dict.Film", NOW, &[]).await;
-    let mut got: Vec<String> = Vec::new();
-    for _ in 0..100 {
-        let l: ProbeLease = c1
-            .post(PROBE_LEASE, &LeaseRequest { max: 10 })
-            .await
-            .unwrap();
-        got.extend(l.infohashes);
-        if !got.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(got, vec![big.clone()]);
-    let item = DhtResult {
-        sighted: big.clone(),
-        via: "get_peers".into(),
-        peers_seen: 3,
-        outcome: DhtOutcome::Oversize,
-        probe: None,
-    };
-    assert_eq!(upload(&c1, vec![item]).await.applied, 1);
-    let (_, due, attempts, out, w) = queue_row(s, &big).await.unwrap();
-    assert_eq!((attempts, out.as_deref(), w), (1, Some("oversize"), None));
-    assert!(due.is_some(), "retried later, not closed");
+    listed(pool, 31, &big, "Big.Dict.Film", &[]).await;
+    assert_eq!(lease_over_http(&c1, 1).await, [big.as_str()]);
+    let a = upload(&c1, vec![status(&big, DhtOutcome::Oversize)]).await;
+    assert_eq!(a.applied, 1);
+    assert_retry(pool, &big, 1, "oversize").await;
 }
 
 /// D146: a worker the server has no hello for (it kept running through a server restart)
@@ -1018,35 +616,37 @@ async fn small_worker_oversize_is_retried_not_closed() {
 #[tokio::test]
 async fn oversize_without_hello_is_retried_not_closed() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (base, _) = spawn(s, 900).await;
-    let c1 = Client::new(&base, W1).unwrap();
+    let pool = db.pool();
+    let (base, _) = spawn_filling(&db.store).await;
+    let c1 = client(&base, W1);
     let big = ih(0xb17);
-    nostr(s, 32, &big, "Big.Dict.Film.Two", NOW, &[]).await;
-    let mut got: Vec<String> = Vec::new();
-    for _ in 0..100 {
-        let l: ProbeLease = c1
-            .post(PROBE_LEASE, &LeaseRequest { max: 10 })
+    listed(pool, 32, &big, "Big.Dict.Film.Two", &[]).await;
+    assert_eq!(lease_over_http(&c1, 1).await, [big.as_str()]);
+    let a = upload(&c1, vec![status(&big, DhtOutcome::Oversize)]).await;
+    assert_eq!(a.applied, 1);
+    assert_retry(pool, &big, 1, "oversize").await;
+}
+
+/// A worker that dialled nobody for a leased hash reports `not_tried`: the lease is over and no
+/// attempt is counted, however often, so it is never closed.
+#[tokio::test]
+async fn a_lease_not_tried_costs_no_attempt() {
+    let Some(db) = test_db().await else { return };
+    let pool = db.pool();
+    let (base, _) = spawn_filling(&db.store).await;
+    let c1 = client(&base, W1);
+    let h = ih(0xb18);
+    listed(pool, 33, &h, "Waiting.Film", &[]).await;
+    for _ in 0..=MAX_ATTEMPTS {
+        assert_eq!(lease_over_http(&c1, 1).await, [h.as_str()]);
+        let a = upload(&c1, vec![failure(&h, "not_tried")]).await;
+        assert_eq!(a.applied, 1);
+        assert_retry(pool, &h, 0, outcome::NOT_TRIED).await;
+        sqlx::query("UPDATE probe_queue SET due_at = now()")
+            .execute(pool)
             .await
             .unwrap();
-        got.extend(l.infohashes);
-        if !got.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(got, vec![big.clone()]);
-    let item = DhtResult {
-        sighted: big.clone(),
-        via: "get_peers".into(),
-        peers_seen: 3,
-        outcome: DhtOutcome::Oversize,
-        probe: None,
-    };
-    assert_eq!(upload(&c1, vec![item]).await.applied, 1);
-    let (_, due, attempts, out, w) = queue_row(s, &big).await.unwrap();
-    assert_eq!((attempts, out.as_deref(), w), (1, Some("oversize"), None));
-    assert!(due.is_some(), "retried later, not closed");
 }
 
 /// One in-process worker with DHT discovery off and backfill on, on a fake DHT with three
@@ -1056,8 +656,8 @@ async fn oversize_without_hello_is_retried_not_closed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_backfills_without_discovering() {
     let Some(db) = test_db().await else { return };
-    let s = &db.store;
-    let (base, bodies) = spawn(s, 900).await;
+    let pool = db.pool();
+    let (base, bodies) = spawn_filling(&db.store).await;
 
     let mut net = Vec::new();
     let mut boot = Vec::new();
@@ -1114,29 +714,28 @@ async fn worker_backfills_without_discovering() {
         );
     }
     let hex_of = |n: &str| hex::encode(seeders[n].0);
-    nostr(
-        s,
+    let nostr_files = [("Backfill.Nostr.2024.2160p.mkv", 2_000_000)];
+    listed(
+        pool,
         21,
         &hex_of("nostr"),
         "Backfill Nostr 2024",
-        NOW,
-        &[("Backfill.Nostr.2024.2160p.mkv", 2_000_000)],
+        &nostr_files,
     )
     .await;
-    nostr(
-        s,
+    let private_files = [("Backfill.Private.2024.1080p.mkv", 2_000_000)];
+    listed(
+        pool,
         22,
         &hex_of("private"),
         "Backfill Private 2024",
-        NOW,
-        &[("Backfill.Private.2024.1080p.mkv", 2_000_000)],
+        &private_files,
     )
     .await;
-    dht_row(
-        s,
-        &hex_of("dht"),
+    dict_of(
+        pool,
+        seeders["dht"].0,
         "Backfill.Dht.2023.1080p.mkv",
-        "video",
         &[("Backfill.Dht.2023.1080p.mkv", 2_000_000)],
     )
     .await;
@@ -1182,23 +781,17 @@ async fn worker_backfills_without_discovering() {
     let b = dht.backfill.as_ref().expect("backfill stats");
     assert!(b.leased >= 3 && b.probed >= 3, "{rep}");
     for n in ["nostr", "dht", "private"] {
-        assert_eq!(
-            count(
-                s,
-                "SELECT count(*) FROM probe_attrs WHERE infohash = $1",
-                &hex_of(n)
-            )
-            .await,
-            1,
-            "{n}: {rep}"
+        assert_eq!(count(pool, PROBE_ROWS, seeders[n].0).await, 1, "{n}: {rep}");
+        assert!(
+            queue_row(pool, &hex_of(n)).await.is_none(),
+            "{n} lease closed"
         );
-        assert!(queue_row(s, &hex_of(n)).await.is_none(), "{n} lease closed");
         assert!(seeders[n].1.log().requests > 0);
     }
     let by: Option<String> =
-        sqlx::query_scalar("SELECT supplied_by FROM dht_torrents WHERE infohash = $1")
-            .bind(hex_of("nostr"))
-            .fetch_one(s.pool())
+        sqlx::query_scalar("SELECT supplied_by FROM torrents WHERE infohash = $1")
+            .bind(InfoHash(seeders["nostr"].0))
+            .fetch_one(pool)
             .await
             .unwrap();
     assert_eq!(by.as_deref(), Some("w1"));

@@ -23,11 +23,14 @@ releases only. **Long-press** a value to open Search with it (plus the active fi
 (publisher categories) open a text search.
 
 **Activity.** Pick a metric and hours or days; pinch to zoom, drag sideways to pan, tap or
-press for a value. Counters are columns (one per hour or day, UTC buckets), gauges a line. With
-the DHT crawler on, its metrics are offered too (`dht_blocked` is a count only).
+press for a value. Counters are columns (one per hour or day, UTC buckets), gauges a line. The app
+offers the DHT metrics only with the feature `dht`, which the server never lists since D156 (it does not
+crawl the DHT itself): a known limitation until they are derived from worker data (docs/ROADMAP.md).
 
-**Health.** Seed checks are one bar of the latest result of the torrents checked at least once
-(seeded / dead / no answer); *not checked yet* is a separate line, since it is not a result.
+**Health.** Seed checks are one bar of the last answer of the torrents (seeded / dead / never
+answered); *not checked yet* is a separate line, since it is not a result. A torrent whose metadata
+was just fetched counts as seeded before its first check (docs/LIVENESS.md). These totals are
+counted once an hour.
 
 **Detail page.** The swarm card shows the seeders/leechers history (step lines, last 90 days,
 D45) and a button for the swarm graph.
@@ -44,8 +47,9 @@ in.
 **Offline / older servers.** The rebuilt app (D79) has no local index: without a server the
 tab asks for one; offline it shows the last cached answers (health, breakdowns, graphs) with
 their age. A server older than D47 lacks the `stats`/`graphs` features in `/health`: the app
-says so. While the server's search index is still building, breakdowns answer 503 and the app
-shows "The server is building its search index" (and a cached answer, if any).
+says so. While no complete search index exists (the first build, or after damage), breakdowns
+answer 503 and the app shows "The server is building its search index" (and a cached answer, if
+any). A later rebuild runs beside the old index and is not noticed here.
 
 ## Colours and numbers
 
@@ -60,7 +64,14 @@ written next to it. Numbers follow the phone's locale ("1 234 567", "12,3 k" in 
 ## API
 
 All endpoints need the bearer token. Answers are cached on the server (breakdowns 2 min,
-series 1 min, health 30 s, graphs 5 min, the swarm graph 30 s since a seed check changes it).
+series 1 min, health and the totals of `/api/v1/stats` 30 s, graphs 5 min, the swarm graph 30 s since
+a seed check changes it). When several clients ask for the same answer at once, it is computed once
+and the others wait for it (D201).
+
+**How old a number can be.** Every writer appends its counts to a small table, and the server adds
+them up every 30 s (D183): series and route counts lag by that much. The number of torrents is exact.
+The ranking of the publishers is counted at most every 5 minutes, the seed-check totals once an hour,
+the leases a worker holds at most every 30 s.
 
 ### `GET|POST /api/v1/stats/breakdown`
 
@@ -71,9 +82,12 @@ series 1 min, health 30 s, graphs 5 min, the swarm graph 30 s since a seed check
 Fields: `language`, `subtitles`, `resolution`, `source`, `codec`, `hdr`, `audio`, `channels`,
 `category`, `subcategory` (the publisher's `tcat` path), `genre`, `year`, `media_kind`,
 `edition`, `format`, `group`, `file_group`, `file_kind` (D139, below), `origin` (Nostr / DHT,
-D73; a torrent known from both counts under each). `top` default 10, max 50. Timeseries metrics also include the DHT crawler's
+D73; a torrent known from both counts under each). `top` default 10, max 50. Timeseries metrics also include the DHT series
 `dht_torrents_added`, `dht_hashes_seen`, `dht_fetch_ok`, `dht_fetch_fail`, `dht_blocked`
-(D74); `/api/v1/stats/health` carries `dht` (`DhtStats`) when the crawler runs.
+(D74). Since D156 only `dht_torrents_added` is still written, by the statement that stores the
+metadata; the other four were written by the server's own crawler, which is gone, and keep only
+their history. `dht` (`DhtStats`) in `/api/v1/stats/health` and `/api/v1/stats` is always null:
+workers report their DHT counters in `workers[].dht`.
 
 ```json
 {"total": 501522, "computed_at": 1793000000,
@@ -85,8 +99,8 @@ D73; a torrent known from both counts under each). `top` default 10, max 50. Tim
 Each field is counted with every filter of `query` except its own (also for `category` and
 the year range, which are counted in a pass of their own). Multi-valued fields (languages,
 HDR, audio, genres) count a torrent once per value. `other` sums the values after the top
-ones, `missing` counts torrents without any value. 503 `search_index_unavailable` until the
-index is built (D43); the counts come from the index's facet collector, which also counts
+ones, `missing` counts torrents without any value. 503 `search_index_unavailable` while no
+complete index exists (D43); the counts come from the index's facet collector, which also counts
 documents without a value.
 
 #### File kinds (D139, `features` lists `probe_file_kinds`)
@@ -123,32 +137,30 @@ POST /api/v1/stats/breakdown
 
 | Metric | Kind | Source |
 |---|---|---|
-| `torrents_added` | counter | new infohashes, counted by the D43 counter trigger (`torrent_counts_ins`) |
-| `torrents_total` | gauge | derived: the current infohash count minus what was added after each bucket |
-| `torrents_published` | counter, per day | first publication of each infohash (`liveness_schedule.born`), recomputed hourly |
-| `relays_discovered` | counter | statement trigger on `relays` inserts |
-| `crawl_events` | counter | events inserted by crawler passes (`daemons::crawl_pass`) |
-| `liveness_checks` | counter | infohashes checked per seed-check batch |
+| `torrents_added` | counter | new torrents, counted by a trigger on `torrents` |
+| `torrents_total` | gauge | derived: the current number of torrents minus what was added after each bucket |
+| `torrents_published` | counter, per day | torrents by the day of their first listing, recomputed once a day. Torrents known only from the DHT have no such day |
+| `relays_discovered` | counter | trigger on `relays` |
+| `crawl_events` | counter | events stored by the relay crawler |
+| `liveness_checks` | counter | seed checks, of the server and the workers |
 | `db_size` | gauge | `pg_database_size`, sampled every 10 min |
 
 Defaults: `bucket=day`; `since` = 48 h (hours) or 90 days (days), at most 31 days of hours or
 10 years of days. Counter buckets without events are 0; gauge buckets without a sample are
 left out. Buckets are UTC hours/days.
 
-Storage: `stats_series (metric, bucket, value)`, one row per metric and hour (about 6 × 24
-rows a day, kept 800 days; `torrents_published` holds days). On the first start after the
-migration, `torrents_added` is backfilled once from `events.received_at` of each infohash's
-first event (`meta.stats_since` / `stats_backfilled`); `relays_discovered`, `crawl_events`,
-`liveness_checks` and `db_size` start empty (no history to rebuild them from).
+Storage: writers append to `counter_deltas`; the function `counters_fold()` moves the rows into
+`counters` (one total per metric) and `stats_series (metric, bucket_at, value)` (one row per metric and
+hour, kept 800 days; `torrents_published` holds days and is kept for ever). On a new database every
+series starts empty. The import does not copy the old series (docs/SCHEMA.md "Old databases").
 
-Per DHT route (D102): `dht_seen_sample`, `dht_seen_get_peers`, `dht_seen_announce` (new
-`dht_seen` rows) and `dht_stored_sample`, `dht_stored_get_peers`, `dht_stored_announce` (new
-`dht_torrents` rows), counters from statement triggers, from migration `20261103000000` on.
+Per DHT route (D102): `dht_seen_sample`, `dht_seen_get_peers`, `dht_seen_announce` (hashes triaged for
+the first time) and `dht_stored_sample`, `dht_stored_get_peers`, `dht_stored_announce` (torrents
+stored).
 
-`probe_backfill_dht_rows` (D118): `dht_torrents` rows a header-probe backfill added for
-torrents known only from Nostr (the dict re-fetched to probe them). They are not discoveries:
-from migration `20261106000000` on they are counted here and not in `dht_torrents_added` or
-`dht_stored_<via>`, and not in a worker's `stored_total`.
+`probe_backfill_dht_rows` (D118): metadata fetched again to probe a torrent that was known only from
+Nostr. It is no discovery, so it is counted here and not in `dht_torrents_added`,
+`dht_stored_<via>` or a worker's `stored_total`.
 
 ### `GET /api/v1/stats/sources`, `GET /api/v1/stats/map`
 
@@ -158,7 +170,8 @@ Where discoveries come from and the crawl map by country / network: docs/CRAWLMA
 
 `StatsHealth {torrents, liveness: LivenessStats, search_index: SearchIndexStatus, relays:
 {total, enabled, ok_24h, failing, productive}, crawler: CrawlerStatus, media_linked,
-attrs_missing, computed_at}`.
+attrs_missing, computed_at}`. `attrs_missing` is always 0: the release attributes are written with the
+torrent. The field stays for older apps.
 
 ### Graphs: `GET /api/v1/graphs/…`
 
@@ -183,8 +196,8 @@ client turns into "no graph".
 
 ## Performance
 
-Production copy (501 522 infohashes, `scripts/bench-search-db.sh 1` plus the trust and relay
-tables), empty cache, release build, `tests/it/stats_bench.rs` (10 runs, p50 / max):
+Measured in October 2026 **on the old schema**: a copy of a real index (501 522 infohashes, with the
+trust and relay tables), empty cache, release build, `tests/it/stats_bench.rs` (10 runs, p50 / max):
 
 | Endpoint | p50 | max |
 |---|---|---|
@@ -203,8 +216,7 @@ The breakdown runs its category pass (counted without the category filter) besid
 pass. One earlier run, before the two passes ran side by side, had a single 238 ms outlier on
 the text query (p50 11.9 ms); the bench asserts the p50 of every endpoint under 200 ms.
 
-Daemon work: the one-off backfill 1.3 s, `torrents_published` recompute 141–162 ms, gauge
-sample 10 ms. The bench copy has no real `received_at` history, so its backfill is a single bucket.
+None of this was measured again on the new schema (**UNVERIFIED**).
 
 On the phone, the layout (force-directed, O(n²) per step, at most 400 steps) runs on
 `Dispatchers.Default` and publishes positions every 25 steps; drawing is one Canvas pass
@@ -212,6 +224,7 @@ On the phone, the layout (force-directed, O(n²) per step, at most 400 steps) ru
 production web of trust, 107 nodes, laid out and tappable); not measured on a phone.
 
 ```
-MAGNETAR_BENCH_DATABASE_URL=postgres://magnetar:magnetar@127.0.0.1:54329/mag_night_stats \
+# a database of the current schema, with content; never the live one
+MAGNETAR_BENCH_DATABASE_URL=postgres://user:password@127.0.0.1:5432/copy \
   cargo test --release -p magnetar-server --test it stats_bench:: -- --ignored --nocapture
 ```

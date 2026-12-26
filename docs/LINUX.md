@@ -2,7 +2,7 @@
 
 `magnetar-server` is one static binary, so the same file runs on any Linux distribution of its
 architecture: Debian, Ubuntu, Arch, Fedora, Alpine, 64-bit Raspberry Pi OS. It needs a Postgres
-database and nothing else. Postgres 18 is what the tests use; older versions are untested. To run
+database and nothing else: **version 18 or later**, the server refuses an older one. To run
 everything in Docker instead, see [DOCKER.md](DOCKER.md).
 
 | Architecture | Release file |
@@ -18,15 +18,15 @@ everything in Docker instead, see [DOCKER.md](DOCKER.md).
 With git:
 
 ```sh
-git clone --branch v0.3.2-redeploy1 https://github.com/awake-devel/magnetar
+git clone --branch v0.4.0 https://github.com/awake-devel/magnetar
 cd magnetar
-MAGNETAR_VERSION=v0.3.2-redeploy1 sh scripts/install-linux.sh
+MAGNETAR_VERSION=v0.4.0 sh scripts/install-linux.sh
 ```
 
 Without git, download the two scripts into one folder and run the installer there:
 
 ```sh
-tag=v0.3.2-redeploy1
+tag=v0.4.0
 for f in install-linux.sh magnetar-ctl; do
   curl -fsSLO "https://raw.githubusercontent.com/awake-devel/magnetar/$tag/scripts/$f"
 done
@@ -34,23 +34,15 @@ MAGNETAR_VERSION=$tag sh install-linux.sh
 ```
 
 Keep `MAGNETAR_VERSION`: without it the installer asks GitHub for the latest release, and a
-pre-release such as this one is never "latest".
+pre-release is never "latest". If a version of 2026 already runs here, do not install over it: read
+[Changing over](#changing-over-from-a-version-of-2026).
 
 Then:
 
-1. On a home internet line, open `~/.config/magnetar/server.env` and add
-   ([why](#load-on-a-home-router)):
-
-   ```sh
-   MAGNETAR_DOWNLOADS='false'
-   MAGNETAR_LIVENESS_DHT='false'
-   MAGNETAR_LIVENESS_DHT_QPS='1'
-   ```
-
-2. Start the server: `magnetar-ctl up`. If the shell does not find it, `~/.local/bin` is not on
+1. Start the server: `magnetar-ctl up`. If the shell does not find it, `~/.local/bin` is not on
    your `PATH`.
-3. Print the API token for the app and the web UI: `magnetar-ctl token`.
-4. Open `http://127.0.0.1:8787/` on the same machine, or read
+2. Print the API token for the app and the web UI: `magnetar-ctl token`.
+3. Open `http://127.0.0.1:8787/` on the same machine, or read
    [Reaching it from the phone](#reaching-it-from-the-phone).
 
 The installer runs as your user, needs no root and installs nothing that starts by itself:
@@ -72,7 +64,7 @@ Alpine's busybox).
 
 | Setting | Effect |
 |---|---|
-| `MAGNETAR_VERSION=v0.3.2-redeploy1` | downloads that release and checks it against its `SHA256SUMS`. The value is saved in `server.env` |
+| `MAGNETAR_VERSION=v0.4.0` | downloads that release and checks it against its `SHA256SUMS`. The value is saved in `server.env` |
 | none | the latest full release, checked the same way |
 | `MAGNETAR_BINARY=/path/to/magnetar-server` | installs that file |
 | `MAGNETAR_REPO=owner/name` | uses a fork |
@@ -98,7 +90,7 @@ sudo apt install postgresql        # check that it is version 18
 sudo -u postgres createuser --pwprompt magnetar
 sudo -u postgres createdb -O magnetar magnetar
 DATABASE_URL='postgres://magnetar:<password>@127.0.0.1:5432/magnetar' \
-  MAGNETAR_VERSION=v0.3.2-redeploy1 sh scripts/install-linux.sh
+  MAGNETAR_VERSION=v0.4.0 sh scripts/install-linux.sh
 ```
 
 A Unix socket works too, when your login name is `magnetar`:
@@ -112,7 +104,7 @@ magnetar-ctl status    # pid, health, DB container, tailscale serve, binary vers
 magnetar-ctl logs -f
 magnetar-ctl token     # the API token
 magnetar-ctl restart   # after editing server.env
-magnetar-ctl down      # stop the server; the database keeps running
+magnetar-ctl down      # stop the server (up to 25 s); the database keeps running
 magnetar-ctl stop-all  # also stop the DB container and remove the tailscale serve entry
 magnetar-ctl run       # foreground, for a supervisor or a terminal
 ```
@@ -126,6 +118,9 @@ log contains full request addresses.
 
 ## Update
 
+These steps are for updates between versions with the new database (0.4.0 and later). From a version of 2026, read
+[the next section](#changing-over-from-a-version-of-2026).
+
 A new version may migrate the database when it starts, and **a migration has no way back**: the
 older binary then refuses to start. Dump first.
 
@@ -136,9 +131,7 @@ older binary then refuses to start. Dump first.
    pg_dump -Fc "<your DATABASE_URL>" > before.dump                                # your own Postgres
    ```
 
-2. On a home line, check that `server.env` has the three settings of [Install](#install), step 1. An
-   older file may not have them, and their defaults are too high for a small router.
-3. Get the new version and install it from the checkout:
+2. Get the new version and install it from the checkout:
 
    ```sh
    git fetch --tags && git checkout <new tag>
@@ -181,31 +174,89 @@ current one:
 installer from the release, and the release scripts of this project do not attach those two
 files. It then stops with an error after replacing the binary and before restarting the server.
 
+## Changing over from a version of 2026
+
+**A database of 2026 is not upgraded.** You create a new, empty one and copy the torrents over, once. What is copied, how
+long it takes and what the exit statuses mean is the same as with Docker: read
+[DOCKER.md](DOCKER.md#changing-over-from-a-version-of-2026) first. Started on the old database, the new version changes nothing
+and exits with status 2. `magnetar-ctl up` then stops at once, with the same status, and prints the reason. (After any other
+failure it tries again for about half a minute, because Postgres may still be starting.)
+
+The installer does not make the new database for you. The simplest place is a second database in the Postgres you
+already have, if it is version 18. **UNVERIFIED:** these commands have not been run on a real installation.
+
+**Your own Postgres is older than 18?** The new version refuses it. Install Postgres 18 beside it, on another port or in a
+`postgres:18` container, and create `magnetar2` there in step 3. In step 4, `DATABASE_URL` then points to the new Postgres and
+`MAGNETAR_IMPORT_FROM` to the old one. **UNVERIFIED** too.
+
+1. Dump the old database (step 1 of [Update](#update)) and keep the file. It must have been used by v0.3.2-redeploy1; if yours
+   is older, start that version once first.
+2. Stop the server, `magnetar-ctl down`, and every crawl worker. Keep a copy of `server.env`.
+3. Create the new database. With the database container:
+
+   ```sh
+   docker exec magnetar-postgres createdb -U magnetar magnetar2
+   ```
+
+   With your own Postgres: `sudo -u postgres createdb -O magnetar magnetar2`.
+4. In `server.env`, change the end of `DATABASE_URL` from `/magnetar` to `/magnetar2`, and add the old address for the copy:
+
+   ```sh
+   MAGNETAR_IMPORT_FROM='postgres://magnetar:<password>@127.0.0.1:54320/magnetar'
+   ```
+
+   Also remove `MAGNETAR_SEARCH_INDEX`, `MAGNETAR_DHT` with the other settings of the old crawler, and
+   `MAGNETAR_LIVENESS_DHT_QPS='1'`, which the old guide told you to add: it slows the seed checks to one new tracker contact a second.
+   The default is 20, and `MAGNETAR_NET_DESTS` now limits the addresses.
+
+5. Install the new version, but do not start it yet:
+
+   ```sh
+   git fetch --tags && git checkout v0.4.0
+   MAGNETAR_VERSION=v0.4.0 sh scripts/install-linux.sh --update
+   ```
+
+6. Create the tables and copy, with the settings of `server.env`:
+
+   ```sh
+   (set -a; . ~/.config/magnetar/server.env; magnetar-server migrate && magnetar-server import); echo $?
+   ```
+
+   `0`: go on. `1`: run it again. `2`: refused, the message says why. `3`: read the report first,
+   `~/.local/state/magnetar/import-report.json`.
+7. Remove `MAGNETAR_IMPORT_FROM` from `server.env`: it holds a password, and the server would start with it. Then start the
+   server: `magnetar-ctl up`.
+8. Update the workers ([WORKERS.md](WORKERS.md#updating-a-worker)).
+
+**Started too early?** If the new server ran before the copy, `import` says that the new database holds torrents. Yours are still in
+the old one. Stop the server (`magnetar-ctl down`), delete only the new database, with the container
+`docker exec magnetar-postgres dropdb -U magnetar magnetar2`, else `sudo -u postgres dropdb magnetar2`, and go on at step 3. **UNVERIFIED** too.
+
+Links to title pages and saved searches with `media:<number>` no longer find anything, because titles get new numbers;
+`imdb:tt...` keeps working.
+
+**Going back**: `magnetar-ctl down`, put back the old `server.env`, install the old version with `--update`, and start it. The old
+database and its search index (`~/.local/state/magnetar/search-index`; the new one is `search-index-v2`) are untouched.
+
+Nothing deletes the old database. From now on, the backup and restore commands of [Update](#update) need the name
+`magnetar2`. **Do not run `docker volume rm` or [Uninstall](#uninstall) to get rid of the old one**: both databases are in the same volume.
+
 ## Load on a home router
 
 A torrent crawler contacts thousands of different addresses, and a consumer router keeps an
 entry for each one. When its tables are full, the whole home network goes down. This has been
 measured: see "Network load" in the [README](../README.md#network-load).
 
-> **Warning:** `MAGNETAR_DHT='aggressive'` turns on the DHT crawler at 200 queries/s and 100 new
-> TCP connections/s, and opens ports on the router with UPnP. On one consumer router,
-> 75 queries/s with UPnP took the whole LAN down in about 20 s, and 12 queries/s filled the
-> route cache in 15 minutes.
+The defaults are chosen for such a line. The server never crawls the DHT, contacts at most 1,024 different addresses in 5 minutes
+(`MAGNETAR_NET_DESTS`), and leaves DHT lookups of the seed checks to crawl workers (`MAGNETAR_LIVENESS_DHT`, off).
+How that holds on a small router over many days is **UNVERIFIED**.
 
-- Leave `MAGNETAR_DHT` at `off` (the default) on a home line. If you try it, start with stage 2 of
-  the [cautious start](WORKERS.md#cautious-start): `polite` mode with low values for every limit. The
-  settings are the same on the server. The query rate alone does not bound the load: TCP connections
-  add router entries of their own.
-- Set `MAGNETAR_DOWNLOADS='false'`. The download engine runs its own DHT node, which Magnetar
+- Leave `MAGNETAR_DOWNLOADS` off, its default. The download engine runs its own DHT node, which Magnetar
   does not slow down.
-- Set `MAGNETAR_LIVENESS_DHT='false'`. Otherwise seed checks send up to 20 DHT queries/s.
-- Set `MAGNETAR_LIVENESS_DHT_QPS='1'`. With the DHT off, it paces the tracker contacts of the seed
-  checks, up to 20 new ones per second by default. The value 1 is an estimate, **UNVERIFIED** on a
-  small router.
+- If you turn `MAGNETAR_LIVENESS_DHT` on, seed checks send up to 20 DHT queries/s.
 
-The same applies to a crawl worker (`magnetar-server worker`, [WORKERS.md](WORKERS.md)). The
-rates in `packaging/worker.env.example` (400 queries/s, 150 TCP connections/s) are too high for
-a home router: lower them before you start it.
+A crawl worker (`magnetar-server worker`, [WORKERS.md](WORKERS.md)) makes seed checks only, until you set `MAGNETAR_LINE`.
+Behind a home router, use `home`.
 
 ## Reaching it from the phone
 
@@ -332,7 +383,7 @@ of memory.
 
 ## Uninstall
 
-The third command deletes the index. The last one deletes your settings and the token.
+The third command deletes the database, also an old one kept beside it. The last one deletes your settings and the token.
 
 ```sh
 magnetar-ctl stop-all

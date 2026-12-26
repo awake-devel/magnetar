@@ -15,11 +15,13 @@
 # --build     build dist/magnetar-<tag>.apk and dist/SHA256SUMS.local, but do not call gh
 # --publish   build, upload, publish. Needs a clean tree with HEAD at the pushed tag, and the
 #             release with both server binaries (wait for the release workflow first)
+# --build and --publish with the APK need android/keystore/keystore.properties, the release key of
+# the earlier releases: without it build-android.sh would make a new one, and no phone would take
+# the APK as an update (docs/APP.md, "Signing"). --no-apk needs no key.
 #
 # Tag: v<version> (default: workspace version in Cargo.toml) plus -<suffix> if given. A suffix
 # implies --prerelease: prereleases never become "latest" (nor the image's latest tag).
-# Notes: --notes FILE, else docs/release-notes/<tag>.md if present, else the git log since the
-# previous tag.
+# Notes: --notes FILE, else docs/release-notes/<tag>.md. --publish refuses to run without one.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,7 +41,7 @@ while [ $# -gt 0 ]; do
     --no-apk) apk=0 ;;
     --build) mode=build ;;
     --publish) mode=publish ;;
-    -h | --help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -62,15 +64,13 @@ server_assets=(magnetar-server-x86_64-linux magnetar-server-aarch64-linux)
 extra_files=()
 # compose.yml bind-mounts ./docker/tailscale-serve.json for its tailscale profile.
 for f in compose.yml .env.example docker/tailscale-serve.json; do [ -f "$f" ] && extra_files+=("$f"); done
-prev=""
 
 if [ -z "$notes" ] && [ -f "docs/release-notes/$tag.md" ]; then notes=docs/release-notes/$tag.md; fi
 if [ -n "$notes" ]; then
   [ -f "$notes" ] || die "notes file $notes not found"
   notes_desc=$notes
 else
-  prev=$(git describe --tags --abbrev=0 "$commit^" 2>/dev/null || true)
-  notes_desc="generated from git log ${prev:-(all history)}..HEAD"
+  notes_desc="none: --publish needs docs/release-notes/$tag.md, or --notes FILE"
 fi
 planned=()
 [ "$apk" = 1 ] && planned+=("magnetar-$tag.apk")
@@ -95,6 +95,17 @@ if [ "$mode" = dry-run ]; then
   say ""
   say "Dry run: nothing built or published. Use --build to build, --publish to release."
   exit 0
+fi
+
+# Before anything is built or uploaded.
+if [ "$mode" = publish ] && [ -z "$notes" ]; then
+  die "no release notes: add docs/release-notes/$tag.md, or give --notes FILE"
+fi
+# Only whether the file is there: it holds the key's password.
+if [ "$apk" = 1 ] && [ ! -f android/keystore/keystore.properties ]; then
+  die "no android/keystore/keystore.properties: the build would sign with a new key, and no phone takes
+such an APK as an update. Release from the checkout that has the key (docs/APP.md, \"Signing\"), or
+pass --no-apk"
 fi
 
 if [ "$mode" = publish ]; then
@@ -156,19 +167,7 @@ say "SHA256SUMS:"
 cat "$dist/SHA256SUMS"
 (cd "$dist" && gh release upload "$tag" --repo "$repo" --clobber "${names[@]}" SHA256SUMS)
 
-notes_file=$notes
-if [ -z "$notes_file" ]; then
-  notes_file=$(mktemp)
-  trap 'rm -f "$notes_file"' EXIT
-  {
-    echo "## Changes"
-    git log --pretty='- %s' ${prev:+"$prev..HEAD"}
-    echo
-    echo "Install: docs/DEPLOY.md (image ghcr.io/$repo:${tag#v}, or the static Linux binaries)."
-    echo "Verify downloads with SHA256SUMS."
-  } >"$notes_file"
-fi
-gh release edit "$tag" --repo "$repo" --title "Magnetar $tag" --notes-file "$notes_file" \
+gh release edit "$tag" --repo "$repo" --title "Magnetar $tag" --notes-file "$notes" \
   --draft=false --prerelease="$([ "$prerelease" = 1 ] && echo true || echo false)"
 say ""
 say "Published: https://github.com/$repo/releases/tag/$tag"

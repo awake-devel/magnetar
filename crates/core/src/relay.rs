@@ -465,6 +465,7 @@ fn tls() -> Arc<rustls::ClientConfig> {
 async fn connect_any(addrs: &[std::net::SocketAddr]) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
     for a in addrs {
+        crate::netledger::global().tcp_unseen(crate::netledger::Class::Other, a.ip());
         match TcpStream::connect(a).await {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
@@ -529,6 +530,18 @@ impl RelayConn {
         let deadline = Instant::now() + timeout;
         let ws = match policy {
             None => {
+                // Trusted URL: tungstenite resolves it; ask the budget first (D150). The checked
+                // path below admits inside `AddrPolicy::resolve`.
+                if let Some(host) = request.uri().host() {
+                    let port = request.uri().port_u16().unwrap_or(
+                        if request.uri().scheme_str() == Some("ws") {
+                            80
+                        } else {
+                            443
+                        },
+                    );
+                    crate::netbudget::admit_host(url, host, port, timeout).await?;
+                }
                 let connect = tokio_tungstenite::connect_async_tls_with_config(
                     request,
                     Some(config),

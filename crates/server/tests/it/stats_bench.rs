@@ -1,24 +1,27 @@
 //! Chart and graph endpoints on a production-sized database (D47, numbers in docs/STATS.md).
-//! Ignored: needs a database made by `scripts/bench-search-db.sh 1` (a production copy) plus
-//! the trust/relay tables, and a release build:
+//! Ignored: needs a database of this schema with a production catalogue (media links, follows
+//! and relay lists included) and a release build:
 //!
 //!   MAGNETAR_BENCH_DATABASE_URL=postgres://magnetar:magnetar@127.0.0.1:54329/mag_night_stats \
 //!     cargo test --release -p magnetar-server --test it stats_bench:: -- --ignored --nocapture
 //!
 //! `MAGNETAR_BENCH_INDEX_DIR` keeps the index between runs. Every endpoint is timed with an
 //! empty cache (what the first viewer waits for) and must stay under 200 ms. The trust root is
-//! set to the most-following account for the web-of-trust run and removed afterwards.
+//! set to the most-following account for the web-of-trust run and put back afterwards.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use magnetar_core::api::BreakdownRequest;
+use magnetar_core::hash::{InfoHash, Key32};
 use magnetar_core::query::SearchQuery;
 use magnetar_core::store::{Store, keys};
 use magnetar_server::PgStore;
-use magnetar_server::graphs;
+use magnetar_server::db::pools::{self, Pools};
+use magnetar_server::db::stats::{self as series, Publishers};
+use magnetar_server::db::{graphs, migrate};
 use magnetar_server::liveness::LivenessService;
-use magnetar_server::search_index::{self, SearchIndex, load};
+use magnetar_server::search_index::{self, SearchIndex};
 use magnetar_server::stats::{self, StatsService};
 
 const RUNS: usize = 10;
@@ -53,10 +56,11 @@ async fn stats_at_scale() {
         eprintln!("SKIPPED (no MAGNETAR_BENCH_DATABASE_URL)");
         return;
     };
-    let store = PgStore::connect(&url, 10).await.unwrap();
-    store.migrate().await.unwrap();
-    let pool = store.pool().clone();
-    let id = load::database_id(&pool).await.unwrap();
+    let mut conn = pools::maintenance(&url).await.unwrap();
+    migrate::run(&mut conn).await.unwrap();
+    drop(conn);
+    let store = PgStore::new(Pools::connect(&url, 10).await.unwrap());
+    let pool = store.pools().user.clone();
     let (dir, keep) = match std::env::var_os("MAGNETAR_BENCH_INDEX_DIR") {
         Some(d) => (PathBuf::from(d), true),
         None => (
@@ -64,10 +68,12 @@ async fn stats_at_scale() {
             false,
         ),
     };
-    let idx = SearchIndex::open_async(dir.clone(), id).await.unwrap();
+    let idx = SearchIndex::open_for(store.feed(), dir.clone())
+        .await
+        .unwrap();
     if !idx.is_ready() {
         let t = Instant::now();
-        let n = search_index::build(&pool, &idx).await.unwrap();
+        let n = search_index::build(store.feed(), &idx).await.unwrap();
         eprintln!(
             "index build: {n} documents in {:.1} s",
             t.elapsed().as_secs_f64()
@@ -76,19 +82,20 @@ async fn stats_at_scale() {
     store.attach_search_index(idx.clone());
     let now = magnetar_core::now();
     eprintln!(
-        "database: {} infohashes",
-        load::infohash_count(&pool).await.unwrap()
+        "database: {} torrents",
+        series::torrent_count(&pool).await.unwrap()
     );
 
     // Daemon work (not on a request path).
+    let crawl = store.pools().crawl.clone();
     let t = Instant::now();
-    let b = stats::backfill(&pool).await.unwrap();
-    eprintln!("backfill: {b:?} in {:.0} ms", ms(t.elapsed()));
+    series::fold(&crawl).await.unwrap();
+    eprintln!("fold the counters: {:.0} ms", ms(t.elapsed()));
     let t = Instant::now();
-    stats::recompute_published(&pool).await.unwrap();
-    eprintln!("recompute torrents_published: {:.0} ms", ms(t.elapsed()));
+    series::published(&crawl, now).await.unwrap();
+    eprintln!("count torrents_published: {:.0} ms", ms(t.elapsed()));
     let t = Instant::now();
-    stats::sample_gauges(&pool, now).await.unwrap();
+    series::sample_gauges(&crawl, now).await.unwrap();
     eprintln!("sample gauges: {:.0} ms", ms(t.elapsed()));
 
     let mut worst = Duration::ZERO;
@@ -157,7 +164,7 @@ async fn stats_at_scale() {
             &format!("timeseries: all metrics, {bucket} {since:?}"),
             || async {
                 let svc = StatsService::default();
-                stats::timeseries(&pool, &svc, &metrics, bucket, since, now)
+                series::timeseries(&pool, &svc, &metrics, bucket, since, now)
                     .await
                     .unwrap()
             },
@@ -166,19 +173,25 @@ async fn stats_at_scale() {
         worst = worst.max(d);
     }
     let live = LivenessService::default();
-    let crawler = std::sync::Mutex::default();
     let d = time("health", || async {
         let svc = StatsService::default();
-        stats::health(&store, &svc, &live, &crawler, now)
-            .await
-            .unwrap()
+        let rest = async {
+            (
+                live.stats(&store).await.ok(),
+                store.search_index_status().await,
+                Default::default(),
+            )
+        };
+        series::health(&pool, &svc, now, rest).await.unwrap()
     })
     .await;
     worst = worst.max(d);
 
-    let d = time("graph: wot (no root)", || graphs::wot(&store)).await;
+    // Every graph ranks the publishers again, as the first viewer does.
+    let wot = || async { graphs::wot(&pool, &Publishers::default()).await.unwrap() };
+    let d = time("graph: wot (no root)", wot).await;
     worst = worst.max(d);
-    let root: Option<String> = sqlx::query_scalar(
+    let root: Option<Key32> = sqlx::query_scalar(
         "SELECT follower FROM follows GROUP BY follower ORDER BY count(*) DESC LIMIT 1",
     )
     .fetch_optional(&pool)
@@ -187,16 +200,19 @@ async fn stats_at_scale() {
     let old_root = store.get_setting(keys::TRUST_ROOT).await.unwrap();
     if let Some(r) = &root {
         store
-            .set_setting(keys::TRUST_ROOT, &serde_json::to_string(r).unwrap())
+            .set_setting(
+                keys::TRUST_ROOT,
+                &serde_json::to_string(&r.to_string()).unwrap(),
+            )
             .await
             .unwrap();
-        let g = graphs::wot(&store).await.unwrap();
+        let g = wot().await;
         eprintln!(
             "wot with root: {} nodes, {} edges",
             g.nodes.len(),
             g.edges.len()
         );
-        let d = time("graph: wot (most-following root)", || graphs::wot(&store)).await;
+        let d = time("graph: wot (most-following root)", wot).await;
         worst = worst.max(d);
         match &old_root {
             Some(v) => store.set_setting(keys::TRUST_ROOT, v).await.unwrap(),
@@ -209,9 +225,14 @@ async fn stats_at_scale() {
             }
         }
     }
-    let g = graphs::relays(&store, now).await.unwrap();
+    let relays = || async {
+        graphs::relays(&pool, &Publishers::default(), now)
+            .await
+            .unwrap()
+    };
+    let g = relays().await;
     eprintln!("relays: {} nodes, {} edges", g.nodes.len(), g.edges.len());
-    let d = time("graph: relays", || graphs::relays(&store, now)).await;
+    let d = time("graph: relays", relays).await;
     worst = worst.max(d);
     let media: Option<i64> = sqlx::query_scalar(
         "SELECT media_id FROM torrent_media GROUP BY media_id ORDER BY count(*) DESC LIMIT 1",
@@ -220,26 +241,34 @@ async fn stats_at_scale() {
     .await
     .unwrap();
     if let Some(m) = media {
-        let g = graphs::media(&store, m, now).await.unwrap().unwrap();
+        let q = SearchQuery::default();
+        let releases = || async {
+            let r = store.media_releases(m, &q, now).await.unwrap();
+            graphs::media(m, r.unwrap())
+        };
+        let g = releases().await;
         eprintln!(
             "media {m}: {} nodes, {} edges",
             g.nodes.len(),
             g.edges.len()
         );
-        let d = time("graph: media (most releases)", || {
-            graphs::media(&store, m, now)
-        })
-        .await;
+        let d = time("graph: media (most releases)", releases).await;
         worst = worst.max(d);
     }
-    let ih: String = sqlx::query_scalar(
-        "SELECT infohash FROM torrent_infohashes ORDER BY events DESC, infohash LIMIT 1",
+    let ih: InfoHash = sqlx::query_scalar(
+        "SELECT t.infohash FROM listings l JOIN torrents t ON t.id = l.torrent_id
+         GROUP BY t.id ORDER BY count(*) DESC, t.id LIMIT 1",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    let d = time("graph: swarm (most events)", || {
-        graphs::swarm(&store, &live, &ih, now)
+    let ih = ih.to_string();
+    let d = time("graph: swarm (most listings)", || async {
+        let detail = store.torrent_detail(&ih, now).await.unwrap().unwrap();
+        let tracker = |url: &str| live.tracker_state(url);
+        graphs::swarm(&pool, &Publishers::default(), detail, tracker, &ih, now)
+            .await
+            .unwrap()
     })
     .await;
     worst = worst.max(d);

@@ -169,6 +169,7 @@ async fn web_off_serves_nothing_and_ignores_cookies() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     // A valid session (made on the web server, same database) means nothing without the UI.
+    let _ix = TestIndex::of(&db.store).await;
     let b = login(&on, TOKEN).await;
     let r = b
         .req(Method::GET, format!("{on}/api/v1/search"))
@@ -463,7 +464,7 @@ async fn login_rules() {
     assert!((now - 5..=now + 5).contains(&created), "{created}");
     assert!((now + 30 * 86400 - 5..=now + 30 * 86400 + 5).contains(&exp));
     let ua: Option<String> = sqlx::query_scalar("SELECT user_agent FROM web_sessions")
-        .fetch_one(db.store.pool())
+        .fetch_one(db.pool())
         .await
         .unwrap();
     assert_eq!(ua.as_deref(), Some("webtest/1.0"));
@@ -488,8 +489,7 @@ async fn login_rules() {
         );
     }
 
-    // Wrong tokens: 401, and after five in a minute 429 with Retry-After, even for the right
-    // token (the limit is server-wide).
+    // Wrong tokens: 401, and after five in a minute 429 with Retry-After (server-wide).
     for _ in 0..5 {
         let r = c
             .post(&url)
@@ -503,10 +503,12 @@ async fn login_rules() {
         assert_eq!(v["message"], "token rejected");
         assert!(!body.contains("wrong"));
     }
-    for token in ["wrong", TOKEN] {
+    // The right one signs in all the same: a stranger's guesses must not lock the owner out. It
+    // does not clear the count either.
+    for _ in 0..2 {
         let r = c
             .post(&url)
-            .json(&json!({"token": token}))
+            .json(&json!({"token": "wrong"}))
             .send()
             .await
             .unwrap();
@@ -514,6 +516,13 @@ async fn login_rules() {
         let wait: u64 = header(r.headers(), "retry-after").parse().unwrap();
         assert!((1..=60).contains(&wait), "{wait}");
         assert_eq!(json_error(r).await.1, "rate_limited");
+        let b = login(&base, TOKEN).await;
+        let r = b
+            .req(Method::GET, format!("{base}/api/v1/web/session"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
     }
 }
 
@@ -581,6 +590,7 @@ async fn cookie_sessions_and_csrf() {
             .with_web(Some(Arc::new(web))),
     )
     .await;
+    let _ix = TestIndex::of(&db.store).await;
     let b = login(&base, TOKEN).await;
     let search = format!("{base}/api/v1/search");
 
@@ -647,8 +657,13 @@ async fn cookie_sessions_and_csrf() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 
-    // Routes the cookie never opens: workers, sync, downloads, the relay.
+    // Routes the cookie never opens: workers, sync, downloads, the relay, and the routes the
+    // web UI does not call (D153).
     for (m, path) in [
+        (Method::GET, "/api/v1/relays"),
+        (Method::PUT, "/api/v1/relays"),
+        (Method::GET, "/api/v1/trust/abc"),
+        (Method::PUT, "/api/v1/overrides/abc"),
         (Method::POST, "/api/v1/worker/heartbeat"),
         (Method::GET, "/api/v1/downloads"),
         (Method::POST, "/api/v1/downloads"),
@@ -716,6 +731,7 @@ async fn cookie_sessions_and_csrf() {
 #[tokio::test]
 async fn expired_and_rotated_sessions_die() {
     let Some(db) = test_db().await else { return };
+    let _ix = TestIndex::of(&db.store).await;
     let base = spawn_web(&db.store, TOKEN, None).await;
     let search = format!("{base}/api/v1/search");
 
@@ -724,14 +740,14 @@ async fn expired_and_rotated_sessions_die() {
     let id = magnetar_server::web_auth::cookie_id_hash(&value).unwrap();
     let now = magnetar_core::now();
     sqlx::query(
-        "INSERT INTO web_sessions (id_hash, csrf, token_fp, created_at, expires_at, last_seen)
-         VALUES ($1, 'c', $2, $3, $4, $3)",
+        "INSERT INTO web_sessions (id_hash, csrf, token_fp, created_at, expires_at, last_seen_at)
+         VALUES ($1, 'c', $2, to_timestamp($3), to_timestamp($4), to_timestamp($3))",
     )
     .bind(&id[..])
     .bind(magnetar_server::web_auth::token_fp(TOKEN))
     .bind(now - 40 * 86400)
     .bind(now - 10)
-    .execute(db.store.pool())
+    .execute(db.pool())
     .await
     .unwrap();
     let r = http()
@@ -743,9 +759,9 @@ async fn expired_and_rotated_sessions_die() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     // The same row made live again works (so the 401 above was the expiry), but only under
     // the `__Host-` name: a prefix-less cookie could have been planted over plain http.
-    sqlx::query("UPDATE web_sessions SET expires_at = $1")
+    sqlx::query("UPDATE web_sessions SET expires_at = to_timestamp($1)")
         .bind(now + 100)
-        .execute(db.store.pool())
+        .execute(db.pool())
         .await
         .unwrap();
     let r = http()
@@ -763,9 +779,9 @@ async fn expired_and_rotated_sessions_die() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     // A new login clears expired rows.
-    sqlx::query("UPDATE web_sessions SET expires_at = $1")
+    sqlx::query("UPDATE web_sessions SET expires_at = to_timestamp($1)")
         .bind(now - 1)
-        .execute(db.store.pool())
+        .execute(db.pool())
         .await
         .unwrap();
     let b = login(&base, TOKEN).await;

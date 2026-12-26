@@ -15,8 +15,10 @@ pub mod lookup;
 pub mod peerstore;
 pub mod pool;
 pub mod routing;
+pub mod source;
 
 pub use engine::{Dht, EngineConfig, EngineStats, Identity, Mode, QueryError, Sighting, Via};
 pub use krpc::{CompactNode, Id};
-pub use lookup::{Collected, collect_peers};
+pub use lookup::{Collected, collect_peers, collect_peers_within};
 pub use pool::Tier;
+pub use source::{Asked, SourceNode};

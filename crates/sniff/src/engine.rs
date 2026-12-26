@@ -100,10 +100,6 @@ impl<'s> Detector<'s> {
         self
     }
 
-    pub fn get_caps(&self) -> &Caps {
-        &self.caps
-    }
-
     /// One pass over the known bytes: `NeedMore` when the winner wants more ranges.
     pub fn detect(&self, file: &SparseFile) -> Outcome {
         outcome(self.analyze(file), false)
