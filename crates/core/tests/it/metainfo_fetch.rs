@@ -672,3 +672,67 @@ async fn fake_peers_are_struck_then_skipped() {
     }
     assert_eq!(f.stats().fake_banned, 2);
 }
+
+/// A peer that serves metadata goes ahead of unknown ones for the next hash.
+#[tokio::test]
+async fn peers_that_answered_lately_go_first() {
+    let raw = info_v1("Live", 1000, false);
+    let h = sha1(&raw);
+    let good = peer(raw.clone(), h, Behave::Good).await;
+    let f = fetcher();
+    assert!(f.fetch(h, &[good]).await.is_ok());
+    assert!(f.seems_live(&good));
+    let mut list = Vec::new();
+    for _ in 0..12 {
+        list.push(peer(vec![], h, Behave::Silent).await);
+    }
+    list.push(good);
+    // Last of 13 with 12 allowed: before, never reached.
+    match f.fetch(h, &list).await {
+        Ok(Outcome::Ok(got)) => assert!(got.peers_tried <= 4, "{}", got.peers_tried),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(f.stats().ranks[0], ("1".to_string(), 2, 2));
+}
+
+/// How a peer sees its connection end: `true` = reset. With `closes_first` it has sent its own
+/// FIN before.
+async fn ends_with_a_reset(closes_first: bool, cancel: bool) -> bool {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let server = tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut hs = [0u8; 68];
+        s.read_exact(&mut hs).await.unwrap();
+        if closes_first {
+            s.shutdown().await.unwrap();
+        }
+        match s.read(&mut hs).await {
+            Ok(0) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+            r => panic!("{r:?}"),
+        }
+    });
+    let f = Fetcher::new(FetchConfig {
+        allow_loopback: true,
+        handshake_timeout: Duration::from_millis(if cancel { 5000 } else { 200 }),
+        ..FetchConfig::default()
+    });
+    let r = tokio::time::timeout(Duration::from_millis(1000), f.fetch([1; 20], &[addr])).await;
+    assert_eq!(r.is_err(), cancel);
+    server.await.unwrap()
+}
+
+/// Every connection ends with a reset of ours, never a FIN (which would leave it in TIME_WAIT in
+/// the router): given up, cancelled, or closed by the peer first.
+#[tokio::test]
+async fn connections_end_with_a_reset() {
+    assert!(ends_with_a_reset(false, false).await, "timed out");
+    assert!(ends_with_a_reset(false, true).await, "cancelled");
+    assert!(
+        ends_with_a_reset(true, false).await,
+        "the peer closed first"
+    );
+}

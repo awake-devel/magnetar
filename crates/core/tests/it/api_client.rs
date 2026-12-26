@@ -122,6 +122,7 @@ fn detail() -> TorrentDetail {
             trust: 41,
         }],
         comments: vec![],
+        comments_total: Some(0),
         media: Some(MediaInfo {
             media_id: 7,
             kind: MediaKind::Movie,
@@ -255,6 +256,7 @@ async fn server() -> api_support::FakeHttp {
                     total: q.limit as u64,
                     source: "server".into(),
                     total_is_lower_bound: false,
+                    partial: false,
                 })
             }
             ("GET", p) if p == format!("/api/v1/torrents/{IH}") => j(&detail()),

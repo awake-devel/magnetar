@@ -1,8 +1,11 @@
 package app.magnetar.ui
 
+import app.magnetar.api.Liveness
 import app.magnetar.api.MagnetarApi
 import app.magnetar.api.ReleaseAttrs
+import app.magnetar.ui.common.atDiscovery
 import app.magnetar.ui.common.attrBadges
+import app.magnetar.ui.common.commentsLeftOut
 import app.magnetar.ui.common.facetLabel
 import app.magnetar.ui.common.languageKey
 import app.magnetar.ui.common.languageLabel
@@ -44,6 +47,29 @@ class LabelsTest {
         assertEquals(attrBadges(attrsOf("Artist - Song [MP3 320kbps]")), listOf("MP3", "320 kbps"))
         assertEquals(attrBadges(attrsOf("Some Book 2024.fr.epub")), listOf("French", "EPUB"))
         assertEquals(attrBadges(attrsOf("Plain name without tags")), emptyList<String>())
+    }
+
+    @Test
+    fun `peers seen at discovery are no seed check`() {
+        assertEquals(
+            atDiscovery(Liveness(dhtPeersEst = 3, source = "discovery", checkedAt = 1)),
+            "3 peers known when its metadata was fetched; no seed check has answered yet",
+        )
+        assertEquals(
+            atDiscovery(Liveness(dhtPeersEst = 1, source = "discovery")),
+            "1 peer known when its metadata was fetched; no seed check has answered yet",
+        )
+        for (checked in listOf("udp", "http", "dht", "dht_values", "none")) {
+            assertEquals(atDiscovery(Liveness(seeders = 7, dhtPeersEst = 3, source = checked)), null, checked)
+        }
+    }
+
+    @Test
+    fun `comments that an answer leaves out`() {
+        assertEquals(commentsLeftOut(500, 1700), "The 1,200 oldest comments are not shown.")
+        assertEquals(commentsLeftOut(500, 501), "The oldest comment is not shown.")
+        assertEquals(commentsLeftOut(12, 12), null)
+        assertEquals(commentsLeftOut(12, null), null, "an older server sends all of them")
     }
 
     @Test

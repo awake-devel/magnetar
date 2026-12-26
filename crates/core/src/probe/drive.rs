@@ -35,6 +35,7 @@ use super::plan::{self, PlanFile, Target, blocks_for, pieces_for};
 use super::serve::{ServeMsg, Take, UploadGate};
 use super::verify::{AsmError, PieceAssembler};
 use super::{FileResult, ProbeConfig, ProbeDiag, ProbeJob, ProbeResult, ProbeStatus};
+use crate::linebudget::Unit;
 use crate::metainfo::{Fetcher, InfoFile, Layout, PeerConn, PeerError, wire};
 
 /// The loop wakes at least this often (timeouts, upload pacing).
@@ -59,6 +60,8 @@ struct Cached {
 struct Session<'a> {
     cfg: &'a ProbeConfig,
     fetcher: Fetcher,
+    /// What its further connections may cost the line.
+    room: Arc<Unit>,
     hash: [u8; 20],
     layout: Layout,
     files: &'a [InfoFile],
@@ -67,7 +70,10 @@ struct Session<'a> {
     addrs: Vec<SocketAddrV4>,
     tx: mpsc::Sender<(usize, Event)>,
     rx: mpsc::Receiver<(usize, Event)>,
+    /// Peers to try next: the job's that answered lately, then PEX's (seeds first).
     candidates: VecDeque<SocketAddrV4>,
+    /// The job's other peers, tried after `candidates`: mostly stale.
+    others: VecDeque<SocketAddrV4>,
     /// Every address ever a candidate, connected or learned (never removed): PEX does not
     /// queue an address twice, nor one already tried or struck.
     known: HashSet<SocketAddrV4>,
@@ -80,7 +86,7 @@ struct Session<'a> {
     /// Connection attempts in flight (at most [`ProbeConfig::connect_parallel`]); dropped
     /// (aborted) with the session.
     connecting: JoinSet<Attempt>,
-    /// Attempts started so far (against [`ProbeConfig::connect_attempts`]).
+    /// Attempts started so far, but those that were not dialled (against [`ProbeConfig::connect_attempts`]).
     attempts: usize,
     /// Unverified blocks, by request.
     cache: HashMap<Block, Cached>,
@@ -125,7 +131,12 @@ struct Sniffed {
     known: Vec<Range>,
 }
 
-pub(super) async fn run(cfg: &ProbeConfig, fetcher: &Fetcher, job: ProbeJob) -> ProbeResult {
+pub(super) async fn run(
+    cfg: &ProbeConfig,
+    fetcher: &Fetcher,
+    room: Arc<Unit>,
+    job: ProbeJob,
+) -> ProbeResult {
     let ProbeJob {
         info_hash,
         raw,
@@ -158,6 +169,7 @@ pub(super) async fn run(cfg: &ProbeConfig, fetcher: &Fetcher, job: ProbeJob) -> 
     }
     let (tx, rx) = mpsc::channel(256);
     let mut candidates = VecDeque::new();
+    let mut others = VecDeque::new();
     let mut known = HashSet::new();
     let mut ip_ports: HashMap<Ipv4Addr, usize> = HashMap::new();
     if let Some(c) = &conn {
@@ -170,12 +182,17 @@ pub(super) async fn run(cfg: &ProbeConfig, fetcher: &Fetcher, job: ProbeJob) -> 
         let n = ip_ports.entry(*p.ip()).or_default();
         if *n < cfg.ports_per_ip.max(1) && known.insert(p) {
             *n += 1;
-            candidates.push_back(p);
+            if fetcher.seems_live(&p) {
+                candidates.push_back(p);
+            } else {
+                others.push_back(p);
+            }
         }
     }
     let mut s = Session {
         cfg,
         fetcher: fetcher.clone(),
+        room,
         hash: info_hash,
         layout,
         files: &files,
@@ -184,6 +201,7 @@ pub(super) async fn run(cfg: &ProbeConfig, fetcher: &Fetcher, job: ProbeJob) -> 
         tx,
         rx,
         candidates,
+        others,
         known,
         pex_found: HashSet::new(),
         ip_ports,
@@ -229,7 +247,15 @@ impl Session<'_> {
         self.layout.piece_count()
     }
 
+    /// Candidates left.
+    fn left(&self) -> usize {
+        self.candidates.len() + self.others.len()
+    }
+
     fn add_peer(&mut self, mut c: PeerConn) {
+        if self.cfg.upload {
+            c.close_gently();
+        }
         let slot = self.peers.len();
         let batch = std::mem::take(&mut c.pex);
         let p = Peer::start(
@@ -293,7 +319,7 @@ impl Session<'_> {
         if self.connecting.is_empty()
             && self.alive().count() < self.cfg.peers
             && self.attempts >= self.cfg.connect_attempts
-            && !self.candidates.is_empty()
+            && self.left() > 0
         {
             self.diag.cap_blocked = true;
         }
@@ -302,13 +328,14 @@ impl Session<'_> {
     /// Queue addresses a peer sent by `ut_pex`: new ones only, seeds at the front, within the
     /// per-peer and total bounds.
     fn learn_pex(&mut self, slot: usize, peers: &[wire::PexPeer]) {
+        let mut left = self.left();
         let Some(p) = self.peers.get_mut(slot).and_then(Option::as_mut) else {
             return;
         };
         for x in peers {
             if p.pex_added >= self.cfg.pex_per_peer
                 || self.pex_total >= self.cfg.pex_total
-                || self.candidates.len() >= self.cfg.pex_candidates_max
+                || left >= self.cfg.pex_candidates_max
             {
                 break;
             }
@@ -321,6 +348,7 @@ impl Session<'_> {
             }
             *n += 1;
             self.pex_total += 1;
+            left += 1;
             p.pex_added += 1;
             self.pex_found.insert(x.addr);
             if x.seed {
@@ -359,7 +387,7 @@ impl Session<'_> {
             && self.attempts < self.cfg.connect_attempts
             && self.pex_total < self.cfg.pex_total
             && now < self.deadline
-            && self.candidates.len() < self.cfg.pex_candidates_max
+            && self.left() < self.cfg.pex_candidates_max
             && self.alive().any(|p| {
                 p.ut_pex
                     && p.pex_msgs == 0
@@ -566,7 +594,7 @@ impl Session<'_> {
         self.diag.struck += (before - results.len()) as u32;
         self.diag.late = self.out_of_time();
         self.stop_connecting().await;
-        self.diag.candidates_left = self.candidates.len() as u32;
+        self.diag.candidates_left = self.left() as u32;
         self.diag.choke_expired = self.choke_expired.len() as u32;
         let results: Vec<FileResult> = results.into_iter().map(|(r, _)| r).collect();
         self.linger().await;
@@ -884,7 +912,7 @@ impl Session<'_> {
         self.connecting.len() < self.cfg.connect_parallel.max(1)
             && self.alive().count() < self.cfg.peers
             && self.attempts < self.cfg.connect_attempts
-            && !self.candidates.is_empty()
+            && self.left() > 0
             && !self.out_of_time()
     }
 
@@ -909,19 +937,24 @@ impl Session<'_> {
         }
         let connected: HashSet<SocketAddrV4> = alive.iter().map(|p| p.addr).collect();
         while self.can_connect() {
-            let Some(addr) = self.candidates.pop_front() else {
+            let next = self.candidates.pop_front();
+            let Some(addr) = next.or_else(|| self.others.pop_front()) else {
                 break;
             };
             if self.struck_addrs.contains(&addr) || connected.contains(&addr) {
                 continue;
             }
+            if self.fetcher.seems_dead(&addr) {
+                ProbeDiag::bump(&mut self.diag.connects, PeerError::NotTried.code());
+                continue;
+            }
             self.attempts += 1;
-            let f = self.fetcher.clone();
+            let (f, room) = (self.fetcher.clone(), self.room.clone());
             let hash = self.hash;
             // Each attempt goes through the fetcher (address filter, pace, brake, connection
             // cap): `connect_parallel` only says how many wait on it at once.
             self.connecting
-                .spawn(async move { (addr, f.connect_for_probe(hash, addr).await) });
+                .spawn(async move { (addr, f.connect_for_probe(hash, addr, &room).await) });
         }
     }
 
@@ -959,7 +992,12 @@ impl Session<'_> {
                     self.connecting.abort_all();
                 }
             }
-            Err(e) => ProbeDiag::bump(&mut self.diag.connects, e.code()),
+            Err(e) => {
+                if matches!(e, PeerError::NotTried | PeerError::Filtered) {
+                    self.attempts -= 1;
+                }
+                ProbeDiag::bump(&mut self.diag.connects, e.code());
+            }
         }
     }
 

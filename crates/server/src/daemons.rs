@@ -94,6 +94,10 @@ pub async fn ntfy_topic(store: &PgStore, env_topic: Option<&str>) -> Option<Stri
 
 /// Saved-search notifier: one ntfy message per search with new hits (D25).
 pub async fn notify_saved_searches(store: &PgStore, cfg: &Config) {
+    if !store.search_covers_all() {
+        tracing::info!("saved searches: waiting for the search index to be complete");
+        return;
+    }
     let hits = match notify::poll_saved_searches(store, magnetar_core::now()).await {
         Ok(h) => h,
         Err(e) => {
@@ -144,7 +148,8 @@ pub async fn crawl_pass(
         }
     }
     if let Ok(r) = &res {
-        crate::stats::bump(store.pool(), crate::stats::CRAWL_EVENTS, r.inserted as i64).await;
+        let pool = &store.pools().crawl;
+        crate::db::stats::bump(pool, crate::stats::CRAWL_EVENTS, r.inserted as i64).await;
     }
     res
 }
@@ -260,14 +265,25 @@ pub async fn notify_loop(
     }
 }
 
-/// Recompute when the graph version moves, else every 6 h.
+/// Recompute when the graph version moves, else every 6 h. Every round first brings the listings
+/// up to the scores that a stop left half written, the first round included.
 pub async fn trust_loop(store: Arc<PgStore>, mut shutdown: watch::Receiver<bool>) {
     let mut last_version: Option<i64> = None;
     let mut last_full = Instant::now();
     loop {
+        let finish = crate::db::nostr::trust::finish(&store.pools().crawl);
+        tokio::select! {
+            res = finish => match res {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("trust: {n} listings brought up to their publisher's score"),
+                Err(e) => tracing::warn!("trust: {}", crate::db::errors::error_class(&e)),
+            },
+            _ = stop_requested(&mut shutdown) => return,
+        }
         match store.graph_version().await {
             Ok(v) => {
                 if last_version != Some(v) || last_full.elapsed() >= TRUST_MAX_AGE {
+                    let edited = store.take_trust_edit();
                     let run = trust::recompute(
                         &*store,
                         magnetar_core::now(),
@@ -279,8 +295,16 @@ pub async fn trust_loop(store: Arc<PgStore>, mut shutdown: watch::Receiver<bool>
                                 tracing::info!("trust: rescored {n} publishers (graph v{v})");
                                 last_version = Some(v);
                                 last_full = Instant::now();
+                                if edited {
+                                    store.wake_search_index();
+                                }
                             }
-                            Err(e) => tracing::warn!("trust: {e}"),
+                            Err(e) => {
+                                tracing::warn!("trust: {e}");
+                                if edited {
+                                    store.note_trust_edit();
+                                }
+                            }
                         },
                         _ = stop_requested(&mut shutdown) => return,
                     }

@@ -243,7 +243,8 @@
  * @property {Liveness | null} [liveness]
  * @property {TrustScore} [trust]
  * @property {EventRef[]} [events]
- * @property {Comment[]} [comments]
+ * @property {Comment[]} [comments] the newest 500 at most, oldest first
+ * @property {number} [comments_total] all of them; an older server sends none
  * @property {import("./types.js").MediaInfo | null} [media]
  * @property {DhtInfo | null} [dht]
  * @property {ProbeInfo | null} [probe]

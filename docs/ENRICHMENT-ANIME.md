@@ -7,12 +7,12 @@ Research: [research/metadata-enrichment.md](research/metadata-enrichment.md) §2
 
 Code:
 - `crates/core/src/enrich_anime.rs`: pure code. Dataset parsers, normalisation, the `AnimeIndex`
-  matcher, link extraction, alternative titles. It is a top-level module (not
-  `enrich/anime.rs`) because the IMDb branch owns `enrich/mod.rs`. It can move after the merge.
-- `crates/server/src/enrich_anime.rs`: download and import, title parsing (both parser crates),
-  the matching loop, and writes to `media` / `torrent_media`.
-- `crates/server/migrations/20261027000100_anime_datasets.sql`: private `anime_*` tables only.
-  `media` and `torrent_media` come from the IMDb migration.
+  matcher, link extraction, alternative titles.
+- `crates/server/src/enrich_anime.rs`: download, title parsing (both parser crates), identification.
+- `crates/server/src/db/enrich_anime.rs`: import, the follower and the walk, writes to `media` and
+  `torrent_media`.
+- Tables: `anime_entries`, `anime_mappings`, `anime_datasets` (private), and the shared `media`,
+  `torrent_media`, `enrich_retry` (docs/SCHEMA.md).
 
 ## Datasets and licences
 
@@ -58,20 +58,20 @@ know:
   ids, so the TMDB decoration has nothing to fetch for anime.
 - If the author ever publishes restrictive terms, set it to `none`. Nothing else changes.
 
-**Refresh.** The loop looks every 10 minutes. A dataset is re-checked when its last check is more
+**Refresh.** The loop looks every 10 minutes; after a failure it waits an hour. A dataset is re-checked when its last check is more
 than 7 days old or its source setting changed. The check is a conditional GET (`If-None-Match` /
 `If-Modified-Since`, then a SHA-256 comparison). A 304 or an identical file only updates
-`checked_at`. Each import is one transaction (DELETE + multi-row INSERT). The index is then rebuilt
+`checked_at`. Each import is one transaction that replaces the whole dataset. The index is then rebuilt
 in memory: about 0.6 s, around 200k title keys. The AOD release uses zstd `--long` (128 MiB
 window). ruzstd 0.9.0 refuses windows above 100 MiB by default, so we raise the limit
 (`MAX_ZSTD_WINDOW`); the buffer never exceeds the 61 MB output.
 
 ## Matching
 
-Input per infohash: the canonical event (highest trust, then earliest), meaning its title,
-description, files and `i` tags. Only `category = 'anime'` qualifies, minus the `category_path`
+Input per torrent: the shown listing (highest trust, then earliest), meaning its title, description,
+files and `i` tags; else the name and files of the info dict. Only `category = 'anime'` qualifies, minus the `category_path`
 values `live-action`, `literature`, `audio`, `lossless`, `pictures`, `amv`, `manga` and `music`:
-7,782 of the 82,568 anime infohashes in production. These rules also cover a DHT crawler's input
+7,782 of 82,568 anime infohashes in the index it was measured on. These rules also cover a DHT crawler's input
 (a name and a file list, no description):
 
 1. **Strong ids.** First `i` tags (`mal:`, `anilist:`, `anidb:`, confidence 1.0, method `itag`).
@@ -141,17 +141,27 @@ tags filtered to a fixed genre list), `rating` (median provider score, 1-10) and
 
 **`torrent_media`:**
 - `season` is the TVDB season and `episode` is the episode within the matched entry (rebased by
-  the remaps). `matcher_version` is `enrich_anime::MATCHER_VERSION` (2).
-- A `manual` row is never touched. Another matcher's row (its media is not `kind = 'anime'`) is
-  replaced only by a strictly more confident match. This is checked before writing and again in
-  the `ON CONFLICT … WHERE` clause.
-- If a torrent stops matching after a dataset or matcher change, our old `offline_title` guess is
-  deleted.
+  the remaps). `matcher_version` is 1000 + `enrich_anime::MATCHER_VERSION` (2), so each matcher knows
+  its own links.
+- A `manual` row is never touched. A link of the IMDb matcher is replaced when it leads to a title of
+  kind `anime` (a season has its own row here), or when this match is more confident. Otherwise it
+  stays.
+- An equal link is not written again (D193): each write indexes the torrent again.
+- A link of this matcher goes when the torrent no longer matches, or is no longer anime.
 
-**`anime_attempts`** records (infohash, dataset version, matcher version). Unmatched torrents are
-retried only when the datasets or the matcher change.
+### Which torrents are looked at (D193)
+
+- **New ones** by the follower `enrich.anime` (table `jobs`), 2 minutes after they were stored.
+- **Changed ones** (another listing, an info dict, another category) through `enrich_retry`, matcher 2.
+- **All anime torrents once** by the walk `enrich.anime.walk`, after a new dataset or matcher version.
+  A torrent without a match needs no other retry: only new data can find it.
+
+Without a dataset nothing is looked at. While `MAGNETAR_ANIME_DB=false`, the rows of matcher 2 in
+`enrich_retry` stay and their number grows, until it is on again.
 
 ## Results (measured 2026-10-25, matcher version 2)
+
+Measured on the older schema; the matching rules are the same today.
 
 **These figures are in-sample.** The matcher was tuned on the MAL-link set below, and that set
 is not a sample of the torrents most title links come from:
@@ -173,7 +183,7 @@ holdout is 65 % Yameii, and none of the eight largest groups of title-only torre
 So the truth-set accuracy says how well the matcher reads Tsundere-Raws / Yameii names, not the
 precision of all title links. For that, see the stratified sample further down.
 
-Ground truth comes from production: anime torrents whose description links `myanimelist.net/anime/N`.
+Ground truth comes from a real index: anime torrents whose description links `myanimelist.net/anime/N`.
 That is 8,613 infohashes and 872 distinct MAL ids, mostly current-season fansub and raw
 releases. We exported them with a read-only SELECT (ids, titles and largest file name only, no
 descriptions). A **holdout** set has no MAL link but has an AniDB or AniList link: 711 infohashes,
@@ -206,7 +216,7 @@ The parser comparison (matcher version 1) uses the same matcher for every row (s
 
 **End to end** (`cargo test --release -p magnetar-server --test it enrich_anime::e2e -- --ignored`
 with `MAGNETAR_ANIME_E2E=<dir>`). Real datasets (2026-43, Fribb `08dc828d`) are imported through
-the server code into a test schema, and the production rows are inserted as torrents:
+the server code into a test schema, and the rows of a real index are inserted as torrents:
 
 - **In-sample accuracy, links hidden** (the 8,613 MAL-truth torrents with empty descriptions):
   96.9 % correct, 2.2 % wrong, 1.0 % none, precision 97.8 % (version 1: 96.9 / 2.4 / 0.8 %,
@@ -243,7 +253,7 @@ the server code into a test schema, and the production rows are inserted as torr
   - `[shincaps] Youkoso Jitsuryoku … - 10` → season 1 (2017). It may be a rerun, but the 2026
     4th season is more likely.
   This is a sanity check, not a precision estimate per group: the sample is small, and it was
-  judged from titles by the agent that wrote the matcher. Remaining weak spots are new versions or sequels with the same
+  judged from titles by the author of the matcher. Remaining weak spots are new versions or sequels with the same
   bare title and no year in the name.
 
 Remaining errors are mostly ground-truth ambiguity, where the description links the season page
@@ -262,10 +272,9 @@ easily.
 | `MAGNETAR_ANIME_FRIBB_URL` | Fribb `master/anime-list-full.json` | URL or local path; `none` = AOD only |
 
 - `magnetar-server enrich-anime [--force]` imports when due (or always with `--force`), matches
-  everything pending and prints a JSON report. `serve` runs the same steps every 10 minutes,
-  starting 30 s after boot.
-- The loop only starts working once the `media` / `torrent_media` tables exist (the IMDb
-  migration). Until then it logs one warning.
+  everything pending and prints a JSON report: `refresh` (null when the last attempt failed a short
+  while ago), `index_entries`, `dataset`, and `matching` (scanned, matched, by method, unmatched, kept,
+  written, removed). `serve` runs the same steps every 10 minutes, starting 30 s after its start.
 - Resources: about 14 MB downloaded per weekly change, about 40k rows per table, and the in-memory
   index (tens of MB).
 - Docker / native: nothing else to install. ruzstd and both parsers are pure Rust.

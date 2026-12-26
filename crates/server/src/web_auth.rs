@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::{ApiError, AppState, ct_eq};
+use crate::db::types::Ts;
+use crate::db::user;
 use crate::store::PgStore;
 
 /// The session cookie's name (`__Host-`: Secure, Path=/, no Domain, so no other host can set
@@ -30,9 +32,13 @@ use crate::store::PgStore;
 pub const COOKIE: &str = "__Host-magnetar_session";
 /// Session lifetime (and the cookie's Max-Age).
 pub const SESSION_TTL: i64 = 30 * 86400;
+/// Session cookies looked at per request: each unknown one costs a database read, and a browser
+/// sends one (`__Host-`).
+pub const MAX_COOKIES: usize = 3;
 /// Largest sign-in body.
 pub const LOGIN_BODY_LIMIT: usize = 1024;
-/// Failed sign-ins allowed per [`FAIL_WINDOW`], server-wide; beyond, 429.
+/// Failed sign-ins allowed per [`FAIL_WINDOW`], server-wide; beyond, a wrong token gets 429. The
+/// right one always signs in: a stranger must not be able to lock the owner out.
 pub const MAX_FAILED_LOGINS: usize = 5;
 pub const FAIL_WINDOW: Duration = Duration::from_secs(60);
 /// How long a looked-up session is trusted from memory.
@@ -69,7 +75,7 @@ pub struct WebSession {
 }
 
 impl Sessions {
-    /// Wait before another sign-in may be tried, when the failure budget is spent.
+    /// How long wrong tokens are answered 429, when the failure budget is spent.
     fn locked_for(&self, now: Instant) -> Option<Duration> {
         let mut f = self.failures.lock().unwrap();
         while f
@@ -125,7 +131,8 @@ pub fn cookie_id_hash(value: &str) -> Option<[u8; 32]> {
     (raw.len() == 32).then(|| Sha256::digest(&raw).into())
 }
 
-/// Values of the session cookie in the request (only the `__Host-` name counts).
+/// Values of the session cookie in the request (only the `__Host-` name counts), the first
+/// [`MAX_COOKIES`] of them.
 pub fn session_cookies(headers: &HeaderMap) -> Vec<String> {
     headers
         .get_all(header::COOKIE)
@@ -134,6 +141,7 @@ pub fn session_cookies(headers: &HeaderMap) -> Vec<String> {
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
         .filter(|(k, _)| *k == COOKIE)
+        .take(MAX_COOKIES)
         .map(|(_, v)| v.trim().to_string())
         .collect()
 }
@@ -238,44 +246,32 @@ pub async fn lookup(
         let mut entry = match web.sessions.cached(&id, &fp, now, at) {
             Some(e) => e,
             None => {
-                let row: Option<(String, String, i64, i64, i64)> = sqlx::query_as(
-                    "SELECT csrf, token_fp, created_at, expires_at, last_seen FROM web_sessions
-                     WHERE id_hash = $1 AND expires_at > $2",
-                )
-                .bind(&id[..])
-                .bind(now)
-                .fetch_optional(st.store.pool())
-                .await
-                .map_err(db_error)?;
-                let Some((csrf, row_fp, created_at, expires_at, last_seen)) = row else {
+                let row = user::session(&st.store.pools().user, &id, now).await;
+                let Some(row) = row.map_err(db_error)? else {
                     web.sessions.forget(&id);
                     continue;
                 };
-                if !ct_eq(row_fp.as_bytes(), fp.as_bytes()) {
+                if !ct_eq(row.token_fp.as_bytes(), fp.as_bytes()) {
                     continue;
                 }
                 let e = Cached {
                     session: WebSession {
                         id_hash: id,
-                        csrf,
-                        created_at,
-                        expires_at,
+                        csrf: row.csrf,
+                        created_at: row.created_at.0,
+                        expires_at: row.expires_at.0,
                     },
-                    token_fp: row_fp,
+                    token_fp: row.token_fp,
                     fetched: at,
-                    last_seen,
+                    last_seen: row.last_seen_at.0,
                 };
                 web.sessions.remember(e.clone());
                 e
             }
         };
         if now - entry.last_seen >= LAST_SEEN_EVERY {
-            sqlx::query("UPDATE web_sessions SET last_seen = $2 WHERE id_hash = $1")
-                .bind(&id[..])
-                .bind(now)
-                .execute(st.store.pool())
-                .await
-                .map_err(db_error)?;
+            let touched = user::touch_session(&st.store.pools().user, &id, now).await;
+            touched.map_err(db_error)?;
             entry.last_seen = now;
             web.sessions.remember(entry.clone());
         }
@@ -354,18 +350,6 @@ async fn login_inner(st: &AppState, headers: &HeaderMap, body: Body) -> Result<R
             "expected Content-Type: application/json",
         ));
     }
-    if let Some(wait) = web.sessions.locked_for(Instant::now()) {
-        let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-        let mut r = ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many failed sign-ins; try again later",
-        )
-        .into_response();
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
-        return Ok(r);
-    }
     let bytes = axum::body::to_bytes(body, LOGIN_BODY_LIMIT)
         .await
         .map_err(|_| {
@@ -384,7 +368,20 @@ async fn login_inner(st: &AppState, headers: &HeaderMap, body: Body) -> Result<R
         )
     })?;
     if !ct_eq(body.token.trim().as_bytes(), st.token.as_bytes()) {
-        web.sessions.failed(Instant::now());
+        let at = Instant::now();
+        if let Some(wait) = web.sessions.locked_for(at) {
+            let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+            let mut r = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many failed sign-ins; try again later",
+            )
+            .into_response();
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+            return Ok(r);
+        }
+        web.sessions.failed(at);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -397,28 +394,19 @@ async fn login_inner(st: &AppState, headers: &HeaderMap, body: Body) -> Result<R
     let id: [u8; 32] = Sha256::digest(raw).into();
     let csrf = data_encoding::BASE64URL_NOPAD.encode(&rand::random::<[u8; 32]>());
     let expires_at = now + SESSION_TTL;
-    let pool = st.store.pool();
-    sqlx::query("DELETE FROM web_sessions WHERE expires_at <= $1")
-        .bind(now)
-        .execute(pool)
-        .await
-        .map_err(db_error)?;
-    sqlx::query(
-        "INSERT INTO web_sessions (id_hash, csrf, token_fp, created_at, expires_at, last_seen,
-                                   user_agent)
-         VALUES ($1, $2, $3, $4, $5, $4, $6)",
-    )
-    .bind(&id[..])
-    .bind(&csrf)
-    .bind(token_fp(&st.token))
-    .bind(now)
-    .bind(expires_at)
-    .bind(user_agent(headers))
-    .execute(pool)
-    .await
-    .map_err(db_error)?;
-    let info = SessionInfo {
+    let opened = user::Session {
         csrf,
+        token_fp: token_fp(&st.token),
+        created_at: Ts(now),
+        expires_at: Ts(expires_at),
+        last_seen_at: Ts(now),
+    };
+    let agent = user_agent(headers);
+    let created =
+        user::create_session(&st.store.pools().user, &id, &opened, agent.as_deref()).await;
+    created.map_err(db_error)?;
+    let info = SessionInfo {
+        csrf: opened.csrf,
         expires_at,
         created_at: Some(now),
         ntfy: web.ntfy(&st.store).await,
@@ -464,19 +452,11 @@ async fn logout(
         .all
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "yes" | "on"));
-    let pool = st.store.pool();
+    let ended = user::end_sessions(&st.store.pools().user, (!all).then_some(&s.id_hash)).await;
+    ended.map_err(db_error)?;
     if all {
-        sqlx::query("DELETE FROM web_sessions")
-            .execute(pool)
-            .await
-            .map_err(db_error)?;
         web.sessions.forget_all();
     } else {
-        sqlx::query("DELETE FROM web_sessions WHERE id_hash = $1")
-            .bind(&s.id_hash[..])
-            .execute(pool)
-            .await
-            .map_err(db_error)?;
         web.sessions.forget(&s.id_hash);
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
@@ -488,9 +468,7 @@ async fn logout(
 
 /// Rows of `web_sessions` (tests, diagnostics).
 pub async fn count(store: &PgStore) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT count(*) FROM web_sessions")
-        .fetch_one(store.pool())
-        .await
+    user::session_count(&store.pools().user).await
 }
 
 #[cfg(test)]
@@ -525,6 +503,11 @@ mod tests {
         )]);
         // A cookie without the `__Host-` prefix could have been set over plain http: ignored.
         assert_eq!(session_cookies(&m), ["BBB"]);
+        // Each one can cost a database read: the first three only, over all Cookie headers.
+        let many = format!("{COOKIE}=1; other=x; {COOKIE}=2");
+        let more = format!("{COOKIE}=3; {COOKIE}=4");
+        let m = h(&[("cookie", &many), ("cookie", &more)]);
+        assert_eq!(session_cookies(&m), ["1", "2", "3"]);
         let v = data_encoding::BASE64URL_NOPAD.encode(&[7u8; 32]);
         assert_eq!(v.len(), 43);
         assert!(cookie_id_hash(&v).is_some());

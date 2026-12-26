@@ -3,8 +3,8 @@
 //! Per peer: connect (3 s) → BEP 3 handshake with the BEP 10 bit → the peer's handshake (it must
 //! set the bit too) → our extended handshake → the peer's (5 s from the connect) →
 //! every 16 KiB block requested at once → blocks checked and assembled → hash of the raw bytes
-//! (whole peer 10 s). Per hash: ≤ 12 peers, ≤ 4 at once, 30 s. Global: ≤ 150 connection attempts/s and ≤ 350 open
-//! connections (router benchmark, D66),
+//! (whole peer 10 s). Per hash: ≤ 12 peers, ≤ 4 at once, 30 s from the first SYN. Global: ≤ 150
+//! connection attempts/s and ≤ 350 open connections (router benchmark, D66),
 //! 256 MiB of metadata in flight, 4 decodes at once, each priced before it runs (3 × its size
 //! plus 112 B per bencode value, counted without allocating, plus the parse's string bound
 //! `min(3 × metadata_max, 8 × size + 1 MiB)`, D110) and reserved from a decode budget of its own
@@ -18,6 +18,19 @@
 //! Peers are untrusted: every length is checked, unknown messages are skipped within a byte
 //! budget, and nothing here logs a name or path (docs/DHT.md §7.1).
 //!
+//! Pace: an attempt waits for its turn ([`Fetcher::turn`], the D106 [`Pacer`]) before it takes a
+//! connection permit, and a fetch that is cancelled or expires leaves the queue without using a
+//! turn. A hash gets one attempt until its first SYN has left, then `parallel`; hashes under way
+//! go ahead of new ones, so a low rate serves few hashes fully instead of many hardly. A fetch
+//! that sent no SYN is [`PeerError::NotTried`]: it says nothing about the hash.
+//!
+//! Peers that answered another hash lately are dialled first. An `ip:port` that did not answer,
+//! or refused, is not dialled again for [`FetchConfig::dead_for`] (nothing is remembered while a
+//! brake is on: a faulty line makes every peer look dead).
+//!
+//! Connections end with a reset ([`WriteHalf`]), so the router can drop their entry at once
+//! instead of keeping it through TIME_WAIT.
+//!
 //! Header probes (D117, [`FetchConfig::probe`], crawl workers only): the handshake also sets the
 //! BEP 6 Fast Extension bit, `HAVE_NONE` goes before our extended handshake to peers that set it
 //! too, `INTERESTED` goes in the same write as the `ut_metadata` requests, and the peer's
@@ -27,10 +40,10 @@
 //! was before D117.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddrV4;
+use std::net::{IpAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -39,16 +52,19 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::info::{
     InfoError, InfoSummary, output_bound, output_max, parse_info, parse_info_bounded,
 };
 use super::wire::{self, ExtHandshake, MetadataMsg, WireError};
+use crate::api::ConnectStats;
 use crate::dht::addr::AddrFilter;
-use crate::dht::limiter::{Pace, brake_divisor};
+use crate::dht::limiter::{PACER_TICK, Pacer};
+use crate::linebudget::{Kind, Unit};
 use crate::liveness::bencode;
+use crate::netledger::{self, Class, TcpFlow};
 
 /// Largest `extended` message we read (a `data` message is ~50 B of dict + 16 KiB; extended
 /// handshakes are well under 1 KiB in practice).
@@ -103,8 +119,11 @@ pub struct FetchConfig {
     pub handshake_timeout: Duration,
     /// Whole peer session.
     pub peer_timeout: Duration,
-    /// Whole hash, every peer included.
+    /// Whole hash, every peer included, from its first SYN.
     pub hash_budget: Duration,
+    /// Longest wait for the first SYN's turn: past it the hash is given back untried (its peers
+    /// are stale, and the server's lease is running).
+    pub first_turn_wait: Duration,
     pub max_peers: usize,
     pub parallel: usize,
     /// Largest `metadata_size` accepted (BEP 9 sets no limit).
@@ -125,6 +144,10 @@ pub struct FetchConfig {
     pub fake_strikes: u8,
     pub fake_ban: Duration,
     pub fake_cap: usize,
+    /// How long a peer that did not answer (or refused) is not dialled again, and how many are
+    /// remembered; as many peers that answered are, for as long. Zero: none.
+    pub dead_for: Duration,
+    pub dead_cap: usize,
     /// Keep the verified raw bytes in [`Fetched::raw`] (crawl workers upload them for the
     /// server to verify again, D97). Off on the server: the bytes are dropped after parsing.
     pub keep_raw: bool,
@@ -141,6 +164,7 @@ impl Default for FetchConfig {
             handshake_timeout: Duration::from_secs(5),
             peer_timeout: Duration::from_secs(10),
             hash_budget: Duration::from_secs(30),
+            first_turn_wait: Duration::from_secs(600),
             max_peers: 12,
             parallel: 4,
             metadata_max: 16 * 1024 * 1024,
@@ -155,6 +179,8 @@ impl Default for FetchConfig {
             fake_strikes: 3,
             fake_ban: Duration::from_secs(3600),
             fake_cap: 50_000,
+            dead_for: Duration::from_secs(30 * 60),
+            dead_cap: 100_000,
             keep_raw: false,
             probe: false,
         }
@@ -164,6 +190,9 @@ impl Default for FetchConfig {
 /// Why one peer gave nothing. Ordered by how far the session got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PeerError {
+    /// No packet sent: no turn of the pace came in time, or the peer was silent for another
+    /// hash moments ago.
+    NotTried,
     /// Refused before any packet: non-global address (SSRF rule, docs/DHT.md §3.8).
     Filtered,
     Connect,
@@ -184,6 +213,7 @@ pub enum PeerError {
 impl PeerError {
     pub fn code(self) -> &'static str {
         match self {
+            PeerError::NotTried => "not_tried",
             PeerError::Filtered => "filtered",
             PeerError::Connect => "connect",
             PeerError::Timeout => "timeout",
@@ -236,7 +266,7 @@ pub struct Fetched {
     pub v2: Option<[u8; 32]>,
     pub info: InfoSummary,
     pub metadata_size: usize,
-    /// Peers connected to for this hash (successful one included).
+    /// Peers dialled for this hash (successful one included).
     pub peers_tried: usize,
     /// The verified bytes, only with [`FetchConfig::keep_raw`].
     pub raw: Option<Vec<u8>>,
@@ -271,18 +301,27 @@ impl Outcome {
 /// No peer produced verified metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchFailure {
-    /// The furthest any peer got.
+    /// The furthest any peer got; [`PeerError::NotTried`] when no SYN was sent although there
+    /// were peers to dial, or the line had no room for all of them: not a failed attempt.
     pub error: PeerError,
     /// Every peer that sent a usable extended handshake claimed more than `metadata_max`.
     pub oversize: bool,
+    /// Peers dialled, or refused by the address filter.
     pub peers_tried: usize,
     /// Peers not tried because the reputation cache skips them (fake peers, D93).
     pub skipped: usize,
 }
 
 impl FetchFailure {
+    /// Nothing, or not everything, was tried because of our own limits: the hash loses no attempt.
+    pub fn not_tried(&self) -> bool {
+        self.error == PeerError::NotTried
+    }
+
     pub fn code(&self) -> &'static str {
-        if self.peers_tried == 0 && self.skipped > 0 {
+        if self.not_tried() {
+            self.error.code()
+        } else if self.peers_tried == 0 && self.skipped > 0 {
             "fake_peers"
         } else if self.peers_tried == 0 {
             "no_peers"
@@ -427,11 +466,65 @@ pub struct PeerConn {
     #[cfg_attr(not(feature = "probe"), allow(dead_code))]
     pub(crate) rd: BufReader<OwnedReadHalf>,
     #[cfg_attr(not(feature = "probe"), allow(dead_code))]
-    pub(crate) wr: OwnedWriteHalf,
-    pub(crate) _permit: OwnedSemaphorePermit,
+    pub(crate) wr: WriteHalf,
+    #[cfg_attr(not(feature = "probe"), allow(dead_code))]
+    pub(crate) place: ConnPlace,
+}
+
+/// The write half of a peer connection. Dropping it makes the connection end with a reset once
+/// the read half is gone too, whoever closed first: no FIN of ours, so no TIME_WAIT entry in the
+/// router. What the kernel had not sent yet is lost, hence [`PeerConn::close_gently`].
+pub(crate) struct WriteHalf {
+    /// None only while dropping.
+    wr: Option<OwnedWriteHalf>,
+    reset: bool,
+}
+
+impl WriteHalf {
+    fn new(wr: OwnedWriteHalf) -> Self {
+        Self {
+            wr: Some(wr),
+            reset: true,
+        }
+    }
+
+    pub(crate) async fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        match &mut self.wr {
+            Some(w) => w.write_all(b).await,
+            None => Err(std::io::ErrorKind::NotConnected.into()),
+        }
+    }
+}
+
+impl Drop for WriteHalf {
+    fn drop(&mut self) {
+        if let Some(w) = self.wr.take()
+            && self.reset
+        {
+            // Failing leaves an ordinary close.
+            let _ = w.as_ref().set_zero_linger();
+            w.forget();
+        }
+    }
+}
+
+/// What an open connection holds: its place under `max_connections`, and its entry in the
+/// net ledger.
+pub(crate) struct ConnPlace {
+    _permit: OwnedSemaphorePermit,
+    #[cfg_attr(not(feature = "probe"), allow(dead_code))]
+    flow: TcpFlow,
 }
 
 impl PeerConn {
+    /// End this connection with an ordinary close: a peer we serve pieces to gets everything
+    /// that was written (header probes with upload on).
+    #[cfg(feature = "probe")]
+    pub(crate) fn close_gently(&mut self) {
+        self.wr.reset = false;
+        self.place.flow.resets(false);
+    }
+
     /// Both sides set the BEP 6 Fast Extension bit.
     pub fn fast(&self) -> bool {
         self.sent_have_none
@@ -461,7 +554,7 @@ pub struct Handoff {
 /// The connection parts a session returns when asked to keep it.
 struct Live {
     rd: BufReader<OwnedReadHalf>,
-    wr: OwnedWriteHalf,
+    wr: WriteHalf,
     reserved: [u8; 8],
     peer_id: [u8; 20],
     ext: ExtHandshake,
@@ -495,9 +588,10 @@ struct Counters {
     invalid: AtomicU64,
     failed: AtomicU64,
     oversize: AtomicU64,
+    not_tried: AtomicU64,
     peers_tried: AtomicU64,
     connected: AtomicU64,
-    peer_errors: [AtomicU64; 13],
+    peer_errors: [AtomicU64; PEER_ERRORS.len()],
     tcp_bytes_in: AtomicU64,
     tcp_bytes_out: AtomicU64,
     metadata_bytes: AtomicU64,
@@ -505,6 +599,117 @@ struct Counters {
     fake_strikes: AtomicU64,
     fake_banned: AtomicU64,
     fake_skipped: AtomicU64,
+    dead_skipped: AtomicU64,
+    /// Attempts, and those that connected, by [`RANKS`].
+    ranks: [(AtomicU64, AtomicU64); RANKS.len()],
+    connects: Connects,
+    probe_connects: Connects,
+}
+
+/// Places in a hash's dial order, by first place: where the ones that connect are says whether
+/// the order is any good, and what cutting the tail would cost.
+const RANKS: [(usize, &str); 4] = [(0, "1"), (1, "2-4"), (4, "5-12"), (12, "13+")];
+
+fn rank_of(place: usize) -> usize {
+    RANKS
+        .iter()
+        .rposition(|(from, _)| *from <= place)
+        .unwrap_or(0)
+}
+
+/// What the peer sessions of one hash share.
+struct Progress {
+    /// When its first SYN left.
+    first: watch::Sender<Option<Instant>>,
+    /// Peers dialled, or refused by the address filter.
+    tried: AtomicUsize,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            first: watch::Sender::new(None),
+            tried: AtomicUsize::new(0),
+        }
+    }
+
+    fn started(&self) -> bool {
+        self.first.borrow().is_some()
+    }
+
+    fn tried(&self) -> usize {
+        self.tried.load(Ordering::Relaxed)
+    }
+
+    /// Resolves once the first SYN has left.
+    async fn first_syn(&self) -> Instant {
+        let mut rx = self.first.subscribe();
+        let at = rx.wait_for(Option::is_some).await.ok().and_then(|at| *at);
+        match at {
+            Some(at) => at,
+            None => std::future::pending().await, // `self.first` lives: not reached
+        }
+    }
+}
+
+/// A metadata fetch's attempt: its hash, its place in the dial order, and the hash's room on the
+/// line.
+#[derive(Clone, Copy)]
+struct Dial<'a> {
+    hash: &'a Progress,
+    place: usize,
+    room: &'a Unit,
+}
+
+/// See [`ConnectStats`].
+#[derive(Default)]
+struct Connects {
+    attempts: AtomicU64,
+    connected: AtomicU64,
+    timed_out: AtomicU64,
+    refused: AtomicU64,
+    failed: AtomicU64,
+    cancelled: AtomicU64,
+}
+
+impl Connects {
+    fn stats(&self) -> ConnectStats {
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        ConnectStats {
+            attempts: g(&self.attempts),
+            connected: g(&self.connected),
+            timed_out: g(&self.timed_out),
+            refused: g(&self.refused),
+            failed: g(&self.failed),
+            cancelled: g(&self.cancelled),
+        }
+    }
+}
+
+/// An attempt on the wire: counted as cancelled when dropped without an outcome.
+struct Attempt<'a> {
+    c: &'a Connects,
+    done: bool,
+}
+
+impl<'a> Attempt<'a> {
+    fn new(c: &'a Connects) -> Self {
+        add(&c.attempts, 1);
+        Self { c, done: false }
+    }
+
+    fn end(mut self, outcome: &AtomicU64) {
+        self.done = true;
+        add(outcome, 1);
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            add(&self.c.cancelled, 1);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -519,9 +724,16 @@ pub struct FetchStats {
     pub invalid: u64,
     pub failed: u64,
     pub oversize: u64,
+    /// Fetches that sent no SYN (no turn in time, or only peers silent lately); in no other
+    /// count but `hashes`.
+    pub not_tried: u64,
+    /// Peers dialled by metadata fetches, or refused by the address filter.
     pub peers_tried: u64,
-    /// TCP connections that completed.
+    /// TCP connections that completed, header probes' included.
     pub connected: u64,
+    /// Connection attempts of the metadata fetches, and of the header probes.
+    pub connects: ConnectStats,
+    pub probe_connects: ConnectStats,
     /// Peer sessions that ended in each error (`PeerError::code`).
     pub peer_errors: Vec<(String, u64)>,
     pub tcp_bytes_in: u64,
@@ -537,9 +749,16 @@ pub struct FetchStats {
     pub fake_banned: u64,
     pub fake_skipped: u64,
     pub fake_tracked: usize,
+    /// Peers not dialled because they did not answer another attempt lately, and how many such
+    /// peers are remembered.
+    pub dead_skipped: u64,
+    pub dead_tracked: usize,
+    /// Attempts, and those that connected, by place in the hash's dial order.
+    pub ranks: Vec<(String, u64, u64)>,
 }
 
-const PEER_ERRORS: [PeerError; 13] = [
+const PEER_ERRORS: [PeerError; 14] = [
+    PeerError::NotTried,
     PeerError::Filtered,
     PeerError::Connect,
     PeerError::Timeout,
@@ -572,14 +791,21 @@ struct Inner {
     decode_budget: Semaphore,
     /// Permits `decode_budget` was created with.
     decode_units: usize,
-    connects: Mutex<Pace>,
+    pace: Pacer,
+    /// Held by the attempt whose turn is next ([`Fetcher::turn`]).
+    turns: tokio::sync::Mutex<()>,
+    /// Queue of the attempts of hashes with no SYN sent yet: one of them at a time joins `turns`.
+    first_turns: tokio::sync::Mutex<()>,
+    /// No hash sends its first SYN while true ([`Fetcher::set_hold`]).
+    hold: watch::Sender<bool>,
     /// Open TCP connections (a probe's connections hold their permit too, D117).
     conns: Arc<Semaphore>,
     /// While in the future, connection attempts are paced at half the rate (D66).
     braked_until: Mutex<Option<Instant>>,
-    /// Router health brake level (D109): attempts paced at 1/2^level of the rate.
-    brake_level: std::sync::atomic::AtomicU8,
     reputation: Mutex<Reputation>,
+    /// Peers that did not answer lately, and peers that sent their extended handshake lately.
+    dead: Mutex<Recent>,
+    live: Mutex<Recent>,
     c: Counters,
 }
 
@@ -699,6 +925,69 @@ impl Reputation {
         }
     }
 }
+
+/// Peers (`ip:port`: many share an address behind carrier NAT) remembered for `ttl` after their
+/// last entry, at most `cap` entries; the oldest goes first.
+struct Recent {
+    until: HashMap<SocketAddrV4, Instant>,
+    /// Entries in time order; one overtaken by a later entry of its peer is ignored.
+    order: VecDeque<(SocketAddrV4, Instant)>,
+    ttl: Duration,
+    cap: usize,
+}
+
+impl Recent {
+    fn new(ttl: Duration, cap: usize) -> Self {
+        Self {
+            until: HashMap::new(),
+            order: VecDeque::new(),
+            ttl,
+            cap,
+        }
+    }
+
+    fn has(&self, a: &SocketAddrV4, now: Instant) -> bool {
+        self.until.get(a).is_some_and(|u| now < *u)
+    }
+
+    fn insert(&mut self, a: SocketAddrV4, now: Instant) {
+        let until = now + self.ttl;
+        self.until.insert(a, until);
+        self.order.push_back((a, until));
+        while let Some(&(a, u)) = self.order.front() {
+            if now < u && self.order.len() <= self.cap {
+                break;
+            }
+            self.order.pop_front();
+            self.drop_entry(&a, u);
+        }
+    }
+
+    fn drop_entry(&mut self, a: &SocketAddrV4, until: Instant) {
+        if self.until.get(a) == Some(&until) {
+            self.until.remove(a);
+        }
+    }
+
+    fn remove(&mut self, a: &SocketAddrV4) {
+        self.until.remove(a);
+    }
+
+    /// Forget what was entered during the last `span`.
+    fn forget_last(&mut self, span: Duration, now: Instant) {
+        while let Some(&(a, u)) = self.order.back() {
+            if u + span <= now + self.ttl {
+                break;
+            }
+            self.order.pop_back();
+            self.drop_entry(&a, u);
+        }
+    }
+}
+
+/// How far back a line fault discovered now may have made peers look dead: the packet-loss probe
+/// judges two minutes.
+const FAULT_SPAN: Duration = Duration::from_secs(120);
 
 /// Shared by every fetch of a crawler: holds the global bounds.
 #[derive(Clone)]
@@ -856,17 +1145,21 @@ impl Fetcher {
                 decode: Semaphore::new(cfg.decode_parallel.max(1)),
                 decode_budget: Semaphore::new(decode_units),
                 decode_units,
-                connects: Mutex::new(Pace::new(cfg.connects_per_sec.max(1), now)),
+                pace: Pacer::new(cfg.connects_per_sec, now),
+                turns: tokio::sync::Mutex::new(()),
+                first_turns: tokio::sync::Mutex::new(()),
+                hold: watch::Sender::new(false),
                 conns: Arc::new(Semaphore::new(
                     cfg.max_connections.clamp(1, Semaphore::MAX_PERMITS),
                 )),
                 braked_until: Mutex::new(None),
-                brake_level: std::sync::atomic::AtomicU8::new(0),
                 reputation: Mutex::new(Reputation::new(
                     cfg.fake_cap,
                     cfg.fake_strikes,
                     cfg.fake_ban,
                 )),
+                dead: Mutex::new(Recent::new(cfg.dead_for, cfg.dead_cap)),
+                live: Mutex::new(Recent::new(cfg.dead_for, cfg.dead_cap)),
                 c: Counters::default(),
                 cfg,
             }),
@@ -884,10 +1177,34 @@ impl Fetcher {
     /// Set the router health brake level (D109): connection attempts at 1/2^level of the rate
     /// (0 = none, at most [`crate::dht::limiter::MAX_BRAKE_LEVEL`]).
     pub fn set_brake_level(&self, level: u8) {
-        self.inner.brake_level.store(
-            level.min(crate::dht::limiter::MAX_BRAKE_LEVEL),
-            Ordering::Relaxed,
-        );
+        let was = self.brake_level();
+        self.inner.pace.set_level(level);
+        if was == 0 && level > 0 {
+            self.line_fault();
+        }
+    }
+
+    /// The line turned out to be faulty: peers that did not answer in the last two minutes may
+    /// be fine.
+    pub fn line_fault(&self) {
+        let mut dead = self.inner.dead.lock().unwrap();
+        dead.forget_last(FAULT_SPAN, Instant::now());
+    }
+
+    /// While on, no hash sends its first SYN (those under way go on). Its waiting counts toward
+    /// [`FetchConfig::first_turn_wait`].
+    pub fn set_hold(&self, on: bool) {
+        self.inner.hold.send_replace(on);
+    }
+
+    /// Whether `a` did not answer (or refused) an attempt of the last [`FetchConfig::dead_for`].
+    pub fn seems_dead(&self, a: &SocketAddrV4) -> bool {
+        self.inner.dead.lock().unwrap().has(a, Instant::now())
+    }
+
+    /// Whether `a` sent its extended handshake, for any hash, that recently.
+    pub fn seems_live(&self, a: &SocketAddrV4) -> bool {
+        self.inner.live.lock().unwrap().has(a, Instant::now())
     }
 
     pub fn config(&self) -> &FetchConfig {
@@ -907,8 +1224,11 @@ impl Fetcher {
             invalid: g(&c.invalid),
             failed: g(&c.failed),
             oversize: g(&c.oversize),
+            not_tried: g(&c.not_tried),
             peers_tried: g(&c.peers_tried),
             connected: g(&c.connected),
+            connects: c.connects.stats(),
+            probe_connects: c.probe_connects.stats(),
             peer_errors: PEER_ERRORS
                 .iter()
                 .zip(c.peer_errors.iter())
@@ -927,12 +1247,19 @@ impl Fetcher {
             fake_banned: g(&c.fake_banned),
             fake_skipped: g(&c.fake_skipped),
             fake_tracked: self.inner.reputation.lock().unwrap().len(),
+            dead_skipped: g(&c.dead_skipped),
+            dead_tracked: self.inner.dead.lock().unwrap().until.len(),
+            ranks: RANKS
+                .iter()
+                .zip(&c.ranks)
+                .map(|((_, name), (tried, ok))| ((*name).to_string(), g(tried), g(ok)))
+                .collect(),
         }
     }
 
     /// The router health brake level last set ([`Fetcher::set_brake_level`]).
     pub fn brake_level(&self) -> u8 {
-        self.inner.brake_level.load(Ordering::Relaxed)
+        self.inner.pace.level()
     }
 
     /// True while [`Fetcher::brake_until`] halves the attempt rate.
@@ -944,8 +1271,9 @@ impl Fetcher {
             .is_some_and(|u| Instant::now() < u)
     }
 
-    /// Fetch, verify and parse the info dict of `info_hash` from `peers` (tried in order, the
-    /// first `max_peers`, `parallel` at once). Returns on the first verified dict.
+    /// Fetch, verify and parse the info dict of `info_hash` from `peers`, likeliest first: tried
+    /// in order (but peers that answered lately go ahead, and peers that did not are left out),
+    /// the first `max_peers`, `parallel` at once. Returns on the first verified dict.
     pub async fn fetch(
         &self,
         info_hash: [u8; 20],
@@ -987,24 +1315,28 @@ impl Fetcher {
         keep: bool,
         answered: Option<&Mutex<Vec<SocketAddrV4>>>,
     ) -> Result<(Outcome, Option<PeerConn>), FetchFailure> {
-        let started = Instant::now();
         add(&self.inner.c.hashes, 1);
-        let r = tokio::time::timeout(
-            self.inner.cfg.hash_budget,
-            self.fetch_inner(info_hash, peers, keep, answered),
-        )
-        .await
-        .unwrap_or(Err(FetchFailure {
-            error: PeerError::Timeout,
-            oversize: false,
-            peers_tried: peers.len().min(self.inner.cfg.max_peers),
-            skipped: 0,
-        }));
+        let hash = Progress::new();
+        let r = tokio::select! {
+            biased;
+            r = self.fetch_inner(info_hash, peers, keep, answered, &hash) => r,
+            _ = self.out_of_time(&hash) => Err(FetchFailure {
+                error: if hash.started() {
+                    PeerError::Timeout
+                } else {
+                    PeerError::NotTried
+                },
+                oversize: false,
+                peers_tried: hash.tried(),
+                skipped: 0,
+            }),
+        };
         let c = &self.inner.c;
         match &r {
             Ok((Outcome::Ok(f), _)) => {
                 add(&c.ok, 1);
                 add(&c.metadata_bytes, f.metadata_size as u64);
+                let started = hash.first.borrow().unwrap_or_else(Instant::now);
                 add(&c.ok_ms_total, started.elapsed().as_millis() as u64);
                 if f.v2.is_some() {
                     add(&c.hybrid, 1);
@@ -1014,9 +1346,19 @@ impl Fetcher {
             Ok((Outcome::V2Only, _)) => add(&c.v2_only, 1),
             Ok((Outcome::Invalid(_), _)) => add(&c.invalid, 1),
             Err(f) if f.oversize => add(&c.oversize, 1),
+            Err(f) if f.not_tried() => add(&c.not_tried, 1),
             Err(_) => add(&c.failed, 1),
         }
         r
+    }
+
+    /// Resolves when the hash's time is up: no SYN within `first_turn_wait`, or `hash_budget`
+    /// after the first one.
+    async fn out_of_time(&self, hash: &Progress) {
+        let cfg = &self.inner.cfg;
+        if let Ok(at) = tokio::time::timeout(cfg.first_turn_wait, hash.first_syn()).await {
+            tokio::time::sleep_until(at + cfg.hash_budget).await;
+        }
     }
 
     async fn fetch_inner(
@@ -1025,42 +1367,69 @@ impl Fetcher {
         peers: &[SocketAddrV4],
         keep: bool,
         answered: Option<&Mutex<Vec<SocketAddrV4>>>,
+        hash: &Progress,
     ) -> Result<(Outcome, Option<PeerConn>), FetchFailure> {
         let cfg = &self.inner.cfg;
-        // Peers the reputation cache skips do not use up the per-hash cap.
-        let mut skipped = 0usize;
+        // Peers the reputation cache or the dead-peer memory skips do not use up the per-hash cap.
+        let (mut skipped, mut dead) = (0usize, 0usize);
         let list: Vec<SocketAddrV4> = {
             let now = Instant::now();
+            let mut list = peers.to_vec();
+            {
+                let live = self.inner.live.lock().unwrap();
+                list.sort_by_cached_key(|p| !live.has(p, now)); // stable
+            }
             let mut rep = self.inner.reputation.lock().unwrap();
-            peers
-                .iter()
-                .copied()
+            let quiet = self.inner.dead.lock().unwrap();
+            list.into_iter()
                 .filter(|p| {
-                    let s = rep.skipped(p, now);
-                    skipped += usize::from(s);
-                    !s
+                    let fake = rep.skipped(p, now);
+                    let silent = !fake && quiet.has(p, now);
+                    skipped += usize::from(fake);
+                    dead += usize::from(silent);
+                    !fake && !silent
                 })
                 .take(cfg.max_peers)
                 .collect()
         };
         add(&self.inner.c.fake_skipped, skipped as u64);
-        let mut todo = list.into_iter();
+        add(&self.inner.c.dead_skipped, dead as u64);
+        // Room on the line for all of them, or none is dialled; `out_of_time` ends the wait.
+        let ledger = netledger::global();
+        let room = match list.len() {
+            0 => Unit::free(),
+            n => match ledger.start(Kind::Fetch, n, cfg.first_turn_wait).await {
+                Some(room) => room,
+                None => std::future::pending().await,
+            },
+        };
+        let mut todo = list.into_iter().enumerate();
         let mut running = FuturesUnordered::new();
-        let mut tried = 0usize;
         let mut furthest: Option<PeerError> = None;
         let mut sized = 0usize; // peers that told a size with ut_metadata
         let mut oversized = 0usize;
         loop {
-            while running.len() < cfg.parallel.max(1) {
-                let Some(p) = todo.next() else { break };
-                tried += 1;
-                add(&self.inner.c.peers_tried, 1);
-                running.push(self.peer(info_hash, p, keep, answered));
+            // One attempt until the first SYN: a hash that waits for its turn holds one place.
+            let started = hash.started();
+            let width = if started { cfg.parallel.max(1) } else { 1 };
+            while running.len() < width {
+                let Some((place, p)) = todo.next() else { break };
+                let dial = Dial {
+                    hash,
+                    place,
+                    room: &room,
+                };
+                running.push(self.peer(info_hash, p, keep, answered, dial));
             }
-            let Some(r) = running.next().await else { break };
+            let r = tokio::select! {
+                r = running.next() => r,
+                _ = hash.first_syn(), if !started => continue,
+            };
+            let Some(r) = r else { break };
             match r {
                 Ok((raw, id, parsed, conn)) => {
-                    return Ok((self.outcome(info_hash, raw, id, parsed, tried), conn));
+                    let o = self.outcome(info_hash, raw, id, parsed, hash.tried());
+                    return Ok((o, conn));
                 }
                 Err(e) => {
                     if let Some(i) = PEER_ERRORS.iter().position(|x| *x == e) {
@@ -1076,10 +1445,15 @@ impl Fetcher {
                 }
             }
         }
+        let untried = dead > 0 || furthest == Some(PeerError::NotTried);
         Err(FetchFailure {
-            error: furthest.unwrap_or(PeerError::Filtered),
+            error: if untried && !hash.started() || room.cut_short() {
+                PeerError::NotTried
+            } else {
+                furthest.unwrap_or(PeerError::Filtered)
+            },
             oversize: sized > 0 && oversized == sized,
-            peers_tried: tried,
+            peers_tried: hash.tried(),
             skipped,
         })
     }
@@ -1097,47 +1471,138 @@ impl Fetcher {
         outcome_of(sighted, len, raw, id, parsed, tried)
     }
 
-    /// Address filter, the open-connection permit, the attempt pace (slowed while the health
-    /// probe brakes, D66, D109), then the TCP connect.
+    /// The router health brake is on, or [`Fetcher::brake_until`] is.
+    fn slowed(&self) -> bool {
+        self.brake_level() > 0 || self.braked()
+    }
+
+    /// Wait for the turn to dial `addr`: one attempt at a time stands at the head of the queue,
+    /// waits there for a free connection, then for the pace. So nothing is booked in advance: a
+    /// dropped wait costs no turn, a brake slows everything that waits, permits are not held by
+    /// attempts that only wait (one at most), and connections that close together do not let a
+    /// burst of SYNs go. With `first` (the hash has sent none) it queues behind the hashes under
+    /// way: one such attempt at a time joins their queue.
+    async fn turn(
+        &self,
+        addr: &SocketAddrV4,
+        first: bool,
+    ) -> Result<OwnedSemaphorePermit, PeerError> {
+        let i = &self.inner;
+        let _lane = if first {
+            let lane = i.first_turns.lock().await;
+            let mut hold = i.hold.subscribe();
+            let _ = hold.wait_for(|h| !*h).await;
+            Some(lane)
+        } else {
+            None
+        };
+        let _head = i.turns.lock().await;
+        let conns = i.conns.clone();
+        let permit = conns.acquire_owned().await.map_err(|_| PeerError::Closed)?;
+        // Another hash may have found it silent meanwhile.
+        if self.seems_dead(addr) {
+            add(&i.c.dead_skipped, 1);
+            return Err(PeerError::NotTried);
+        }
+        loop {
+            i.pace.set_braked(self.braked());
+            i.pace.refill(Instant::now());
+            if i.pace.try_acquire() {
+                return Ok(permit);
+            }
+            // A quarter of the time between two turns, so a changed brake shows at once.
+            let nap = Duration::from_secs_f64(0.25 / i.pace.effective_rate());
+            tokio::time::sleep(nap.clamp(PACER_TICK, Duration::from_millis(50))).await;
+        }
+    }
+
+    /// Address filter, the attempt's turn ([`Fetcher::turn`]: open connections and pace, D66,
+    /// D109), then the TCP connect. A header probe's attempt has no `dial`.
     async fn connect(
         &self,
         addr: SocketAddrV4,
-    ) -> Result<(TcpStream, OwnedSemaphorePermit), PeerError> {
+        dial: Option<Dial<'_>>,
+        room: &Unit,
+    ) -> Result<(TcpStream, ConnPlace), PeerError> {
+        let c = &self.inner.c;
+        let tried = |d: Dial| {
+            d.hash.tried.fetch_add(1, Ordering::Relaxed);
+            add(&c.peers_tried, 1);
+        };
         if !self.inner.filter.allows(&addr) {
+            dial.map(tried);
             return Err(PeerError::Filtered);
         }
-        let cfg = &self.inner.cfg;
-        // Global bounds (home router NAT, docs/DHT.md §4 step 7): open connections, then the
-        // attempt pace (slowed while the health probe brakes, D66, D109).
-        let permit = self
-            .inner
-            .conns
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| PeerError::Closed)?;
-        let now = Instant::now();
-        let braked = self
-            .inner
-            .braked_until
-            .lock()
-            .unwrap()
-            .is_some_and(|u| now < u);
-        let divisor = brake_divisor(braked, self.inner.brake_level.load(Ordering::Relaxed));
-        let at = self
-            .inner
-            .connects
-            .lock()
-            .unwrap()
-            .reserve_slowed(now, divisor);
-        tokio::time::sleep_until(at).await;
-        let stream = tokio::time::timeout(cfg.connect_timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| PeerError::Connect)?
-            .map_err(|_| PeerError::Connect)?;
-        add(&self.inner.c.connected, 1);
+        let first = dial.is_some_and(|d| !d.hash.started());
+        let permit = self.turn(&addr, first).await?;
+        if !room.take(IpAddr::V4(*addr.ip())) {
+            return Err(PeerError::NotTried);
+        }
+        let slowed = self.slowed();
+        let (connects, class) = match dial {
+            Some(_) => (&c.connects, Class::Metadata),
+            None => (&c.probe_connects, Class::Probe),
+        };
+        let rank = dial.map(|d| &c.ranks[rank_of(d.place)]);
+        if let Some(d) = dial {
+            tried(d);
+            d.hash.first.send_if_modified(|at| {
+                let first = at.is_none();
+                at.get_or_insert_with(Instant::now);
+                first
+            });
+        }
+        if let Some((attempts, _)) = rank {
+            add(attempts, 1);
+        }
+        let attempt = Attempt::new(connects);
+        let mut flow = netledger::global().tcp(class, IpAddr::V4(*addr.ip()));
+        let wait = self.inner.cfg.connect_timeout;
+        // Not while a brake is on: then the silence may be the line's.
+        let dead = || {
+            if !slowed && !self.slowed() {
+                let mut dead = self.inner.dead.lock().unwrap();
+                dead.insert(addr, Instant::now());
+            }
+        };
+        let stream = match tokio::time::timeout(wait, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                attempt.end(&connects.refused);
+                flow.refused();
+                dead();
+                return Err(PeerError::Connect);
+            }
+            Ok(Err(e)) => {
+                attempt.end(match e.kind() {
+                    std::io::ErrorKind::TimedOut => {
+                        dead();
+                        &connects.timed_out
+                    }
+                    _ => &connects.failed,
+                });
+                return Err(PeerError::Connect);
+            }
+            Err(_) => {
+                attempt.end(&connects.timed_out);
+                dead();
+                return Err(PeerError::Connect);
+            }
+        };
+        attempt.end(&connects.connected);
+        if let Some((_, connected)) = rank {
+            add(connected, 1);
+        }
+        flow.connected();
+        flow.resets(true);
+        add(&c.connected, 1);
+        self.inner.dead.lock().unwrap().remove(&addr);
         let _ = stream.set_nodelay(true);
-        Ok((stream, permit))
+        let place = ConnPlace {
+            _permit: permit,
+            flow,
+        };
+        Ok((stream, place))
     }
 
     /// One peer session. Returns the raw bytes, identity and parse result of verified bytes,
@@ -1148,9 +1613,10 @@ impl Fetcher {
         addr: SocketAddrV4,
         keep: bool,
         answered: Option<&Mutex<Vec<SocketAddrV4>>>,
+        dial: Dial<'_>,
     ) -> Result<PeerOut, PeerError> {
         let cfg = &self.inner.cfg;
-        let (stream, permit) = self.connect(addr).await?;
+        let (stream, place) = self.connect(addr, Some(dial), dial.room).await?;
         let connected = Instant::now();
         let mut hs: Option<[u8; 20]> = None;
         let mut ext = false;
@@ -1168,6 +1634,10 @@ impl Fetcher {
         )
         .await
         .unwrap_or(Err(PeerError::Timeout));
+        if ext {
+            let mut live = self.inner.live.lock().unwrap();
+            live.insert(addr, Instant::now());
+        }
         match (&r, hs) {
             (Ok(_), _) => self.inner.reputation.lock().unwrap().clear(&addr),
             // Took the handshake for this hash, never sent the extended one: a strike.
@@ -1198,7 +1668,7 @@ impl Fetcher {
             sent_interested: l.sent_interested,
             rd: l.rd,
             wr: l.wr,
-            _permit: permit,
+            place,
         });
         Ok((raw, id, parsed, conn))
     }
@@ -1209,7 +1679,7 @@ impl Fetcher {
     async fn handshakes(
         &self,
         rd: &mut BufReader<OwnedReadHalf>,
-        wr: &mut OwnedWriteHalf,
+        wr: &mut WriteHalf,
         info_hash: [u8; 20],
         accepted: &mut Option<[u8; 20]>,
         answered: Option<(&Mutex<Vec<SocketAddrV4>>, SocketAddrV4)>,
@@ -1263,7 +1733,8 @@ impl Fetcher {
     ) -> Result<SessionOut, PeerError> {
         let cfg = &self.inner.cfg;
         let c = &self.inner.c;
-        let (rd, mut wr) = stream.into_split();
+        let (rd, wr) = stream.into_split();
+        let mut wr = WriteHalf::new(wr);
         let mut rd = BufReader::with_capacity(32 * 1024, rd);
         // Probing: the peer's piece and choke messages are recorded, not skipped (D117).
         let mut state = PeerState::default();
@@ -1454,20 +1925,23 @@ impl Fetcher {
     /// filter, open-connection cap, attempt pace and brake, peer id and `v` as a metadata
     /// fetch, BEP 6 bit set, `HAVE_NONE` to peers that set it too, our extended handshake and
     /// `INTERESTED`, then the peer's extended handshake (within `handshake_timeout`). No
-    /// metadata is asked for.
+    /// metadata is asked for. The connection comes out of `room`. [`PeerError::NotTried`]: not
+    /// dialled ([`Fetcher::seems_dead`], or no room).
     pub async fn connect_for_probe(
         &self,
         info_hash: [u8; 20],
         addr: SocketAddrV4,
+        room: &Unit,
     ) -> Result<PeerConn, PeerError> {
         let cfg = &self.inner.cfg;
         let c = &self.inner.c;
         if !cfg.probe {
             return Err(PeerError::Filtered);
         }
-        let (stream, permit) = self.connect(addr).await?;
+        let (stream, place) = self.connect(addr, None, room).await?;
         let connected = Instant::now();
-        let (rd, mut wr) = stream.into_split();
+        let (rd, wr) = stream.into_split();
+        let mut wr = WriteHalf::new(wr);
         let mut rd = BufReader::with_capacity(32 * 1024, rd);
         let mut state = PeerState::default();
         let mut discard = DISCARD_BUDGET;
@@ -1511,7 +1985,7 @@ impl Fetcher {
             sent_interested: true,
             rd,
             wr,
-            _permit: permit,
+            place,
         })
     }
 }
@@ -1742,6 +2216,40 @@ mod tests {
     }
 
     #[test]
+    fn recent_peers_expire_and_are_bounded() {
+        let p = |i: u16| SocketAddrV4::new([8, 8, 8, 8].into(), i);
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        let mut r = Recent::new(s(100), 3);
+        r.insert(p(1), t);
+        r.insert(p(2), t + s(10));
+        assert!(r.has(&p(1), t + s(99)) && !r.has(&p(1), t + s(100)));
+        // Entered again: a hundred seconds from then on, and its first entry's end is ignored.
+        r.insert(p(1), t + s(50));
+        r.insert(p(3), t + s(111));
+        assert!(r.has(&p(1), t + s(149)) && !r.has(&p(2), t + s(111)));
+        r.remove(&p(1));
+        assert!(!r.has(&p(1), t + s(111)));
+        // The oldest goes.
+        for i in 10..20 {
+            r.insert(p(i), t + s(112));
+        }
+        assert_eq!((r.until.len(), r.order.len()), (3, 3));
+        assert!(r.has(&p(19), t + s(112)) && !r.has(&p(16), t + s(112)));
+        // Only the last seconds.
+        let mut r = Recent::new(s(100), 9);
+        for i in 0..5 {
+            r.insert(p(i), t + s(u64::from(i) * 10));
+        }
+        r.forget_last(s(20), t + s(40));
+        let left = (0..5).filter(|i| r.has(&p(*i), t + s(40)));
+        assert_eq!(left.collect::<Vec<_>>(), [0, 1, 2]);
+        // Zero: nothing is remembered.
+        let mut r = Recent::new(s(0), 9);
+        r.insert(p(1), t);
+        assert!(!r.has(&p(1), t) && r.order.is_empty());
+    }
+
+    #[test]
     fn peer_id_shape() {
         let id = new_peer_id();
         assert_eq!(&id[..8], &crate::identity::PEER_ID_PREFIX);
@@ -1763,6 +2271,8 @@ mod tests {
         assert_eq!(f.code(), "no_peers");
         f.skipped = 2;
         assert_eq!(f.code(), "fake_peers");
+        f.error = PeerError::NotTried;
+        assert_eq!(f.code(), "not_tried");
         assert!(PeerError::HashMismatch > PeerError::Connect);
     }
 }

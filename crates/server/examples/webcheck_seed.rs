@@ -14,19 +14,30 @@
 //! other network: torrents are written through the server's own write paths, every tracker is
 //! `127.0.0.1:9`, and the keys are throwaway test keys derived from fixed strings.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use magnetar_core::api::ProbeCorrectionRequest;
-use magnetar_core::ingest::{self, IngestOutcome};
+use magnetar_core::dht::Via;
+use magnetar_core::enrich::ids::imdb_num;
+use magnetar_core::hash::InfoHash;
+use magnetar_core::ingest::IngestOutcome;
+use magnetar_core::metainfo::fetch::Fetched;
+use magnetar_core::metainfo::info::{InfoFile, InfoSummary};
 use magnetar_core::model::{
     Liveness, LivenessSource, OverrideAction, ProbeFile, ProbeGame, RawEvent, SavedSearch,
 };
 use magnetar_core::query::SearchQuery;
 use magnetar_core::store::{Store, keys};
 use magnetar_server::PgStore;
+use magnetar_server::db::pools::{self, Pools};
+use magnetar_server::db::probes::{self, Upload, corrections};
+use magnetar_server::db::torrents::{Dict, Supply, insert_dicts};
+use magnetar_server::db::{liveness, migrate, stats as series};
+use magnetar_server::fleet::ingest::via_of;
 use magnetar_server::fleet::proto::ProbeReport;
-use magnetar_server::{probe_fix, probes, stats};
+use magnetar_server::stats;
 use nostr::prelude::*;
 use serde_json::{Value as J, json};
 use sha2::{Digest, Sha256};
@@ -128,8 +139,15 @@ struct Seed {
     store: Arc<PgStore>,
     now: i64,
     n: u64,
+    /// Name and files of every torrent made here, by infohash: what its info dict holds.
+    dicts: HashMap<String, (String, Vec<(String, u64)>)>,
     fixtures: serde_json::Map<String, J>,
     warnings: Vec<String>,
+}
+
+fn hash(h: &str) -> anyhow::Result<InfoHash> {
+    h.parse()
+        .map_err(|_| anyhow::anyhow!("{h} is not an infohash"))
 }
 
 /// A Nostr torrent to publish.
@@ -149,12 +167,89 @@ impl Seed {
     }
 
     fn pool(&self) -> &sqlx::PgPool {
-        self.store.pool()
+        &self.store.pools().crawl
+    }
+
+    /// The verified info dict of a torrent made here, as a crawl brings it. A torrent published
+    /// without a file list is one file with the name of the torrent and `single` bytes.
+    fn fetched(&self, h: &str, single: u64) -> anyhow::Result<Fetched> {
+        let (name, files) = self
+            .dicts
+            .get(h)
+            .with_context(|| format!("{h}: not made here"))?;
+        let one = [(name.clone(), single)];
+        let files = if files.is_empty() { &one[..] } else { files };
+        let mut all_names = vec![name.clone()];
+        all_names.extend(files.iter().map(|f| f.0.clone()));
+        Ok(Fetched {
+            sighted: hash(h)?.0,
+            v1: hash(h)?.0,
+            v2: None,
+            info: InfoSummary {
+                name: name.clone(),
+                files: files
+                    .iter()
+                    .map(|(path, size)| InfoFile {
+                        path: path.clone(),
+                        size: *size,
+                    })
+                    .collect(),
+                total_size: files.iter().map(|f| f.1).sum(),
+                piece_length: Some(4_194_304),
+                private: false,
+                meta_version: None,
+                has_pieces: true,
+                has_file_tree: false,
+                all_names,
+            },
+            metadata_size: 4096,
+            peers_tried: 1,
+            raw: None,
+        })
+    }
+
+    /// Store the info dict of `f` through the server's own write path, fetched `age` seconds ago.
+    /// Nothing happens when the torrent has its dict already. Returns the category it was given.
+    async fn dict(
+        &self,
+        f: &Fetched,
+        via: Via,
+        peers: usize,
+        from: Supply<'_>,
+        age: i64,
+    ) -> anyhow::Result<&'static str> {
+        let (dict, _) = Dict::new(f, via, peers);
+        let category = dict.category.as_str();
+        let mut tx = self.pool().begin().await?;
+        let stored = insert_dicts(&mut tx, &[dict], from).await?;
+        if let Some(d) = stored.first() {
+            sqlx::query(
+                "UPDATE torrents SET fetched_at = to_timestamp($2),
+                     first_seen_at = least(first_seen_at, to_timestamp($2)),
+                     added_at = least(added_at, to_timestamp($2))
+                 WHERE id = $1",
+            )
+            .bind(d.id)
+            .bind(self.now - age)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(category)
+    }
+
+    /// A torrent published on Nostr is also found on the DHT (origin "both").
+    async fn also_dht(&self, h: &str, via: &str, peers: usize, age: i64) -> anyhow::Result<()> {
+        let f = self.fetched(h, 0)?;
+        self.dict(&f, via_of(via), peers, Supply::default(), age)
+            .await?;
+        Ok(())
     }
 
     async fn ingest(&mut self, raw: RawEvent, what: &str) -> anyhow::Result<()> {
-        match ingest::ingest_into(&*self.store, raw, self.now).await? {
-            IngestOutcome::Inserted => {}
+        let page = std::slice::from_ref(&raw);
+        match self.store.ingest_page(page, self.now).await?.pop() {
+            Some(IngestOutcome::Inserted) => {}
             other => self.warnings.push(format!("{what}: {other:?}")),
         }
         Ok(())
@@ -201,6 +296,7 @@ impl Seed {
             .await?;
         let id = raw.id.clone();
         self.ingest(raw, &t.title).await?;
+        self.dicts.insert(h.clone(), (t.title, t.files));
         Ok((h, id))
     }
 
@@ -243,46 +339,29 @@ impl Seed {
         self.ingest(raw, "comment").await
     }
 
-    /// A DHT-only torrent (as the crawler stores one).
+    /// A DHT-only torrent (as the crawler stores one). The server classifies it: a warning says
+    /// when that is not the `category` the fixture was written for.
     async fn dht(
         &mut self,
         title: &str,
         files: &[(String, u64)],
         category: &str,
         via: &str,
-        peers: i32,
+        peers: usize,
         age: i64,
     ) -> anyhow::Result<String> {
         let n = self.next();
         let h = ih(n);
-        let total: u64 = files.iter().map(|f| f.1).sum();
-        let files_json: Vec<J> = files
-            .iter()
-            .map(|(p, s)| json!({"path": p, "size": s}))
-            .collect();
-        let files_text = files
-            .iter()
-            .map(|f| f.0.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        sqlx::query(
-            "INSERT INTO dht_torrents (infohash, title, files, file_count, files_text, total_size,
-                 category, metadata_size, piece_length, first_seen, fetched_at, discovered_via,
-                 peers_seen, classifier_version)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 4096, 4194304, $8, $8, $9, $10, 1)",
-        )
-        .bind(&h)
-        .bind(title)
-        .bind(J::Array(files_json))
-        .bind(files.len() as i32)
-        .bind(files_text)
-        .bind(total as i64)
-        .bind(category)
-        .bind(self.now - age)
-        .bind(via)
-        .bind(peers)
-        .execute(self.pool())
-        .await?;
+        self.dicts
+            .insert(h.clone(), (title.to_string(), files.to_vec()));
+        let f = self.fetched(&h, 0)?;
+        let got = self
+            .dict(&f, via_of(via), peers, Supply::default(), age)
+            .await?;
+        if got != category {
+            self.warnings
+                .push(format!("{title}: classified {got}, meant as {category}"));
+        }
         Ok(h)
     }
 
@@ -294,13 +373,14 @@ impl Seed {
         episode: Option<i32>,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO torrent_media (infohash, media_id, season, episode, method, confidence,
+            "INSERT INTO torrent_media (torrent_id, media_id, season, episode, method, confidence,
                  matcher_version, matched_at)
-             VALUES ($1, $2, $3, $4, 'manual', 1, 1, $5)
-             ON CONFLICT (infohash) DO UPDATE SET media_id = EXCLUDED.media_id,
+             SELECT id, $2, $3, $4, 'manual', 1, 1, to_timestamp($5) FROM torrents
+             WHERE infohash = $1
+             ON CONFLICT (torrent_id) DO UPDATE SET media_id = EXCLUDED.media_id,
                  season = EXCLUDED.season, episode = EXCLUDED.episode",
         )
-        .bind(h)
+        .bind(hash(h)?)
         .bind(media)
         .bind(season)
         .bind(episode)
@@ -310,7 +390,9 @@ impl Seed {
         Ok(())
     }
 
-    /// A stored seed check, fresh for a week (`liveness.enabled=false` keeps the loop idle).
+    /// A stored seed check, fresh for a week (`liveness.enabled=false` keeps the loop idle). The
+    /// server stores it as a check somebody asked for, at the time of the write; the times are
+    /// then moved to where the fixture wants them.
     async fn live(
         &self,
         h: &str,
@@ -319,51 +401,85 @@ impl Seed {
         dht: Option<u32>,
         checked_ago: i64,
     ) -> anyhow::Result<()> {
-        self.store
-            .put_liveness(&Liveness {
-                infohash: h.to_string(),
-                seeders: Some(seeders),
-                leechers: Some(leechers),
-                completed: Some(seeders * 3),
-                dht_peers_est: dht,
-                source: LivenessSource::Udp,
-                trackers_ok: 1,
-                trackers_failed: 1,
-                checked_at: self.now - checked_ago,
-                expires_at: self.now + 7 * DAY,
-            })
-            .await?;
+        let result = Liveness {
+            infohash: h.to_string(),
+            seeders: Some(seeders),
+            leechers: Some(leechers),
+            completed: Some(seeders * 3),
+            dht_peers_est: dht,
+            source: LivenessSource::Udp,
+            trackers_ok: 1,
+            trackers_failed: 1,
+            checked_at: self.now - checked_ago,
+            expires_at: self.now + 7 * DAY,
+        };
+        ensure!(
+            liveness::record_forced(self.pool(), true, &result).await?,
+            "{h}: no such torrent"
+        );
+        sqlx::query(
+            "UPDATE liveness SET checked_at = to_timestamp($2), answered_at = to_timestamp($2),
+                 fresh_until = to_timestamp($3), due_at = to_timestamp($3)
+             WHERE torrent_id = (SELECT id FROM torrents WHERE infohash = $1)",
+        )
+        .bind(hash(h)?)
+        .bind(self.now - checked_ago)
+        .bind(self.now + 7 * DAY)
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 
-    /// `days` of history every 6 h, with steps (a few unanswered points).
+    /// The weekly partitions of `liveness_history` that hold the last 13 weeks: the schema makes
+    /// those from this week on only. Named as the schema names them, so its daily job drops them.
+    async fn history_partitions(&self) -> anyhow::Result<()> {
+        let make: Vec<String> = sqlx::query_scalar(
+            "SELECT format('CREATE TABLE IF NOT EXISTS %I PARTITION OF liveness_history
+                            FOR VALUES FROM (%L) TO (%L)',
+                           'liveness_history_' || to_char(lo, 'YYYYMMDD'), lo, lo + 7)
+             FROM (SELECT date_trunc('week', to_timestamp($1) AT TIME ZONE 'UTC')::date - 7 * i AS lo
+                   FROM generate_series(0, 13) i) w",
+        )
+        .bind(self.now)
+        .fetch_all(self.pool())
+        .await?;
+        for sql in make {
+            // Built by the database from dates only.
+            self.pool().execute(AssertSqlSafe(sql)).await?;
+        }
+        Ok(())
+    }
+
+    /// `days` of history, one point a day, with steps (a few days without an answer). The day of
+    /// the last check keeps the point that check wrote.
     async fn history(&self, h: &str, days: i64, base: i64) -> anyhow::Result<()> {
         let mut at = Vec::new();
         let mut s = Vec::new();
         let mut l = Vec::new();
         let mut p = Vec::new();
-        let points = days * 4;
-        for i in 0..points {
-            let t = self.now - (points - i) * 6 * HOUR;
-            at.push(t);
-            if i % 17 == 5 {
+        for d in 0..days {
+            at.push(self.now - (days - d) * DAY);
+            if d % 17 == 5 {
                 s.push(None);
                 l.push(None);
                 p.push(None);
                 continue;
             }
-            let step = base + (i / 24) * 3 - (i % 24 / 12);
+            let step = base + (d / 6) * 3 - (d % 6) / 3;
             s.push(Some(step.max(0) as i32));
             l.push(Some((step / 6).max(0) as i32));
             p.push(Some((step + 4) as i32));
         }
         sqlx::query(
-            "INSERT INTO liveness_history (infohash, at, seeders, leechers, peers_est)
-             SELECT $1, u.* FROM unnest($2::bigint[], $3::int[], $4::int[], $5::int[])
+            "INSERT INTO liveness_history (torrent_id, day, seeders, leechers, dht_peers_est)
+             SELECT t.id, (to_timestamp(u.at) AT TIME ZONE 'UTC')::date, u.seeders, u.leechers,
+                    u.peers_est
+             FROM torrents t, unnest($2::bigint[], $3::int[], $4::int[], $5::int[])
                   AS u(at, seeders, leechers, peers_est)
+             WHERE t.infohash = $1
              ON CONFLICT DO NOTHING",
         )
-        .bind(h)
+        .bind(hash(h)?)
         .bind(at)
         .bind(s)
         .bind(l)
@@ -373,51 +489,34 @@ impl Seed {
         Ok(())
     }
 
-    /// The info dict a probe backfill lease brings for a Nostr-only torrent (D118): a
-    /// `dht_torrents` row marked as backfill, so its triggers count it under
-    /// `probe_backfill_dht_rows`, not as a DHT discovery. Probes are stored against it.
-    async fn backfill_dict(&self, h: &str) -> anyhow::Result<()> {
-        let mut tx = self.pool().begin().await?;
-        sqlx::query("SELECT set_config('magnetar.origin', 'backfill', true)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO dht_torrents (infohash, title, files, file_count, files_text, total_size,
-                 category, metadata_size, first_seen, fetched_at, discovered_via, peers_seen,
-                 classifier_version, supplied_by)
-             SELECT t.infohash, t.title, t.files, t.file_count, t.files_text,
-                    coalesce(t.total_size, 0), t.category, 4096, t.created_at, $2, 'sample', 2,
-                    1, 'eee'
-             FROM torrents t WHERE t.infohash = $1 ORDER BY t.created_at LIMIT 1
-             ON CONFLICT (infohash) DO NOTHING",
-        )
-        .bind(h)
-        .bind(self.now)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
+    /// A header probe as the worker `eee` uploads it. For a torrent only known from Nostr the
+    /// upload brings the info dict too, as a probe backfill lease does (D118): stored as a
+    /// backfill, so it counts under `probe_backfill_dht_rows`, not as a DHT discovery.
     async fn probe(&mut self, h: &str, files: Vec<ProbeFile>, what: &str) -> anyhow::Result<()> {
-        self.backfill_dict(h).await?;
-        let o = probes::store(
-            self.pool(),
-            "eee",
-            vec![probes::Upload {
-                infohash: h.to_string(),
-                report: ProbeReport {
-                    v: magnetar_core::probe::PROBE_VERSION,
-                    status: "ok".into(),
-                    bytes_in: 262_144,
-                    uploaded: 0,
-                    peers: 2,
-                    files,
-                },
-            }],
-            self.now,
-        )
-        .await?;
+        let f = self.fetched(h, files.first().map_or(0, |f| f.size))?;
+        let from = Supply {
+            worker: Some("eee"),
+            backfill: true,
+            ..Default::default()
+        };
+        self.dict(&f, Via::Sample, 2, from, 0).await?;
+        let report = ProbeReport {
+            v: magnetar_core::probe::PROBE_VERSION,
+            status: "ok".into(),
+            bytes_in: 262_144,
+            uploaded: 0,
+            peers: 2,
+            files,
+        };
+        let upload = match Upload::new("eee", &f, report) {
+            Ok(u) => u,
+            Err(refused) => {
+                self.warnings
+                    .push(format!("probe {what}: refused: {}", refused.0));
+                return Ok(());
+            }
+        };
+        let o = probes::finish(self.pool(), "eee", &[upload], &[]).await?;
         if o.stored != 1 {
             self.warnings.push(format!(
                 "probe {what}: stored {} rejected {}",
@@ -808,22 +907,27 @@ async fn main() -> anyhow::Result<()> {
     c.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm").await?;
     c.close().await?;
 
-    let store = Arc::new(PgStore::connect(&target, 5).await?);
-    store.migrate().await?;
+    // The schema first, on a connection without the limits of the pools.
+    let mut c = pools::maintenance(&target).await?;
+    migrate::run(&mut c).await?;
+    c.close().await?;
+    let store = Arc::new(PgStore::new(Pools::connect(&target, 5).await?));
     let mut s = Seed {
         store: store.clone(),
         now: a.now,
         n: 0,
+        dicts: HashMap::new(),
         fixtures: serde_json::Map::new(),
         warnings: Vec::new(),
     };
+    s.history_partitions().await?;
     seed(&mut s).await?;
 
     let out = J::Object(std::mem::take(&mut s.fixtures));
     std::fs::write(&a.out, serde_json::to_string_pretty(&out)?)
         .with_context(|| format!("write {}", a.out.display()))?;
-    let torrents: i64 = sqlx::query_scalar("SELECT count(*) FROM torrent_infohashes")
-        .fetch_one(store.pool())
+    let torrents: i64 = sqlx::query_scalar("SELECT count(*) FROM torrents")
+        .fetch_one(s.pool())
         .await?;
     println!(
         "seeded {} ({} torrents, now = {}); fixtures in {}",
@@ -905,7 +1009,6 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
     st.set_setting(keys::LIVENESS_ENABLED, "\"false\"").await?;
     st.set_override(&hexkey(&blocked), Some(OverrideAction::Block))
         .await?;
-    st.bump_graph_version().await?;
     s.fixture(
         "keys",
         json!({
@@ -925,10 +1028,10 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO media (kind, imdb, title, year, end_year, genres, rating, votes,
                  runtime_min, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10)) RETURNING id",
         )
         .bind(m.kind)
-        .bind(m.imdb)
+        .bind(imdb_num(m.imdb).map(|n| n as i32))
         .bind(m.title)
         .bind(m.year)
         .bind((m.kind != "movie").then_some(m.year + 3))
@@ -953,8 +1056,8 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
                 "tmdb_id": 900_000 + i as u32, "title": m.title, "overview": overview,
                 "tagline": null, "poster_path": null, "backdrop_path": null});
             sqlx::query(
-                "INSERT INTO media_extra (media_id, source, lang, json, fetched_at)
-                 VALUES ($1, 'tmdb', $2, $3, $4)",
+                "INSERT INTO media_extra (media_id, source, lang, doc, fetched_at)
+                 VALUES ($1, 'tmdb', $2, $3, to_timestamp($4))",
             )
             .bind(id)
             .bind(lang)
@@ -1016,7 +1119,7 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
              "kinds": ["forced"], "name": "Español (forzados)"}
         ]
     }))?;
-    if let Err(e) = probe_fix::correct(s.pool(), &w1, &req, now).await {
+    if let Err(e) = corrections::correct(s.pool(), hash(&w1)?, &req).await {
         s.warnings.push(format!("W1 corrections: {e:?}"));
     }
     // The probe changes: the commentary track (same place, same audio count) gets another name,
@@ -1098,19 +1201,7 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
             age: 10 * DAY,
         })
         .await?;
-    sqlx::query(
-        "INSERT INTO dht_torrents (infohash, title, files, file_count, files_text, total_size,
-             category, metadata_size, first_seen, fetched_at, discovered_via, peers_seen,
-             classifier_version)
-         VALUES ($1, $2, $3, 1, $2, $4, 'application', 4096, $5, $5, 'get_peers', 40, 1)",
-    )
-    .bind(&w3)
-    .bind(w3_title)
-    .bind(json!([{"path": w3_title, "size": 6 * GB}]))
-    .bind((6 * GB) as i64)
-    .bind(now - 9 * DAY)
-    .execute(s.pool())
-    .await?;
+    s.also_dht(&w3, "get_peers", 40, 9 * DAY).await?;
     s.live(&w3, 311, 12, Some(400), HOUR).await?;
     s.fixture("W3", json!({"infohash": w3, "title": w3_title}));
 
@@ -1730,13 +1821,19 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
                 "video",
             ),
         };
+        // The server classifies a dict by its files.
+        let file = match cat {
+            "audio" => format!("{title}/01 - Track.flac"),
+            "application" => title.clone(),
+            _ => format!("{title}.mkv"),
+        };
         let h = s
             .dht(
                 &title,
-                &[(format!("{title}.mkv"), GB + i as u64 * 10 * MB)],
+                &[(file, GB + i as u64 * 10 * MB)],
                 cat,
                 vias[i % 3],
-                (i % 30) as i32,
+                i % 30,
                 (i as i64 % 40) * DAY + i as i64 * 600,
             )
             .await?;
@@ -1751,33 +1848,16 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
     }
     // Twenty Nostr torrents also on the DHT ("both").
     let both: Vec<String> = sqlx::query_scalar(
-        "SELECT t.infohash FROM torrents t WHERE t.category = 'video'
-         AND NOT EXISTS (SELECT 1 FROM dht_torrents d WHERE d.infohash = t.infohash)
-         GROUP BY t.infohash ORDER BY t.infohash LIMIT 20",
+        "SELECT encode(t.infohash, 'hex') FROM torrents t
+         WHERE t.fetched_at IS NULL
+           AND EXISTS (SELECT 1 FROM listings l
+                       WHERE l.torrent_id = t.id AND l.category = 'video')
+         ORDER BY t.infohash LIMIT 20",
     )
     .fetch_all(s.pool())
     .await?;
     for (i, h) in both.iter().enumerate() {
-        let (title, size): (String, i64) = sqlx::query_as(
-            "SELECT title, coalesce(total_size, 0) FROM torrents WHERE infohash = $1 LIMIT 1",
-        )
-        .bind(h)
-        .fetch_one(s.pool())
-        .await?;
-        sqlx::query(
-            "INSERT INTO dht_torrents (infohash, title, files, file_count, files_text, total_size,
-                 category, metadata_size, first_seen, fetched_at, discovered_via, peers_seen,
-                 classifier_version)
-             VALUES ($1, $2, $3, 1, $2, $4, 'video', 4096, $5, $5, $6, 5, 1)",
-        )
-        .bind(h)
-        .bind(&title)
-        .bind(json!([{"path": title, "size": size}]))
-        .bind(size)
-        .bind(now - (i as i64 + 1) * DAY)
-        .bind(vias[i % 3])
-        .execute(s.pool())
-        .await?;
+        s.also_dht(h, vias[i % 3], 5, (i as i64 + 1) * DAY).await?;
     }
     s.fixture(
         "counts",
@@ -1855,9 +1935,9 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
             values.push(v);
         }
         sqlx::query(
-            "INSERT INTO stats_series (metric, bucket, value)
-             SELECT $1, u.b, u.v FROM unnest($2::bigint[], $3::bigint[]) AS u(b, v)
-             ON CONFLICT (metric, bucket) DO UPDATE SET value = EXCLUDED.value",
+            "INSERT INTO stats_series (metric, bucket_at, value)
+             SELECT $1, to_timestamp(u.b), u.v FROM unnest($2::bigint[], $3::bigint[]) AS u(b, v)
+             ON CONFLICT (metric, bucket_at) DO UPDATE SET value = EXCLUDED.value",
         )
         .bind(*metric)
         .bind(buckets)
@@ -1865,7 +1945,7 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
         .execute(s.pool())
         .await?;
     }
-    stats::recompute_published(s.pool()).await?;
+    series::published(s.pool(), now).await?;
 
     // ---- relays -----------------------------------------------------------------------------
     #[allow(clippy::type_complexity)]
@@ -1973,9 +2053,10 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
     ];
     for (i, (url, source, events, torrents, err, cc, asn)) in relays.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO relays (url, source, enabled, last_ok, last_err, consecutive_failures,
-                 next_try_at, events_found, torrents_found, geo_cc, geo_asn, geo_checked_at)
-             VALUES ($1, $2, true, $3, $4, $5, 0, $6, $7, $8, $9, $10)
+            "INSERT INTO relays (url, source, enabled, last_ok_at, last_error,
+                 consecutive_failures, events_found, torrents_found, geo_cc, geo_asn,
+                 geo_checked_at)
+             VALUES ($1, $2, true, to_timestamp($3), $4, $5, $6, $7, $8, $9, to_timestamp($10))
              ON CONFLICT (url) DO NOTHING",
         )
         .bind(url)
@@ -2068,8 +2149,8 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
                 }
             }
             sqlx::query(
-                "INSERT INTO geo_counts_hourly (layer, metric, bucket, cc, asn, value)
-                 SELECT $1, $2, u.b, u.cc, u.asn, u.v
+                "INSERT INTO geo_counts_hourly (layer, metric, bucket_at, cc, asn, value)
+                 SELECT $1, $2, to_timestamp(u.b), u.cc, u.asn, u.v
                  FROM unnest($3::bigint[], $4::text[], $5::int[], $6::bigint[])
                       AS u(b, cc, asn, v)",
             )
@@ -2096,26 +2177,28 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
         (12322, "Free SAS"),
     ];
     for (asn, org) in as_names {
-        sqlx::query("INSERT INTO geo_as_names (asn, org, updated_at) VALUES ($1, $2, $3)")
-            .bind(asn)
-            .bind(org)
-            .bind(now - DAY)
-            .execute(s.pool())
-            .await?;
+        sqlx::query(
+            "INSERT INTO geo_as_names (asn, org, updated_at) VALUES ($1, $2, to_timestamp($3))",
+        )
+        .bind(asn)
+        .bind(org)
+        .bind(now - DAY)
+        .execute(s.pool())
+        .await?;
     }
     sqlx::query(
-        "INSERT INTO meta (key, value) VALUES ('crawl_map_since', $1)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        "INSERT INTO app_state (key, num) VALUES ('crawl_map_since', $1)
+         ON CONFLICT (key) DO UPDATE SET num = EXCLUDED.num, updated_at = now()",
     )
     .bind(now - 20 * DAY)
     .execute(s.pool())
     .await?;
 
     // ---- probe backfill queue ---------------------------------------------------------------
-    let unprobed: Vec<String> = sqlx::query_scalar(
-        "SELECT ti.infohash FROM torrent_infohashes ti
-         WHERE NOT EXISTS (SELECT 1 FROM probe_attrs p WHERE p.infohash = ti.infohash)
-         ORDER BY ti.infohash LIMIT 40",
+    let unprobed: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.id FROM torrents t
+         WHERE NOT EXISTS (SELECT 1 FROM probes p WHERE p.torrent_id = t.id)
+         ORDER BY t.infohash LIMIT 40",
     )
     .fetch_all(s.pool())
     .await?;
@@ -2126,42 +2209,36 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
         Some("timeout"),
         None,
     ];
-    for (i, h) in unprobed.iter().enumerate() {
-        let rank = -(now - i as i64 * 100);
+    for (i, id) in unprobed.iter().enumerate() {
+        // `probe_queue.state`: 0 waiting, 1 leased until `due`, 2 retry at `due`, 3 closed.
         #[allow(clippy::type_complexity)]
-        let (due, attempts, outcome, worker, leased, expires): (
+        let (state, due, attempts, outcome, worker, leased): (
+            i16,
             Option<i64>,
             i16,
             Option<&str>,
             Option<&str>,
             Option<i64>,
-            Option<i64>,
         ) = match i % 8 {
-            0..=2 => (Some(rank), 0, None, None, None, None),
-            3 => (
-                Some(now + 60),
-                1,
-                None,
-                Some("eee"),
-                Some(now - 60),
-                Some(now + 600),
-            ),
-            4 => (Some(now + 3600), 2, Some("timeout"), None, None, None),
-            _ => (None, 3, outcomes[i % outcomes.len()], None, None, None),
+            0..=2 => (0, None, 0, None, None, None),
+            3 => (1, Some(now + 600), 1, None, Some("eee"), Some(now - 60)),
+            4 => (2, Some(now + 3600), 2, Some("timeout"), None, None),
+            _ => (3, None, 3, outcomes[i % outcomes.len()], None, None),
         };
         sqlx::query(
-            "INSERT INTO probe_backfill (infohash, rank, due_at, attempts, last_outcome, worker,
-                 leased_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+            "INSERT INTO probe_queue (torrent_id, rank, state, due_at, attempts, last_outcome,
+                 worker, leased_at)
+             VALUES ($1, $2, $3, to_timestamp($4), $5, $6, $7, to_timestamp($8))
+             ON CONFLICT DO NOTHING",
         )
-        .bind(h)
-        .bind(rank)
+        .bind(id)
+        .bind(now - i as i64 * 100)
+        .bind(state)
         .bind(due)
         .bind(attempts)
         .bind(outcome)
         .bind(worker)
         .bind(leased)
-        .bind(expires)
         .execute(s.pool())
         .await?;
     }
@@ -2170,10 +2247,16 @@ async fn seed(s: &mut Seed) -> anyhow::Result<()> {
     // the rows. Written here instead: the detail shows "Trackers (2)" and "Check now" scrapes
     // only 127.0.0.1:9 (DHT-only torrents have none; the check server runs with
     // MAGNETAR_LIVENESS_FALLBACK_TRACKERS=false, so nothing public is asked for them).
-    sqlx::query("UPDATE torrents SET trackers = $1 WHERE cardinality(trackers) = 0")
-        .bind(TRACKERS.iter().map(|t| t.to_string()).collect::<Vec<_>>())
-        .execute(s.pool())
-        .await?;
+    // With a tracker to scrape, a checker without DHT may have them too (`liveness.dht_only`).
+    sqlx::query(
+        "WITH named AS (UPDATE listings SET trackers = $1 WHERE cardinality(trackers) = 0
+                        RETURNING torrent_id)
+         UPDATE liveness SET dht_only = false
+         WHERE torrent_id IN (SELECT torrent_id FROM named) AND dht_only",
+    )
+    .bind(TRACKERS.iter().map(|t| t.to_string()).collect::<Vec<_>>())
+    .execute(s.pool())
+    .await?;
 
     s.fixture(
         "notes",

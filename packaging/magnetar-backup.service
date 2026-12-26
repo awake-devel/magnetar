@@ -10,6 +10,10 @@ Description=Magnetar database dump (scripts/backup.sh)
 Type=oneshot
 Environment=MAGNETAR_BACKUP_DEST=backuphost:/srv/magnetar-backups
 Environment=MAGNETAR_BACKUP_KEEP=7
+# Besides those, the last dump of each of this many earlier weeks (0 = none).
+Environment=MAGNETAR_BACKUP_KEEP_WEEKLY=4
+# A dump much smaller than the one before is kept as *.dump.small and the unit fails each night until
+# you have looked at it: docs/DOCKER.md "Backups".
 # "sudo -n docker" when the user is not in the docker group (needs NOPASSWD for docker);
 # quote the whole assignment then: Environment="DOCKER=sudo -n docker".
 Environment=DOCKER=docker

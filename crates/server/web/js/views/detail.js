@@ -6,7 +6,17 @@
 
 import { ApiError, ihSegment, isAborted, isOffline, userMessage } from "../api.js";
 import { h, magnetLink, untrusted } from "../dom.js";
-import { cachedAgo, formatAge, formatBytes, formatTimestamp, peersText, shortKey, stripHtml } from "../format.js";
+import {
+  cachedAgo,
+  commentsLeftOut,
+  formatAge,
+  formatBytes,
+  formatCount,
+  formatTimestamp,
+  peersText,
+  shortKey,
+  stripHtml,
+} from "../format.js";
 import { icon } from "../icons.js";
 import { attrDetails, categoryLabel, hasPublisher, sourceLabel } from "../labels.js";
 import { npub } from "../nip19.js";
@@ -412,8 +422,10 @@ export function mount(el, { params, ctx }) {
     if (description.trim() !== "") out.push(section("Description", h("div", { class: "description" }, untrusted(description))));
     const comments = d.comments ?? [];
     if (comments.length > 0) {
+      const leftOut = commentsLeftOut(comments.length, d.comments_total);
       out.push(section(
-        `Comments (${comments.length})`,
+        `Comments (${formatCount(Math.max(comments.length, d.comments_total ?? 0))})`,
+        leftOut && h("p", { class: "muted small", text: leftOut }),
         h(
           "ul",
           { class: "plain-list comments" },

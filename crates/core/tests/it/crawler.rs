@@ -888,3 +888,162 @@ async fn a_full_page_in_one_second_does_not_end_the_backfill() {
         relay.reqs().len() - before
     );
 }
+
+/// A relay visited up to `t0 - 10_000`, whose history is done, and `n` torrents since then, ten seconds
+/// apart, newest first.
+async fn behind(n: u32, t0: i64) -> (FakeRelay, MemStore, Vec<RawEvent>) {
+    let publisher = Keys::generate();
+    let missed: Vec<RawEvent> = (0..n)
+        .map(|i| torrent(&publisher, i, t0 - 100 - i64::from(i) * 10))
+        .collect();
+    let b = Behaviour {
+        page_clamp: 20,
+        ..Behaviour::default()
+    };
+    let relay = FakeRelay::start(missed.clone(), b).await;
+    let store = MemStore::default();
+    for kind in [KIND_TORRENT, KIND_TORRENT_COMMENT, KIND_COMMENT] {
+        let c = Cursor {
+            relay: relay.url.clone(),
+            kind,
+            newest_seen: Some(t0 - 10_000),
+            backfill_until: None,
+            backfill_done: true,
+            sweep: None,
+        };
+        store.put_cursor(&c).await.unwrap();
+    }
+    (relay, store, missed)
+}
+
+fn not_stored(store: &MemStore, events: &[RawEvent]) -> usize {
+    store.with(|i| {
+        events
+            .iter()
+            .filter(|e| !i.torrents.contains_key(&e.id))
+            .count()
+    })
+}
+
+/// The `until` of every torrent page a relay was asked for since the REQ number `from`.
+fn untils(relay: &FakeRelay, from: usize) -> Vec<Option<i64>> {
+    relay.reqs()[from..]
+        .iter()
+        .filter(|f| kinds_of(f) == [2003])
+        .map(|f| f["until"].as_i64())
+        .collect()
+}
+
+/// CRW-1: a forward sweep that is cut short goes on where it stopped, and `newest_seen` moves only
+/// when it ends (D9).
+#[tokio::test]
+async fn an_interrupted_forward_sweep_goes_on_where_it_stopped() {
+    let t0 = now();
+    let (relay, store, missed) = behind(200, t0).await;
+    let c = CrawlConfig {
+        overlap_secs: 60,
+        ..cfg(&[&relay.url])
+    };
+    let cursor = || store.cursor(&relay.url, KIND_TORRENT).unwrap();
+    // The relay refuses the 4th page twice, which ends the visit.
+    relay.close(&[4, 5]);
+    crawl_once(&store, &c).await.unwrap();
+    let left = not_stored(&store, &missed);
+    assert!((1..=150).contains(&left), "{left}");
+    let open = cursor();
+    let sweep = open.sweep.expect("the sweep is open");
+    assert_eq!(open.newest_seen, Some(t0 - 10_000), "there is a gap");
+    assert_eq!(sweep.top, missed[0].created_at);
+    assert_eq!(sweep.low, missed[missed.len() - left - 1].created_at);
+
+    // Something new, published while we were away, comes first; then the rest of the gap.
+    let newer = torrent(&Keys::generate(), 900, t0 - 5);
+    relay.add([newer.clone()]);
+    let from = relay.reqs().len();
+    // The refusal has worn off.
+    crawled(&store, &relay.url, true, 0, t0 - 1).await;
+    crawl_once(&store, &c).await.unwrap();
+    assert_eq!(not_stored(&store, &missed), 0);
+    assert_eq!(not_stored(&store, std::slice::from_ref(&newer)), 0);
+    let done = cursor();
+    assert_eq!((done.newest_seen, done.sweep), (Some(t0 - 5), None));
+    let asked = untils(&relay, from);
+    assert_eq!(asked[0], None, "the head first");
+    let resumed = asked.iter().position(|u| *u == Some(sweep.low)).unwrap();
+    assert!(
+        asked[resumed..].iter().all(|u| u.unwrap() <= sweep.low),
+        "{asked:?}"
+    );
+}
+
+/// The place is saved with every page, after its events.
+#[tokio::test]
+async fn a_sweep_saves_its_place_after_every_page() {
+    let t0 = now();
+    let (relay, store, missed) = behind(100, t0).await;
+    crawl_once(&store, &cfg(&[&relay.url])).await.unwrap();
+    assert_eq!(not_stored(&store, &missed), 0);
+    let lows: Vec<Option<i64>> = store.with(|i| {
+        i.cursor_writes
+            .iter()
+            .filter(|c| c.kind == KIND_TORRENT)
+            .skip(1)
+            .map(|c| c.sweep.map(|s| s.low))
+            .collect()
+    });
+    assert!(lows.len() >= 5, "{lows:?}");
+    assert_eq!(lows.last(), Some(&None));
+    let open: Vec<i64> = lows.iter().flatten().copied().collect();
+    assert_eq!(open.len(), lows.len() - 1);
+    assert!(open.is_sorted_by(|a, b| a > b), "{open:?}");
+}
+
+/// More new events above an open sweep than the look at the head may read: they are not lost, a whole
+/// sweep follows.
+#[tokio::test]
+async fn a_long_head_does_not_leave_a_gap() {
+    let t0 = now();
+    let (relay, store, mut events) = behind(300, t0).await;
+    let middle = events[150].created_at;
+    let open = Cursor {
+        sweep: Some(Sweep {
+            top: middle,
+            low: events[200].created_at,
+        }),
+        ..store.cursor(&relay.url, KIND_TORRENT).unwrap()
+    };
+    store.put_cursor(&open).await.unwrap();
+    let c = CrawlConfig {
+        overlap_secs: 0,
+        ..cfg(&[&relay.url])
+    };
+    crawl_once(&store, &c).await.unwrap();
+    let done = store.cursor(&relay.url, KIND_TORRENT).unwrap();
+    assert_eq!(
+        (done.newest_seen, done.sweep),
+        (Some(events[0].created_at), None)
+    );
+    // What the cursor called read was not asked for; all the rest is there.
+    let claimed = events.drain(151..200).collect::<Vec<_>>();
+    assert_eq!(not_stored(&store, &events), 0);
+    assert_eq!(not_stored(&store, &claimed), claimed.len());
+}
+
+/// Events dated after now are refused and say nothing about what was read: `low` never passes `top`.
+#[tokio::test]
+async fn a_page_from_the_future_does_not_open_a_sweep() {
+    let t0 = now();
+    let (relay, store, missed) = behind(30, t0).await;
+    let publisher = Keys::generate();
+    relay.add((0..40).map(|i| torrent(&publisher, 500 + i, t0 + 50_000 + i64::from(i))));
+    crawl_once(&store, &cfg(&[&relay.url])).await.unwrap();
+    assert_eq!(not_stored(&store, &missed), 0);
+    store.with(|i| {
+        for s in i.cursor_writes.iter().filter_map(|c| c.sweep) {
+            assert!(s.low <= s.top && s.top <= now(), "{s:?}");
+        }
+    });
+    let done = store.cursor(&relay.url, KIND_TORRENT).unwrap();
+    assert_eq!(done.sweep, None);
+    assert!(done.newest_seen.unwrap() <= now());
+}

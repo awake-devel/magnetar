@@ -8,7 +8,8 @@
 //! Pagination (D8): `until = min(created_at)` of the previous page, inclusive, deduplicated by id and
 //! strictly decreasing; a page with no new event ends a sweep. Cursors (D9): `newest_seen` is only
 //! advanced when a forward sweep reached its `since` bound, so an interrupted sweep leaves no gap;
-//! `backfill_until` is persisted after every page.
+//! `backfill_until` and `sweep` (how far an unfinished forward sweep got) are persisted after every
+//! page, so the next run goes on from there.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -18,7 +19,7 @@ use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
-use crate::ingest::{IngestOutcome, ingest_into};
+use crate::ingest::{IngestOutcome, pages};
 use crate::model::*;
 use crate::netaddr::AddrPolicy;
 use crate::relay::{CONNECT_TIMEOUT, RelayConn};
@@ -55,6 +56,11 @@ const TOP_PUBLISHERS: usize = 500;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Forward sweeps are bounded by `since`; this only guards against a relay ignoring it.
 const MAX_FORWARD_PAGES: usize = 1000;
+/// Pages spent on what is new above an unfinished sweep, before the sweep goes on: fresh events
+/// first, but never all of the time.
+const MAX_HEAD_PAGES: usize = 4;
+/// Why a sweep stopped: it asked for as many pages as it may.
+const PAGE_CAP: &str = "page cap";
 /// Pages per targeted query (comments of new torrents, metadata batch).
 const MAX_TARGET_PAGES: usize = 5;
 /// Extra time given to a relay task past the deadline before it is dropped.
@@ -224,11 +230,9 @@ pub async fn crawl_once<S: Store + ?Sized>(
 
     // Relay hints and legacy kind-3 relay maps seen in ingested events.
     let hints: Vec<(String, &'static str)> = ctx.hints.lock().unwrap().drain().collect();
-    for (url, source) in hints {
-        if let Err(e) = store.upsert_relay(&url, source).await {
-            ctx.error(&url, &e.to_string());
-            break;
-        }
+    let found: Vec<(&str, &str)> = hints.iter().map(|(url, s)| (url.as_str(), *s)).collect();
+    if let Err(e) = store.upsert_relays(&found).await {
+        ctx.error("relay hints", &e.to_string());
     }
 
     let mut report = ctx.report.into_inner().unwrap();
@@ -285,10 +289,11 @@ async fn select_relays_trusted<S: Store + ?Sized>(
         if !(url.starts_with("ws://") || url.starts_with("wss://")) || seeds.contains_key(&url) {
             continue;
         }
-        store.upsert_relay(&url, "seed").await?;
         let pos = seeds.len();
         seeds.insert(url, pos);
     }
+    let listed: Vec<(&str, &str)> = seeds.keys().map(|url| (url.as_str(), "seed")).collect();
+    store.upsert_relays(&listed).await?;
 
     // NIP-65 write relays of known publishers (oversized lists are already excluded by the store).
     let publishers = store.publishers(TOP_PUBLISHERS).await?;
@@ -300,11 +305,11 @@ async fn select_relays_trusted<S: Store + ?Sized>(
             }
         }
     }
-    for url in freq.keys() {
-        if !infos.contains_key(url) && !seeds.contains_key(url) {
-            store.upsert_relay(url, "nip65").await?;
-        }
-    }
+    let listed: Vec<(&str, &str)> = (freq.keys())
+        .filter(|url| !infos.contains_key(*url) && !seeds.contains_key(*url))
+        .map(|url| (url.as_str(), "nip65"))
+        .collect();
+    store.upsert_relays(&listed).await?;
 
     // (events_found, next_try_at, seed position, publishers listing it, url, trusted)
     let mut cands: Vec<(u64, i64, usize, u32, String, bool)> = Vec::new();
@@ -585,6 +590,7 @@ impl<'a, S: Store + ?Sized> Ctx<'a, S> {
                 newest_seen: None,
                 backfill_until: None,
                 backfill_done: false,
+                sweep: None,
             }))
     }
 
@@ -596,6 +602,9 @@ impl<'a, S: Store + ?Sized> Ctx<'a, S> {
     }
 
     /// Everything since `newest_seen - overlap`. Never-crawled streams are left to backfill.
+    ///
+    /// A sweep that was cut short goes on where it stopped, after a short look at what is new above
+    /// it. If there is too much of that, a whole sweep follows the unfinished one.
     async fn forward_sweep(
         &self,
         run: &mut RelayRun,
@@ -607,27 +616,95 @@ impl<'a, S: Store + ?Sized> Ctx<'a, S> {
         let Some(newest) = cur.newest_seen else {
             return Ok(());
         };
-        let mut pager = Pager::new(
-            vec![base],
-            Some(newest - self.cfg.overlap_secs),
-            None,
-            self.cfg.page_limit,
-            MAX_FORWARD_PAGES,
-        );
-        let mut max_seen = newest;
+        if let Some(open) = cur.sweep {
+            let head = self.head(run, &base, open.top, deadline).await?;
+            if let Some(top) = head {
+                cur.sweep = Some(Sweep { top, ..open });
+                self.save_cursor(&cur).await?;
+            }
+            self.sweep_down(run, &mut cur, newest, &base, deadline)
+                .await?;
+            if head.is_some() {
+                return Ok(());
+            }
+        }
+        let newest = cur.newest_seen.unwrap_or(newest);
+        self.sweep_down(run, &mut cur, newest, &base, deadline)
+            .await
+    }
+
+    /// What came after `top`. Returns the newest moment read, or none when it was more than
+    /// [`MAX_HEAD_PAGES`]: there would be a second gap, which the cursor cannot hold.
+    async fn head(
+        &self,
+        run: &mut RelayRun,
+        base: &Value,
+        top: i64,
+        deadline: Instant,
+    ) -> Result<Option<i64>, Halt> {
+        let since = Some(top - self.cfg.overlap_secs);
+        let bases = vec![base.clone()];
+        let mut pager = Pager::new(bases, since, None, self.cfg.page_limit, MAX_HEAD_PAGES);
+        let mut newest = top;
         loop {
             match pager.next(run, deadline).await? {
                 Step::Page {
                     events,
                     max_created,
                 } => {
-                    max_seen = max_seen.max(max_created.min(self.now));
+                    newest = newest.max(max_created.min(self.now));
                     self.ingest_all(run, events).await?;
                     self.comments_of_new(run, deadline, false).await?;
                 }
+                Step::Exhausted => return Ok(Some(newest)),
+                Step::Stopped(reason, _) if reason == PAGE_CAP => return Ok(None),
+                Step::Stopped(reason, events) => {
+                    self.ingest_all(run, events).await?;
+                    return Err(Halt::Soft(reason));
+                }
+            }
+        }
+    }
+
+    /// From the top, or from where the open sweep stopped, down to `newest - overlap`. The events of a
+    /// page are stored before the cursor says that they were read.
+    async fn sweep_down(
+        &self,
+        run: &mut RelayRun,
+        cur: &mut Cursor,
+        newest: i64,
+        base: &Value,
+        deadline: Instant,
+    ) -> Result<(), Halt> {
+        let mut pager = Pager::new(
+            vec![base.clone()],
+            Some(newest - self.cfg.overlap_secs),
+            cur.sweep.map(|s| s.low),
+            self.cfg.page_limit,
+            MAX_FORWARD_PAGES,
+        );
+        let mut top = cur.sweep.map_or(newest, |s| s.top);
+        loop {
+            match pager.next(run, deadline).await? {
+                Step::Page {
+                    events,
+                    max_created,
+                } => {
+                    top = top.max(max_created.min(self.now));
+                    self.ingest_all(run, events).await?;
+                    // The last page needs no write of its own. A page dated after now, which is
+                    // refused, leaves `low` above `top`: nothing was read yet.
+                    let low = pager.until.filter(|low| !pager.finished && *low <= top);
+                    if let Some(low) = low {
+                        cur.sweep = Some(Sweep { top, low });
+                        self.save_cursor(cur).await?;
+                    }
+                    self.comments_of_new(run, deadline, false).await?;
+                }
                 Step::Exhausted => {
-                    cur.newest_seen = Some(max_seen);
-                    return self.save_cursor(&cur).await;
+                    cur.newest_seen = Some(top);
+                    cur.sweep = None;
+                    return self.save_cursor(cur).await;
                 }
                 Step::Stopped(reason, events) => {
                     self.ingest_all(run, events).await?;
@@ -729,36 +806,36 @@ impl<'a, S: Store + ?Sized> Ctx<'a, S> {
     }
 
     async fn ingest_all(&self, run: &mut RelayRun, events: Vec<RawEvent>) -> Result<(), Halt> {
-        for ev in events {
-            self.ingest_one(run, ev).await?;
+        for page in pages(&events) {
+            // Fresh clock: a long run must not reject events that are only "future" against its
+            // start.
+            let outcomes = (self.store.ingest_page(page, crate::now()).await)
+                .map_err(|e| Halt::Hard(format!("store: {e}")))?;
+            for (ev, outcome) in page.iter().zip(outcomes) {
+                self.count(run, ev, outcome);
+            }
         }
         Ok(())
     }
 
-    async fn ingest_one(&self, run: &mut RelayRun, ev: RawEvent) -> Result<(), Halt> {
-        let (id, kind) = (ev.id.clone(), ev.kind);
-        let hints = relay_hints(&ev);
-        // Fresh clock: a long run must not reject events that are only "future" against its start.
-        let outcome = ingest_into(self.store, ev, crate::now())
-            .await
-            .map_err(|e| Halt::Hard(format!("store: {e}")))?;
+    fn count(&self, run: &mut RelayRun, ev: &RawEvent, outcome: IngestOutcome) {
         let mut r = self.report.lock().unwrap();
         r.events_seen += 1;
         match outcome {
             IngestOutcome::Inserted => {
                 r.inserted += 1;
                 run.found += 1;
-                match kind {
+                match ev.kind {
                     KIND_TORRENT => {
                         run.torrents += 1;
-                        run.new_torrents.push(id);
+                        run.new_torrents.push(ev.id.clone());
                     }
                     KIND_TORRENT_COMMENT | KIND_COMMENT => r.comments += 1,
                     _ => r.metadata_events += 1,
                 }
                 drop(r);
                 let mut h = self.hints.lock().unwrap();
-                for hint in hints {
+                for hint in relay_hints(ev) {
                     if h.len() >= MAX_HINTS {
                         break;
                     }
@@ -768,7 +845,6 @@ impl<'a, S: Store + ?Sized> Ctx<'a, S> {
             IngestOutcome::Duplicate => r.duplicates += 1,
             IngestOutcome::Rejected(_) => r.rejected += 1,
         }
-        Ok(())
     }
 
     /// Kinds 0/3/10000/10002/1984/30007 for the root, then its follows and the top publishers, from
@@ -1004,7 +1080,7 @@ impl Pager {
     /// One page. None: nothing new in it, `until` was stepped down, ask again.
     async fn round(&mut self, run: &mut RelayRun, deadline: Instant) -> Result<Option<Step>, Halt> {
         if self.pages >= self.max_pages {
-            return Ok(Some(Step::Stopped("page cap".into(), Vec::new())));
+            return Ok(Some(Step::Stopped(PAGE_CAP.into(), Vec::new())));
         }
         let Some(conn) = run.conn.as_mut() else {
             return Err(Halt::Hard("not connected".into()));

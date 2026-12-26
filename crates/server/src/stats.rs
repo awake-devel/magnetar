@@ -1,7 +1,7 @@
 //! Charts for the app (ARCHITECTURE.md D47, docs/STATS.md): breakdowns counted by the search
-//! index's facets (cross-filtered like D44), activity series from `stats_series`, a health
-//! summary. Answers are small and cached for a minute or two; the series are written by
-//! triggers (new infohashes, new relays), the daemons (`bump`) and [`stats_loop`].
+//! index's facets (cross-filtered like D44), the names and windows of the activity series, and
+//! the caches of the answers, which are small and kept a minute or two. The series themselves,
+//! the health summary and their loop are `crate::db::stats`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -9,18 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use magnetar_core::api::{
-    Breakdown, BreakdownRequest, BreakdownSet, CrawlerStatus, Graph, RelayHealth, StatsHealth,
-    Timeseries, TimeseriesPoint, TimeseriesSet,
+    Breakdown, BreakdownRequest, BreakdownSet, Graph, StatsHealth, TimeseriesPoint, TimeseriesSet,
 };
 use magnetar_core::error::{Error, Result};
-use sqlx::{FromRow, PgPool};
-use tokio::sync::watch;
 
-use crate::daemons::stop_requested;
-use crate::liveness::LivenessService;
 use crate::search_index::collect::FacetTally;
 use crate::search_index::sorted_counts;
-use crate::store::{PgStore, db};
+use crate::store::PgStore;
 
 /// Counters (events per hour).
 pub const TORRENTS_ADDED: &str = "torrents_added";
@@ -34,7 +29,11 @@ pub const DHT_BLOCKED: &str = "dht_blocked";
 pub const RELAYS_DISCOVERED: &str = "relays_discovered";
 pub const CRAWL_EVENTS: &str = "crawl_events";
 pub const LIVENESS_CHECKS: &str = "liveness_checks";
-/// Per day only, recomputed from `liveness_schedule.born` (first publication of an infohash).
+/// Dicts fetched again for the probe backfill that gave a listed torrent its DHT row (D118): no
+/// discoveries, so not in `dht_torrents_added`. Written by the statement that stores dicts
+/// (`db::torrents`).
+pub const PROBE_BACKFILL_DHT_ROWS: &str = "probe_backfill_dht_rows";
+/// Per day only: torrents by the day they were first published.
 pub const TORRENTS_PUBLISHED: &str = "torrents_published";
 /// Gauges.
 pub const DB_SIZE: &str = "db_size";
@@ -55,8 +54,7 @@ pub const METRICS: &[&str] = &[
     crate::crawlmap::ROUTE_SERIES[3],
     crate::crawlmap::ROUTE_SERIES[4],
     crate::crawlmap::ROUTE_SERIES[5],
-    // D118: DHT rows a probe backfill added for Nostr-only torrents (not discoveries).
-    crate::probe_backfill::DHT_ROWS_SERIES,
+    PROBE_BACKFILL_DHT_ROWS,
     TORRENTS_TOTAL,
     TORRENTS_PUBLISHED,
     RELAYS_DISCOVERED,
@@ -114,15 +112,13 @@ const DAY_MAX: i64 = 3650 * DAY;
 /// Hourly rows are kept this long (the day view sums them).
 pub const KEEP_DAYS: i64 = 800;
 
-/// Gauges are sampled this often; the daily `torrents_published` and pruning run hourly.
-const SAMPLE_EVERY: Duration = Duration::from_secs(600);
-const RECOMPUTE_EVERY: Duration = Duration::from_secs(3600);
-
-/// A small TTL cache of shared answers. Two requests missing at once both compute (no
-/// stampede guard: answers are cheap and identical).
+/// A small TTL cache of shared answers. Requests that miss at once wait for the first of them; when
+/// that one fails or is given up, the next one computes.
 pub struct Cache<V> {
     ttl: Duration,
     map: Mutex<HashMap<String, (Instant, Arc<V>)>>,
+    /// The keys somebody computes now.
+    running: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl<V> Cache<V> {
@@ -130,7 +126,14 @@ impl<V> Cache<V> {
         Self {
             ttl,
             map: Mutex::default(),
+            running: Mutex::default(),
         }
+    }
+
+    fn fresh(&self, key: &str) -> Option<Arc<V>> {
+        let map = self.map.lock().unwrap();
+        let (at, v) = map.get(key)?;
+        (at.elapsed() < self.ttl).then(|| v.clone())
     }
 
     pub async fn get_or<F, Fut>(&self, key: String, compute: F) -> Result<Arc<V>>
@@ -138,10 +141,17 @@ impl<V> Cache<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V>>,
     {
-        if let Some((at, v)) = self.map.lock().unwrap().get(&key)
-            && at.elapsed() < self.ttl
-        {
-            return Ok(v.clone());
+        if let Some(v) = self.fresh(&key) {
+            return Ok(v);
+        }
+        let turn = {
+            let mut running = self.running.lock().unwrap();
+            running.retain(|_, turn| Arc::strong_count(turn) > 1);
+            running.entry(key.clone()).or_default().clone()
+        };
+        let _turn = turn.lock().await;
+        if let Some(v) = self.fresh(&key) {
+            return Ok(v);
         }
         let v = Arc::new(compute().await?);
         let mut map = self.map.lock().unwrap();
@@ -179,22 +189,6 @@ impl Default for StatsService {
             graphs: Cache::new(GRAPH_TTL),
             swarms: Cache::new(SWARM_TTL),
         }
-    }
-}
-
-/// Add `n` to the current hour of counter `metric`. A failure is logged, never returned: a
-/// chart is not worth failing a crawl or a seed check for.
-pub async fn bump(pool: &PgPool, metric: &str, n: i64) {
-    if n <= 0 {
-        return;
-    }
-    if let Err(e) = sqlx::query("SELECT stats_bump($1, $2)")
-        .bind(metric)
-        .bind(n)
-        .execute(pool)
-        .await
-    {
-        tracing::warn!("stats: {metric}: {e}");
     }
 }
 
@@ -329,7 +323,7 @@ pub async fn breakdown(
                 }
                 async move {
                     let (_, mut t) = store
-                        .facet_tallies(&q2, &[facet.to_string()], now)
+                        .facet_tallies(&q2, &[facet.to_string()])
                         .await?
                         .ok_or_else(gone)?;
                     Ok::<_, Error>(t.pop().unwrap_or_default())
@@ -337,7 +331,7 @@ pub async fn breakdown(
             });
             // The passes run side by side on the blocking pool.
             let (first, own_tallies) = futures::future::try_join(
-                async { store.facet_tallies(&q, &names, now).await?.ok_or_else(gone) },
+                async { store.facet_tallies(&q, &names).await?.ok_or_else(gone) },
                 futures::future::try_join_all(own_passes),
             )
             .await?;
@@ -378,7 +372,7 @@ pub async fn breakdown(
     Ok(Some(set))
 }
 
-fn bucket_secs(bucket: &str) -> Result<i64> {
+pub(crate) fn bucket_secs(bucket: &str) -> Result<i64> {
     match bucket {
         "hour" => Ok(HOUR),
         "day" => Ok(DAY),
@@ -402,7 +396,7 @@ pub fn window(bucket: i64, since: Option<i64>, now: i64) -> (i64, i64) {
 }
 
 /// Every bucket start from `since` to `until` (exclusive), each with the summed value or 0.
-fn fill(since: i64, until: i64, step: i64, rows: &[(i64, i64)]) -> Vec<TimeseriesPoint> {
+pub(crate) fn fill(since: i64, until: i64, step: i64, rows: &[(i64, i64)]) -> Vec<TimeseriesPoint> {
     let by: HashMap<i64, i64> = rows.iter().copied().collect();
     (0..)
         .map(|i| since + i * step)
@@ -429,47 +423,22 @@ pub fn running_total(added: &[TimeseriesPoint], current: i64) -> Vec<TimeseriesP
         .collect()
 }
 
-async fn counter_rows(
-    pool: &PgPool,
-    metric: &str,
-    step: i64,
-    since: i64,
-) -> Result<Vec<(i64, i64)>> {
-    sqlx::query_as(
-        "SELECT (bucket / $2) * $2 AS at, sum(value)::bigint FROM stats_series
-         WHERE metric = $1 AND bucket >= $3 GROUP BY 1 ORDER BY 1",
-    )
-    .bind(metric)
-    .bind(step)
-    .bind(since)
-    .fetch_all(pool)
-    .await
-    .map_err(db)
+/// A checked timeseries request.
+pub(crate) struct SeriesRequest {
+    pub(crate) step: i64,
+    pub(crate) names: Vec<&'static str>,
+    pub(crate) since: i64,
+    pub(crate) until: i64,
+    /// Of the answer cache.
+    pub(crate) key: String,
 }
 
-/// Last sample of each bucket.
-async fn gauge_rows(pool: &PgPool, metric: &str, step: i64, since: i64) -> Result<Vec<(i64, i64)>> {
-    sqlx::query_as(
-        "SELECT DISTINCT ON (bucket / $2) (bucket / $2) * $2 AS at, value FROM stats_series
-         WHERE metric = $1 AND bucket >= $3 ORDER BY bucket / $2, bucket DESC",
-    )
-    .bind(metric)
-    .bind(step)
-    .bind(since)
-    .fetch_all(pool)
-    .await
-    .map_err(db)
-}
-
-/// `GET /api/v1/stats/timeseries`.
-pub async fn timeseries(
-    pool: &PgPool,
-    svc: &StatsService,
+pub(crate) fn series_request(
     metrics: &[String],
     bucket: &str,
     since: Option<i64>,
     now: i64,
-) -> Result<Arc<TimeseriesSet>> {
+) -> Result<SeriesRequest> {
     let step = bucket_secs(bucket)?;
     let mut names: Vec<&'static str> = Vec::new();
     for m in metrics {
@@ -485,288 +454,49 @@ pub async fn timeseries(
     }
     let (since, until) = window(step, since, now);
     let key = format!("{}|{bucket}|{since}", names.join(","));
-    svc.series
-        .get_or(key, || async move {
-            let mut series = Vec::with_capacity(names.len());
-            for name in names {
-                series.push(one_series(pool, name, step, since, until).await?);
-            }
-            Ok(TimeseriesSet {
-                since,
-                until,
-                series,
-            })
-        })
-        .await
-}
-
-async fn one_series(
-    pool: &PgPool,
-    name: &str,
-    step: i64,
-    since: i64,
-    until: i64,
-) -> Result<Timeseries> {
-    let bucket = |s: i64| if s == HOUR { "hour" } else { "day" }.to_string();
-    let counter = |points| Timeseries {
-        metric: name.to_string(),
-        kind: "counter".into(),
-        bucket: bucket(step),
-        points,
-    };
-    Ok(match name {
-        TORRENTS_PUBLISHED => {
-            // Kept per day: an hour view gets days.
-            let since = since.div_euclid(DAY) * DAY;
-            let rows = counter_rows(pool, name, DAY, since).await?;
-            Timeseries {
-                bucket: "day".into(),
-                ..counter(fill(since, until, DAY, &rows))
-            }
-        }
-        DB_SIZE => Timeseries {
-            metric: name.to_string(),
-            kind: "gauge".into(),
-            bucket: bucket(step),
-            points: gauge_rows(pool, name, step, since)
-                .await?
-                .into_iter()
-                .map(|(at, value)| TimeseriesPoint { at, value })
-                .collect(),
-        },
-        TORRENTS_TOTAL => {
-            let rows = counter_rows(pool, TORRENTS_ADDED, step, since).await?;
-            let current: i64 = sqlx::query_scalar(
-                "SELECT coalesce((SELECT value FROM meta WHERE key = 'infohash_count'), 0)",
-            )
-            .fetch_one(pool)
-            .await
-            .map_err(db)?;
-            Timeseries {
-                kind: "gauge".into(),
-                ..counter(running_total(&fill(since, until, step, &rows), current))
-            }
-        }
-        _ => counter(fill(
-            since,
-            until,
-            step,
-            &counter_rows(pool, name, step, since).await?,
-        )),
+    Ok(SeriesRequest {
+        step,
+        names,
+        since,
+        until,
+        key,
     })
-}
-
-#[derive(FromRow)]
-struct RelayRow {
-    total: i64,
-    enabled: i64,
-    ok_24h: i64,
-    failing: i64,
-    productive: i64,
-}
-
-#[derive(FromRow)]
-struct CountsRow {
-    torrents: i64,
-    attrs: i64,
-    media_linked: i64,
-}
-
-/// `GET /api/v1/stats/health`.
-pub async fn health(
-    store: &PgStore,
-    svc: &StatsService,
-    liveness: &LivenessService,
-    crawler: &Mutex<CrawlerStatus>,
-    now: i64,
-) -> Result<Arc<StatsHealth>> {
-    svc.health
-        .get_or(String::new(), || async {
-            let pool = store.pool();
-            let r: RelayRow = sqlx::query_as(
-                "SELECT count(*) AS total, count(*) FILTER (WHERE enabled) AS enabled,
-                        count(*) FILTER (WHERE last_ok > $1 - 86400) AS ok_24h,
-                        count(*) FILTER (WHERE enabled AND consecutive_failures > 0
-                                         AND next_try_at > $1) AS failing,
-                        count(*) FILTER (WHERE events_found > 0) AS productive
-                 FROM relays",
-            )
-            .bind(now)
-            .fetch_one(pool)
-            .await
-            .map_err(db)?;
-            // Index-only counts of two narrow tables (the infohash count is trigger-kept).
-            let c: CountsRow = sqlx::query_as(
-                "SELECT coalesce((SELECT value FROM meta WHERE key = 'infohash_count'), 0) AS torrents,
-                        (SELECT count(*) FROM torrent_attrs) AS attrs,
-                        (SELECT count(*) FROM torrent_media) AS media_linked",
-            )
-            .fetch_one(pool)
-            .await
-            .map_err(db)?;
-            let u = |v: i64| u64::try_from(v).unwrap_or(0);
-            let live = match liveness.stats(store, now).await {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    tracing::warn!("stats health: liveness: {e}");
-                    None
-                }
-            };
-            Ok(StatsHealth {
-                torrents: u(c.torrents),
-                liveness: live,
-                search_index: store.search_index_status().await,
-                relays: RelayHealth {
-                    total: u(r.total),
-                    enabled: u(r.enabled),
-                    ok_24h: u(r.ok_24h),
-                    failing: u(r.failing),
-                    productive: u(r.productive),
-                },
-                crawler: crawler.lock().unwrap().clone(),
-                media_linked: u(c.media_linked),
-                attrs_missing: u(c.torrents - c.attrs),
-                computed_at: now,
-                dht: None,
-            })
-        })
-        .await
-}
-
-/// Torrents added before the counters existed (D47 migration), from `events.received_at` of
-/// each infohash's first event. Runs once (marked `stats_backfilled` in `meta`).
-pub async fn backfill(pool: &PgPool) -> Result<Option<u64>> {
-    let mut tx = pool.begin().await.map_err(db)?;
-    // Locks the marker row, so two servers on one database cannot both count.
-    let since: Option<i64> =
-        sqlx::query_scalar("SELECT value FROM meta WHERE key = 'stats_since' FOR UPDATE")
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-    let done: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'stats_backfilled')")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
-    let Some(since) = since.filter(|_| !done) else {
-        return Ok(None);
-    };
-    let n = sqlx::query(
-        "INSERT INTO stats_series AS s (metric, bucket, value)
-         SELECT 'torrents_added', (f.at / 3600) * 3600, count(*)
-         FROM (SELECT min(e.received_at) AS at FROM torrents t JOIN events e ON e.id = t.event_id
-               GROUP BY t.infohash) f
-         WHERE f.at < $1 GROUP BY 2
-         ON CONFLICT (metric, bucket) DO UPDATE SET value = s.value + EXCLUDED.value",
-    )
-    .bind(since)
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?
-    .rows_affected();
-    sqlx::query("INSERT INTO meta (key, value) VALUES ('stats_backfilled', $1)")
-        .bind(magnetar_core::now())
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    tx.commit().await.map_err(db)?;
-    Ok(Some(n))
-}
-
-/// Replace the daily `torrents_published` counts (an old event arriving late moves a day).
-pub async fn recompute_published(pool: &PgPool) -> Result<()> {
-    let mut tx = pool.begin().await.map_err(db)?;
-    sqlx::query("DELETE FROM stats_series WHERE metric = $1")
-        .bind(TORRENTS_PUBLISHED)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    // Nostr publications only: DHT rows fill `liveness_schedule` too (D50), and counting them
-    // would show every DHT discovery as a torrent published on its first-seen day.
-    sqlx::query(
-        "INSERT INTO stats_series (metric, bucket, value)
-         SELECT $1, (s.born / 86400) * 86400, count(*) FROM liveness_schedule s
-         JOIN torrent_infohashes ti ON ti.infohash = s.infohash AND ti.events > 0 GROUP BY 2",
-    )
-    .bind(TORRENTS_PUBLISHED)
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?;
-    tx.commit().await.map_err(db)
-}
-
-/// Gauges for the current hour (replacing an earlier sample of the same hour).
-pub async fn sample_gauges(pool: &PgPool, now: i64) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO stats_series (metric, bucket, value)
-         VALUES ($1, $2, pg_database_size(current_database()))
-         ON CONFLICT (metric, bucket) DO UPDATE SET value = EXCLUDED.value",
-    )
-    .bind(DB_SIZE)
-    .bind(now.div_euclid(HOUR) * HOUR)
-    .execute(pool)
-    .await
-    .map_err(db)?;
-    Ok(())
-}
-
-pub async fn prune(pool: &PgPool, now: i64) -> Result<u64> {
-    Ok(
-        sqlx::query("DELETE FROM stats_series WHERE bucket < $1 AND metric <> $2")
-            .bind(now - KEEP_DAYS * DAY)
-            .bind(TORRENTS_PUBLISHED)
-            .execute(pool)
-            .await
-            .map_err(db)?
-            .rows_affected(),
-    )
-}
-
-/// `serve` daemon: the one-off backfill, then gauges every 10 min, the daily publication
-/// counts and pruning hourly.
-pub async fn stats_loop(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
-    let work = async {
-        match backfill(&pool).await {
-            Ok(Some(n)) => tracing::info!("stats: backfilled torrents_added ({n} hours)"),
-            Ok(None) => {}
-            Err(e) => tracing::warn!("stats: backfill: {e}"),
-        }
-    };
-    tokio::select! {
-        _ = work => {}
-        _ = stop_requested(&mut shutdown) => return,
-    }
-    let mut last_recompute: Option<Instant> = None;
-    loop {
-        let now = magnetar_core::now();
-        let work = async {
-            if let Err(e) = sample_gauges(&pool, now).await {
-                tracing::warn!("stats: gauges: {e}");
-            }
-            if last_recompute.is_none_or(|t| t.elapsed() >= RECOMPUTE_EVERY) {
-                last_recompute = Some(Instant::now());
-                if let Err(e) = recompute_published(&pool).await {
-                    tracing::warn!("stats: torrents_published: {e}");
-                }
-                if let Err(e) = prune(&pool, now).await {
-                    tracing::warn!("stats: prune: {e}");
-                }
-            }
-        };
-        tokio::select! {
-            _ = work => {}
-            _ = stop_requested(&mut shutdown) => return,
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(SAMPLE_EVERY) => {}
-            _ = stop_requested(&mut shutdown) => return,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two requests for an answer that is not there: one computes, the other waits for it. When the
+    /// first is given up, the second computes.
+    #[tokio::test]
+    async fn an_answer_is_computed_once_at_a_time() {
+        let cache = Arc::new(Cache::<u32>::new(Duration::from_secs(60)));
+        let runs = Arc::new(Mutex::new(0));
+        let ask = |key: &str| {
+            let (cache, runs, key) = (cache.clone(), runs.clone(), key.to_string());
+            tokio::spawn(async move {
+                let compute = || async {
+                    let n = {
+                        let mut runs = runs.lock().unwrap();
+                        *runs += 1;
+                        *runs
+                    };
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(n)
+                };
+                *cache.get_or(key, compute).await.unwrap()
+            })
+        };
+        let (a, b) = (ask("x"), ask("x"));
+        assert_eq!((a.await.unwrap(), b.await.unwrap()), (1, 1));
+
+        let (gone, waits, other) = (ask("y"), ask("y"), ask("z"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        gone.abort();
+        assert_eq!((other.await.unwrap(), waits.await.unwrap()), (3, 4));
+        assert_eq!(*runs.lock().unwrap(), 4);
+    }
 
     #[test]
     fn top_and_rest() {

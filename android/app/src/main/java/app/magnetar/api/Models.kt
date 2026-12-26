@@ -192,6 +192,9 @@ data class SearchQuery(
     companion object {
         const val DEFAULT_LIMIT = 50
         const val MAX_LIMIT = 200
+
+        /** `magnetar_core::query::MAX_OFFSET`: the server refuses a larger offset (D110). */
+        const val MAX_OFFSET = 10_000
     }
 }
 
@@ -266,6 +269,8 @@ data class SearchPage(
     val source: String = "",
     /** `total` is a lower bound ("1,000+", D43). */
     @SerialName("total_is_lower_bound") val totalIsLowerBound: Boolean = false,
+    /** The server's search index is still being built: torrents are missing. */
+    val partial: Boolean = false,
 )
 
 /** A saved search stored on the server (D77). `id` 0 = create. */
@@ -382,7 +387,10 @@ data class EventRef(
     val trust: Int = 0,
 )
 
-/** A seed check's answer (D17/D45); `source` is `udp`, `http`, `dht`, `dht_values` or `none`. */
+/**
+ * A seed check's answer (D17/D45); `source` is `udp`, `http`, `dht`, `dht_values` or `none`. With
+ * `discovery` it is no check: [dhtPeersEst] peers were known when the metadata was fetched.
+ */
 @Serializable
 data class Liveness(
     val infohash: String = "",
@@ -476,7 +484,10 @@ data class TorrentDetail(
     val liveness: Liveness? = null,
     val trust: TrustScore = TrustScore(),
     val events: List<EventRef> = emptyList(),
+    /** The newest 500 at most, oldest first. */
     val comments: List<Comment> = emptyList(),
+    /** All comments of the torrent; null from an older server, which sends every one. */
+    @SerialName("comments_total") val commentsTotal: Long? = null,
     val media: MediaInfo? = null,
     val dht: DhtInfo? = null,
     /** Header-probe results (D117, D121); null when never probed or from an older server. */

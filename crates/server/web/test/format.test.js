@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  commentsLeftOut,
   cachedAgo,
   fileName,
   formatAge,
@@ -31,6 +32,13 @@ Deno.test("sizes, counts and results", () => {
   assert.equal(resultsText(1, true), "1+ results");
   assert.equal(resultsText(12, false), "12 results");
   assert.equal(resultsText(1000, true), "1,000+ results");
+});
+
+Deno.test("comments that an answer leaves out", () => {
+  assert.equal(commentsLeftOut(500, 1700), "The 1,200 oldest comments are not shown.");
+  assert.equal(commentsLeftOut(500, 501), "The oldest comment is not shown.");
+  assert.equal(commentsLeftOut(12, 12), null);
+  assert.equal(commentsLeftOut(12, undefined), null, "an older server sends all of them");
 });
 
 Deno.test("ages", () => {

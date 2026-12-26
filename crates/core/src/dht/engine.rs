@@ -10,7 +10,7 @@
 //! two are held at once.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -33,6 +33,9 @@ use super::limiter::{Brake, Bucket, IP_BUCKETS_CAP, IpLimits, Pacer, PerIp};
 use super::peerstore::{self, PeerStore};
 use super::pool::{Pool, PoolCounts, Tier};
 use super::routing::{K, RoutingTable, Seen};
+use crate::api::WorkerSourceState;
+use crate::linebudget::{Kind, LOOKUP_NODES, Unit};
+use crate::netledger::{self, Class};
 
 /// Virtual nodes (sockets) at most (D106; 8 before: one per BEP 42 prefix of an IPv4 address).
 pub const MAX_VIRTUAL_NODES: usize = 32;
@@ -56,6 +59,10 @@ const GROW_CANDIDATES: usize = 8;
 const GROW_MEMORY: usize = 65_536;
 /// A due node whose IP has no per-IP token now is due again after this.
 const LIMITED_RETRY: Duration = Duration::from_secs(1);
+/// A due node the line has no room for is due again after this.
+const NO_ROOM_RETRY: Duration = Duration::from_secs(10);
+/// How long a self lookup waits for room on the line (the next minute's tries again).
+const SELF_LOOKUP_WAIT: Duration = Duration::from_secs(45);
 /// Longest sampler wait when it has nothing to send.
 const SAMPLER_IDLE: Duration = Duration::from_millis(250);
 /// Sampler wait while no node is known at all.
@@ -64,9 +71,9 @@ const BOOTSTRAP_WAIT: Duration = Duration::from_millis(500);
 /// The sampler's next query.
 enum SamplerWork {
     /// `sample_infohashes` to a node due for it.
-    Sample(SocketAddrV4),
+    Sample(SocketAddrV4, Unit),
     /// `find_node` (random target) to grow the pool.
-    Grow(SocketAddrV4),
+    Grow(SocketAddrV4, Unit),
     /// Nothing to send before this instant.
     Idle(Instant),
 }
@@ -159,7 +166,7 @@ pub enum Via {
 }
 
 impl Via {
-    /// `dht_seen.via` / `dht_torrents.discovered_via` codes (docs/DHT.md §2.3).
+    /// `dht_seen.via` / `torrents.discovered_via` codes (docs/DHT.md §2.3).
     pub fn code(self) -> i16 {
         match self {
             Via::Sample => 0,
@@ -252,6 +259,19 @@ struct Counters {
     lookup_answered: AtomicU64,
     lookup_seeds: [AtomicU64; 3],
     lookup_dead_skipped: AtomicU64,
+    /// `get_peers` to the node that named the hash: see [`WorkerSourceState`].
+    source_sent: AtomicU64,
+    source_limited: AtomicU64,
+    source_answered: AtomicU64,
+    source_with_peers: AtomicU64,
+}
+
+/// What became of a `get_peers` to the node that named the hash.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SourceQuery {
+    Sent,
+    Limited,
+    Answered { peers: bool },
 }
 
 /// Lookup seeds are ranked among this many closest known contacts per seed wanted (D95):
@@ -348,6 +368,8 @@ pub struct EngineStats {
     pub lookup_seeds_unknown: u64,
     pub lookup_seeds_struck: u64,
     pub lookup_dead_skipped: u64,
+    /// The nodes that named a hash, asked for its peers.
+    pub source: WorkerSourceState,
 }
 
 /// Queries sent and answered by destination (answers = responses, not error replies).
@@ -834,18 +856,6 @@ impl Dht {
         all
     }
 
-    /// Lookup seeds: the `k` closest contacts of the routing tables **and** the crawl pool
-    /// (D61), nearest first, one per address.
-    pub fn closest_known(&self, target: &Id, k: usize) -> Vec<CompactNode> {
-        let mut all = self.routing_closest(target, k);
-        all.extend(self.inner.pool.lock().unwrap().closest(target, k));
-        all.sort_by_key(|c| (super::id::distance(&c.id, target), c.addr));
-        let mut seen = std::collections::HashSet::new();
-        all.retain(|c| seen.insert(c.addr));
-        all.truncate(k);
-        all
-    }
-
     /// Lookup seeds (D95): the [`SEED_SPREAD`] × `k` closest contacts of the crawl pool and the
     /// `k` closest of each routing table, ranked by [`super::lookup::rank_seeds`] (by distance,
     /// contacts silent since their last answer and rate-limited ones after the rest, dead ones
@@ -909,6 +919,16 @@ impl Dht {
             .collect()
     }
 
+    /// How long until our per-IP limit lets a query to `ip` out (zero = now).
+    pub fn ready_in(&self, ip: &Ipv4Addr) -> Duration {
+        self.inner.per_ip.ready_in(ip, Instant::now())
+    }
+
+    /// The query rate in effect now, brakes included.
+    pub fn query_rate(&self) -> f64 {
+        self.inner.pacer.effective_rate()
+    }
+
     /// Halve the KRPC query rate until `until` (router health probe, D66). Extends an active
     /// brake, never shortens it.
     pub fn brake_until(&self, until: Instant) {
@@ -959,6 +979,14 @@ impl Dht {
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
             % self.inner.shards.len()
+    }
+
+    /// The virtual node that samples `ip` and asks it for the peers of what it named: always the
+    /// same one, so that all of it is one flow (one NAT entry) for the router.
+    pub fn home_node(&self, ip: &Ipv4Addr) -> usize {
+        // Fibonacci hashing, other bits than the per-IP limit's shards.
+        let h = u32::from(*ip).wrapping_mul(0x9E37_79B1) >> 8;
+        (h & 0xffff) as usize % self.inner.shards.len()
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -1045,6 +1073,12 @@ impl Dht {
             lookup_seeds_unknown: g(&c.lookup_seeds[1]),
             lookup_seeds_struck: g(&c.lookup_seeds[2]),
             lookup_dead_skipped: g(&c.lookup_dead_skipped),
+            source: WorkerSourceState {
+                sent: g(&c.source_sent),
+                limited: g(&c.source_limited),
+                answered: g(&c.source_answered),
+                with_peers: g(&c.source_with_peers),
+            },
         }
     }
 
@@ -1086,6 +1120,20 @@ impl Dht {
                 .c
                 .lookup_dead_skipped
                 .fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_source(&self, q: SourceQuery) {
+        let c = &self.inner.c;
+        match q {
+            SourceQuery::Sent => bump(&c.source_sent),
+            SourceQuery::Limited => bump(&c.source_limited),
+            SourceQuery::Answered { peers } => {
+                bump(&c.source_answered);
+                if peers {
+                    bump(&c.source_with_peers);
+                }
+            }
         }
     }
 
@@ -1222,6 +1270,7 @@ impl Dht {
         {
             return Err(QueryError::Io);
         }
+        netledger::global().udp(Class::Dht, inner.local_ports[node], SocketAddr::V4(to));
         guard.waiting_since = Some(Instant::now());
         on_sent();
         bump(&c.sent[kind.min(4)]);
@@ -1541,11 +1590,16 @@ impl Dht {
             ip: Some(src),
             version: Some(VERSION.to_vec()),
         });
-        if inner.shards[i]
+        // Without room on the line it goes unanswered (what it asked is still heard).
+        let room = netledger::global().try_one(Kind::Reply, IpAddr::V4(*src.ip()));
+        if room.is_none() {
+            bump(&c.responses_dropped);
+        } else if inner.shards[i]
             .socket
             .try_send_to(&wire, SocketAddr::V4(src))
             .is_ok()
         {
+            netledger::global().udp(Class::DhtReply, inner.local_ports[i], SocketAddr::V4(src));
             bump(&c.responses_sent);
             c.udp_bytes_out
                 .fetch_add(wire.len() as u64, Ordering::Relaxed);
@@ -1603,14 +1657,19 @@ impl Dht {
                     _ = stop.wait_for(|s| *s) => break,
                 }
             }
-            let node = self.next_node();
             let d = self.clone();
             match work {
-                SamplerWork::Sample(addr) => {
-                    inflight.spawn(async move { d.sample_one(node, addr).await });
-                }
-                SamplerWork::Grow(addr) => {
+                SamplerWork::Sample(addr, room) => {
+                    let node = self.home_node(addr.ip());
                     inflight.spawn(async move {
+                        let _room = room;
+                        d.sample_one(node, addr).await
+                    });
+                }
+                SamplerWork::Grow(addr, room) => {
+                    let node = self.home_node(addr.ip());
+                    inflight.spawn(async move {
+                        let _room = room;
                         let target: Id = rand::random();
                         if let Ok(r) = d
                             .query_inner(node, addr, Query::FindNode { target }, false, || {})
@@ -1635,19 +1694,23 @@ impl Dht {
         let inner = &*self.inner;
         // Due nodes first. One whose IP has no token now (a lookup just asked it) waits a
         // second instead of taking a turn that the per-IP limit would refuse.
+        let room =
+            |a: &SocketAddrV4| netledger::global().try_one(Kind::Sample, IpAddr::V4(*a.ip()));
         for _ in 0..GROW_CANDIDATES {
             let Some(e) = inner.pool.lock().unwrap().pop_due(now) else {
                 break;
             };
             let addr = e.node.addr;
-            if inner.per_ip.available(addr.ip(), now) {
-                return SamplerWork::Sample(addr);
+            let free = inner.per_ip.available(addr.ip(), now);
+            if free && let Some(room) = room(&addr) {
+                return SamplerWork::Sample(addr, room);
             }
-            inner
-                .pool
-                .lock()
-                .unwrap()
-                .reschedule(&addr, now + LIMITED_RETRY);
+            let retry = if free { NO_ROOM_RETRY } else { LIMITED_RETRY };
+            inner.pool.lock().unwrap().reschedule(&addr, now + retry);
+            if free {
+                // No room on the line: not asked, so not failed either.
+                return SamplerWork::Idle(now + SAMPLER_IDLE);
+            }
         }
         // Nothing due: ask a pool node for more nodes. The same node at most once per
         // `GROW_REASK` (a small pool used to be re-asked on every pace turn, docs/DHT.md §20.5).
@@ -1674,6 +1737,9 @@ impl Dht {
             {
                 continue;
             }
+            let Some(room) = room(&a) else {
+                return SamplerWork::Idle(now + SAMPLER_IDLE);
+            };
             if grown.len() >= GROW_MEMORY {
                 grown.retain(|_, t| now.saturating_duration_since(*t) < GROW_REASK);
                 if grown.len() >= GROW_MEMORY {
@@ -1681,7 +1747,7 @@ impl Dht {
                 }
             }
             grown.insert(a, now);
-            return SamplerWork::Grow(a);
+            return SamplerWork::Grow(a, room);
         }
         // Nothing to send: wait for the next due node, at most `SAMPLER_IDLE`.
         let until = now + SAMPLER_IDLE;
@@ -1794,8 +1860,11 @@ impl Dht {
                 }
             }
             for (i, addr, q) in work {
+                let room = netledger::global().try_one(Kind::Sample, IpAddr::V4(*addr.ip()));
+                let Some(room) = room else { continue };
                 let d = self.clone();
                 boot.spawn(async move {
+                    let _room = room;
                     let target = match &q {
                         Query::FindNode { target } => Some(*target),
                         _ => None,
@@ -1812,6 +1881,10 @@ impl Dht {
     /// Iterative `find_node` towards a virtual node's own id from the bootstrap routers, the
     /// saved nodes and the routing table.
     async fn self_lookup(&self, i: usize) {
+        let room = netledger::global()
+            .start(Kind::Lookup, LOOKUP_NODES, SELF_LOOKUP_WAIT)
+            .await;
+        let Some(room) = room else { return };
         let own = self.inner.shards[i].st.lock().unwrap().routing.own_id();
         let mut seeds: Vec<CompactNode> = self.closest(&own, 16);
         let mut extra: Vec<SocketAddrV4> = self.inner.cfg.bootstrap.clone();
@@ -1820,7 +1893,8 @@ impl Dht {
             extra.clear();
         }
         seeds.retain(|n| !extra.contains(&n.addr));
-        let r = super::lookup::lookup(
+        let mut r = super::lookup::LookupResult::default();
+        super::lookup::lookup_into(
             self,
             i,
             own,
@@ -1829,6 +1903,8 @@ impl Dht {
             extra,
             Duration::from_secs(15),
             0,
+            &room,
+            &mut r,
         )
         .await;
         tracing::debug!(

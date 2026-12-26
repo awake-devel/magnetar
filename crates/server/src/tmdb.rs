@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use magnetar_core::error::{Error, Result};
@@ -18,13 +17,10 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::FromRow;
 use sqlx::types::Json;
-use sqlx::{FromRow, PgPool};
-use tokio::sync::{mpsc, watch};
 
 use crate::config::Config;
-use crate::enrich::{ImdbAdoption, adopt_tmdb_imdb};
-use crate::store::db;
 
 pub const API_BASE: &str = "https://api.themoviedb.org/3";
 pub const IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
@@ -37,14 +33,14 @@ pub const PURGE_SECS: i64 = 180 * 86400;
 /// A `/find` that matched nothing is retried after this.
 pub const NEGATIVE_SECS: i64 = 30 * 86400;
 /// The same job is not queued again within this window (covers failures too).
-const REQUEUE_SECS: u64 = 15 * 60;
+pub(crate) const REQUEUE_SECS: u64 = 15 * 60;
 const MAX_IMAGE_BYTES: usize = 2 << 20;
 const MAX_ATTEMPTS: u32 = 4;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
-const QUEUE: usize = 256;
-const WORKERS: usize = 2;
-const PREFETCH_TICK: Duration = Duration::from_secs(10 * 60);
-const PURGE_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const QUEUE: usize = 256;
+pub(crate) const WORKERS: usize = 2;
+pub(crate) const PREFETCH_TICK: Duration = Duration::from_secs(10 * 60);
+pub(crate) const PURGE_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 pub const SRC_DETAILS: &str = "tmdb";
 pub const SRC_FIND: &str = "tmdb_find";
@@ -55,11 +51,11 @@ pub const SRC_IMDB: &str = "tmdb_imdb";
 /// Rows per backfill query (D48).
 pub const BACKFILL_BATCH: i64 = 100;
 /// Pause between backfill passes (new TMDB-only rows keep appearing).
-const BACKFILL_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const BACKFILL_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Wait after start before the first pass, so the enrichers and the index go first.
-const BACKFILL_DELAY: Duration = Duration::from_secs(120);
+pub(crate) const BACKFILL_DELAY: Duration = Duration::from_secs(120);
 /// A pass stops after this many failures in a row (bad token, TMDB down).
-const BACKFILL_MAX_FAILURES: u32 = 5;
+pub(crate) const BACKFILL_MAX_FAILURES: u32 = 5;
 
 pub fn season_source(season: i32) -> String {
     format!("tmdb_season:{season}")
@@ -329,7 +325,7 @@ pub fn find_from_body(body: &Value, kind: MediaKind) -> FindResult {
 }
 
 #[derive(FromRow)]
-struct ExtraRow {
+pub(crate) struct ExtraRow {
     source: String,
     lang: String,
     json: Json<Value>,
@@ -346,7 +342,7 @@ pub struct Extras {
 }
 
 impl Extras {
-    fn from_rows(rows: Vec<ExtraRow>) -> Self {
+    pub(crate) fn from_rows(rows: Vec<ExtraRow>) -> Self {
         let mut x = Extras::default();
         for r in rows {
             let v = r.json.0;
@@ -371,59 +367,13 @@ impl Extras {
     }
 
     /// Oldest fetch time of the details rows (None = never fetched).
-    fn details_age(&self) -> Option<i64> {
+    pub(crate) fn details_age(&self) -> Option<i64> {
         self.details.values().map(|(_, at)| *at).min()
     }
 
-    fn any_details(&self) -> Option<&TmdbText> {
+    pub(crate) fn any_details(&self) -> Option<&TmdbText> {
         self.details.values().map(|(t, _)| t).next()
     }
-}
-
-pub async fn load_extras(pool: &PgPool, media_id: i64) -> Result<Extras> {
-    let rows: Vec<ExtraRow> = sqlx::query_as(
-        "SELECT source, lang, json, fetched_at FROM media_extra
-         WHERE media_id = $1 AND source LIKE 'tmdb%'",
-    )
-    .bind(media_id)
-    .fetch_all(pool)
-    .await
-    .map_err(db)?;
-    Ok(Extras::from_rows(rows))
-}
-
-async fn put_extra<T: Serialize>(
-    pool: &PgPool,
-    media_id: i64,
-    source: &str,
-    lang: &str,
-    v: &T,
-    now: i64,
-) -> Result<()> {
-    let json = serde_json::to_value(v).map_err(|e| Error::Other(e.to_string()))?;
-    sqlx::query(
-        "INSERT INTO media_extra (media_id, source, lang, json, fetched_at)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (media_id, source, lang)
-         DO UPDATE SET json = EXCLUDED.json, fetched_at = EXCLUDED.fetched_at",
-    )
-    .bind(media_id)
-    .bind(source)
-    .bind(lang)
-    .bind(Json(json))
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(db)?;
-    Ok(())
-}
-
-#[derive(FromRow)]
-struct MediaIds {
-    kind: String,
-    imdb: Option<String>,
-    tmdb_movie: Option<i32>,
-    tmdb_tv: Option<i32>,
 }
 
 /// What to fetch: a media, and the season whose episode names are wanted.
@@ -431,17 +381,6 @@ struct MediaIds {
 pub struct Job {
     pub media_id: i64,
     pub season: Option<i32>,
-}
-
-/// What a refresh did (tests and the live measurement).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Refreshed {
-    pub tmdb: Option<(MediaKind, u32)>,
-    pub details: bool,
-    pub season: bool,
-    pub poster: bool,
-    /// D48: an IMDb-less row learned its IMDb id from the details (set, or merged away).
-    pub imdb: Option<ImdbAdoption>,
 }
 
 /// What one backfill run did (D48).
@@ -459,30 +398,22 @@ pub struct BackfillReport {
     pub done: bool,
 }
 
-pub struct Tmdb {
+/// The HTTP side: requests to TMDB, paced and authorised.
+pub struct Client {
     pub cfg: TmdbConfig,
-    pool: PgPool,
     http: reqwest::Client,
     bucket: Bucket,
-    queue: mpsc::Sender<Job>,
-    queue_rx: Mutex<Option<mpsc::Receiver<Job>>>,
-    recent: Mutex<HashMap<Job, Instant>>,
     requests: AtomicU64,
 }
 
-impl Tmdb {
-    pub fn new(cfg: TmdbConfig, pool: PgPool) -> Result<Arc<Self>> {
-        let (tx, rx) = mpsc::channel(QUEUE);
-        Ok(Arc::new(Self {
+impl Client {
+    pub(crate) fn new(cfg: TmdbConfig) -> Result<Self> {
+        Ok(Self {
             bucket: Bucket::new(cfg.rps),
             http: magnetar_core::http::client(Duration::from_secs(20))?,
             cfg,
-            pool,
-            queue: tx,
-            queue_rx: Mutex::new(Some(rx)),
-            recent: Mutex::new(HashMap::new()),
             requests: AtomicU64::new(0),
-        }))
+        })
     }
 
     /// HTTP requests sent to TMDB (API + images, retries included) since start.
@@ -565,355 +496,15 @@ impl Tmdb {
         }
     }
 
-    async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
+    pub(crate) async fn get_json(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Option<Value>> {
         let url = format!("{}{path}", self.cfg.api_base);
         match self.get(&url, query, true).await? {
             Some(r) => Ok(Some(r.json().await.map_err(reqwest::Error::without_url)?)),
             None => Ok(None),
-        }
-    }
-
-    /// Fill overview / poster / episode name from the cache and queue a fetch when something
-    /// is missing or older than [`REFRESH_SECS`]. Never waits for TMDB.
-    pub async fn decorate(&self, m: &mut MediaInfo, now: i64) {
-        let x = match load_extras(&self.pool, m.media_id).await {
-            Ok(x) => x,
-            Err(e) => {
-                tracing::debug!("media_extra {}: {e}", m.media_id);
-                return;
-            }
-        };
-        apply_extras(m, &x, &self.cfg.langs);
-        let fresh = |at: i64| now - at < REFRESH_SECS;
-        let details_ok = x.details_age().is_some_and(fresh)
-            && self.cfg.langs.iter().all(|l| x.details.contains_key(l));
-        let negative = x
-            .find
-            .as_ref()
-            .is_some_and(|(f, at)| f.movie.is_none() && f.tv.is_none() && now - at < NEGATIVE_SECS);
-        let season = m
-            .season
-            .filter(|_| m.episode.is_some() && m.kind != MediaKind::Movie);
-        let season_ok = season.is_none_or(|s| {
-            self.cfg.langs.iter().all(|l| {
-                x.seasons
-                    .get(&(s, l.clone()))
-                    .is_some_and(|(_, at)| fresh(*at))
-            })
-        });
-        if !negative && (!details_ok || !season_ok) {
-            self.enqueue(Job {
-                media_id: m.media_id,
-                season,
-            });
-        }
-    }
-
-    /// Queue a background fetch; false if it is already queued/recent or the queue is full.
-    pub fn enqueue(&self, job: Job) -> bool {
-        {
-            let mut recent = self.recent.lock().unwrap();
-            let window = Duration::from_secs(REQUEUE_SECS);
-            if recent.get(&job).is_some_and(|t| t.elapsed() < window) {
-                return false;
-            }
-            if recent.len() > 10_000 {
-                recent.retain(|_, t| t.elapsed() < window);
-            }
-            recent.insert(job, Instant::now());
-        }
-        self.queue.try_send(job).is_ok()
-    }
-
-    /// Start the queue workers (once).
-    pub fn spawn_workers(
-        self: &Arc<Self>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Vec<tokio::task::JoinHandle<()>> {
-        let Some(rx) = self.queue_rx.lock().unwrap().take() else {
-            return Vec::new();
-        };
-        let rx = Arc::new(tokio::sync::Mutex::new(rx));
-        (0..WORKERS)
-            .map(|_| {
-                let this = self.clone();
-                let rx = rx.clone();
-                let mut stop = shutdown.clone();
-                tokio::spawn(async move {
-                    loop {
-                        let job = tokio::select! {
-                            j = async { rx.lock().await.recv().await } => j,
-                            _ = crate::daemons::stop_requested(&mut stop) => None,
-                        };
-                        let Some(job) = job else { break };
-                        if let Err(e) = this.refresh(job, magnetar_core::now()).await {
-                            tracing::warn!("tmdb media {}: {e}", job.media_id);
-                        }
-                    }
-                })
-            })
-            .collect()
-    }
-
-    /// TMDB id of a media: stored id, cached `/find`, or a new `/find` by IMDb id.
-    async fn resolve(
-        &self,
-        media_id: i64,
-        now: i64,
-        x: &Extras,
-    ) -> Result<Option<(MediaKind, u32)>> {
-        let ids: Option<MediaIds> =
-            sqlx::query_as("SELECT kind, imdb, tmdb_movie, tmdb_tv FROM media WHERE id = $1")
-                .bind(media_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db)?;
-        let Some(ids) = ids else { return Ok(None) };
-        let kind: MediaKind = ids.kind.parse().unwrap_or(MediaKind::Movie);
-        let pos = |v: Option<i32>| v.and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0);
-        let pick = |movie: Option<u32>, tv: Option<u32>| match kind {
-            MediaKind::Movie => movie
-                .map(|i| (MediaKind::Movie, i))
-                .or(tv.map(|i| (MediaKind::Series, i))),
-            _ => tv
-                .map(|i| (MediaKind::Series, i))
-                .or(movie.map(|i| (MediaKind::Movie, i))),
-        };
-        if let Some(t) = pick(pos(ids.tmdb_movie), pos(ids.tmdb_tv)) {
-            return Ok(Some(t));
-        }
-        if let Some((f, at)) = &x.find
-            && (f.movie.is_some() || f.tv.is_some() || now - at < NEGATIVE_SECS)
-        {
-            return Ok(pick(f.movie, f.tv));
-        }
-        let Some(imdb) = ids.imdb.filter(|i| i.starts_with("tt")) else {
-            return Ok(None);
-        };
-        let body = self
-            .get_json(&format!("/find/{imdb}"), &[("external_source", "imdb_id")])
-            .await?
-            .unwrap_or(Value::Null);
-        let f = find_from_body(&body, kind);
-        put_extra(&self.pool, media_id, SRC_FIND, "", &f, now).await?;
-        // Record the id on the shared row too (enables `tmdb:` search), unless another media
-        // already holds it (partial unique index) — then the media_extra row is enough.
-        let (col, id) = match (f.movie, f.tv) {
-            (Some(id), _) => ("tmdb_movie", id),
-            (None, Some(id)) => ("tmdb_tv", id),
-            (None, None) => return Ok(None),
-        };
-        let sql = format!("UPDATE media SET {col} = $1 WHERE id = $2 AND {col} IS NULL");
-        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id as i32)
-            .bind(media_id)
-            .execute(&self.pool)
-            .await
-        {
-            tracing::debug!("media {media_id} {col}={id}: {e}");
-        }
-        Ok(pick(f.movie, f.tv))
-    }
-
-    /// Fetch what `job` needs that is missing or stale. One `/find` at most, one details call
-    /// for every language (`append_to_response=translations`), one season call per language,
-    /// one poster download.
-    pub async fn refresh(&self, job: Job, now: i64) -> Result<Refreshed> {
-        self.refresh_with(job, now, false).await
-    }
-
-    /// [`Tmdb::refresh`]; `backfill` (D48) forces the details call (it carries the IMDb id)
-    /// and skips the poster.
-    async fn refresh_with(&self, job: Job, now: i64, backfill: bool) -> Result<Refreshed> {
-        let x = load_extras(&self.pool, job.media_id).await?;
-        let mut out = Refreshed::default();
-        let Some((kind, id)) = self.resolve(job.media_id, now, &x).await? else {
-            return Ok(out);
-        };
-        out.tmdb = Some((kind, id));
-        let (path_kind, kind_str) = match kind {
-            MediaKind::Movie => ("movie", "movie"),
-            _ => ("tv", "tv"),
-        };
-        let fresh = |at: i64| now - at < REFRESH_SECS;
-        let same_target = x
-            .any_details()
-            .is_some_and(|t| t.tmdb_id == id && t.tmdb_kind == kind_str);
-        let details_ok = same_target
-            && x.details_age().is_some_and(fresh)
-            && self.cfg.langs.iter().all(|l| x.details.contains_key(l));
-        let mut poster_path = x
-            .any_details()
-            .filter(|_| same_target)
-            .and_then(|t| t.poster_path.clone());
-        if !details_ok || backfill {
-            let lang = self.cfg.langs[0].as_str();
-            // Movie details carry `imdb_id`; a show's IMDb id is in its external ids.
-            let append = match kind {
-                MediaKind::Movie => "translations",
-                _ => "translations,external_ids",
-            };
-            let body = self
-                .get_json(
-                    &format!("/{path_kind}/{id}"),
-                    &[("language", lang), ("append_to_response", append)],
-                )
-                .await?;
-            if let Some(body) = &body {
-                let texts = texts_from_details(body, kind_str, id, &self.cfg.langs);
-                poster_path = texts.first().and_then(|(_, t)| t.poster_path.clone());
-                for (lang, t) in texts {
-                    put_extra(&self.pool, job.media_id, SRC_DETAILS, &lang, &t, now).await?;
-                }
-                out.details = true;
-            }
-            out.imdb = self.learn_imdb(job.media_id, body.as_ref(), now).await?;
-            if let Some(ImdbAdoption::Merged(keep)) = out.imdb {
-                // This row is gone (its media_extra with it); decorate the row it joined.
-                if !backfill {
-                    self.enqueue(Job {
-                        media_id: keep,
-                        season: job.season,
-                    });
-                }
-                return Ok(out);
-            }
-        }
-        if let Some(season) = job.season.filter(|_| kind != MediaKind::Movie) {
-            let src = season_source(season);
-            for lang in &self.cfg.langs {
-                if x.seasons
-                    .get(&(season, lang.clone()))
-                    .is_some_and(|(_, at)| fresh(*at))
-                {
-                    continue;
-                }
-                let body = self
-                    .get_json(&format!("/tv/{id}/season/{season}"), &[("language", lang)])
-                    .await?;
-                // A missing season is cached empty so it is not asked again until refresh.
-                let s = body.as_ref().map(season_from_body).unwrap_or_default();
-                put_extra(&self.pool, job.media_id, &src, lang, &s, now).await?;
-                out.season = true;
-            }
-        }
-        if let Some(p) = poster_path.filter(|_| !backfill) {
-            let cached = x
-                .image
-                .as_ref()
-                .is_some_and(|(i, at)| i.path == p && fresh(*at) && self.image_file(i).is_file());
-            if !cached {
-                out.poster = self.download_poster(job.media_id, &p, now).await?.is_some();
-            }
-        }
-        Ok(out)
-    }
-
-    /// D48: give an IMDb-less, non-anime row the IMDb id of its TMDB details (`body`; None =
-    /// TMDB answered 404), merging it into the row that already has that id. Records what was
-    /// seen ([`SRC_IMDB`]) so the backfill does not ask again soon.
-    async fn learn_imdb(
-        &self,
-        media_id: i64,
-        body: Option<&Value>,
-        now: i64,
-    ) -> Result<Option<ImdbAdoption>> {
-        let wanted: Option<bool> =
-            sqlx::query_scalar("SELECT imdb IS NULL AND kind <> 'anime' FROM media WHERE id = $1")
-                .bind(media_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db)?;
-        if wanted != Some(true) {
-            return Ok(None);
-        }
-        let tt = body.and_then(imdb_from_details);
-        let seen = ImdbSeen {
-            imdb: tt.map(|n| magnetar_core::enrich::ids::format_imdb(u64::from(n))),
-        };
-        put_extra(&self.pool, media_id, SRC_IMDB, "", &seen, now).await?;
-        let Some(tt) = tt else { return Ok(None) };
-        let r = adopt_tmdb_imdb(&self.pool, media_id, tt, now)
-            .await
-            .map_err(|e| Error::Other(format!("media {media_id} imdb tt{tt}: {e:#}")))?;
-        tracing::debug!("tmdb: media {media_id} is tt{tt}: {r:?}");
-        Ok(Some(r))
-    }
-
-    /// IMDb-less, non-anime rows with a TMDB id that TMDB was not asked about recently, by id
-    /// after `after` (D48 backfill).
-    pub async fn backfill_candidates(&self, now: i64, after: i64, limit: i64) -> Result<Vec<i64>> {
-        sqlx::query_scalar(
-            "SELECT m.id FROM media m
-             WHERE m.imdb IS NULL AND (m.tmdb_movie IS NOT NULL OR m.tmdb_tv IS NOT NULL)
-               AND m.kind <> 'anime' AND m.id > $1
-               AND NOT EXISTS (SELECT 1 FROM media_extra e WHERE e.media_id = m.id
-                   AND e.source = 'tmdb_imdb' AND e.fetched_at > $2)
-             ORDER BY m.id LIMIT $3",
-        )
-        .bind(after)
-        .bind(now - NEGATIVE_SECS)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db)
-    }
-
-    /// D48 backfill: one details call per IMDb-less row with a TMDB id (paced by the shared
-    /// token bucket), at most `max` rows. Resumable: a row asked is marked ([`SRC_IMDB`]) or
-    /// leaves the candidates (IMDb id set, or merged away), so a later run continues where an
-    /// interrupted one stopped. Stops with an error after [`BACKFILL_MAX_FAILURES`] failures
-    /// in a row.
-    pub async fn backfill_imdb(&self, now: i64, max: u64) -> Result<BackfillReport> {
-        let mut rep = BackfillReport::default();
-        let mut after = 0i64;
-        let mut failures = 0u32;
-        loop {
-            let left = max.saturating_sub(rep.checked);
-            if left == 0 {
-                return Ok(rep);
-            }
-            let ids = self
-                .backfill_candidates(
-                    now,
-                    after,
-                    BACKFILL_BATCH.min(i64::try_from(left).unwrap_or(i64::MAX)),
-                )
-                .await?;
-            if ids.is_empty() {
-                rep.done = true;
-                return Ok(rep);
-            }
-            for media_id in ids {
-                after = media_id;
-                rep.checked += 1;
-                let job = Job {
-                    media_id,
-                    season: None,
-                };
-                match self.refresh_with(job, now, true).await {
-                    Ok(r) => {
-                        failures = 0;
-                        match r.imdb {
-                            Some(ImdbAdoption::Set) => rep.set += 1,
-                            Some(ImdbAdoption::Merged(_)) => rep.merged += 1,
-                            Some(ImdbAdoption::Skipped) => rep.skipped += 1,
-                            None if r.tmdb.is_some() => rep.no_imdb += 1,
-                            None => rep.skipped += 1,
-                        }
-                    }
-                    Err(e) => {
-                        rep.failed += 1;
-                        failures += 1;
-                        tracing::debug!("tmdb backfill: media {media_id}: {e}");
-                        if failures >= BACKFILL_MAX_FAILURES {
-                            return Err(Error::Other(format!(
-                                "tmdb backfill: {failures} failures in a row, last: {e}"
-                            )));
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -922,12 +513,7 @@ impl Tmdb {
     }
 
     /// Download `{image_base}/w342{path}` into the content-addressed cache.
-    async fn download_poster(
-        &self,
-        media_id: i64,
-        path: &str,
-        now: i64,
-    ) -> Result<Option<ImageRef>> {
+    pub(crate) async fn fetch_poster(&self, path: &str) -> Result<Option<ImageRef>> {
         if !path.starts_with('/') || path.contains("..") {
             return Err(Error::Invalid(format!("bad poster path {path:?}")));
         }
@@ -961,81 +547,13 @@ impl Tmdb {
         if !file.is_file() {
             write_atomic(&file, &bytes).await?;
         }
-        let r = ImageRef {
+        Ok(Some(ImageRef {
             path: path.to_string(),
             size: POSTER_SIZE.into(),
             sha256: sha,
             content_type,
             bytes: bytes.len() as u64,
-        };
-        put_extra(&self.pool, media_id, SRC_IMAGE, "", &r, now).await?;
-        Ok(Some(r))
-    }
-
-    /// The cached poster of a media; when only its TMDB path is known, download it now.
-    pub async fn poster(&self, media_id: i64, now: i64) -> Result<Option<(ImageRef, PathBuf)>> {
-        let x = load_extras(&self.pool, media_id).await?;
-        let path = x.any_details().and_then(|t| t.poster_path.clone());
-        if let Some((i, _)) = &x.image
-            && path.as_deref().is_none_or(|p| p == i.path)
-        {
-            let f = self.image_file(i);
-            if f.is_file() {
-                return Ok(Some((i.clone(), f)));
-            }
-        }
-        let Some(path) = path else { return Ok(None) };
-        Ok(self.download_poster(media_id, &path, now).await?.map(|i| {
-            let f = self.image_file(&i);
-            (i, f)
         }))
-    }
-
-    /// Recently matched media without fresh TMDB data, most releases first.
-    pub async fn prefetch_candidates(&self, now: i64, limit: i64) -> Result<Vec<i64>> {
-        let ids: Vec<(i64,)> = sqlx::query_as(
-            "SELECT tm.media_id FROM torrent_media tm JOIN media m ON m.id = tm.media_id
-             WHERE tm.matched_at > $1 AND tm.confidence >= $5
-               AND (m.imdb IS NOT NULL OR m.tmdb_movie IS NOT NULL OR m.tmdb_tv IS NOT NULL)
-               AND NOT EXISTS (SELECT 1 FROM media_extra e WHERE e.media_id = tm.media_id
-                   AND ((e.source = 'tmdb' AND e.fetched_at > $2)
-                     OR (e.source = 'tmdb_find' AND e.fetched_at > $3)))
-             GROUP BY tm.media_id
-             ORDER BY count(*) DESC, max(m.votes) DESC NULLS LAST, max(tm.matched_at) DESC
-             LIMIT $4",
-        )
-        .bind(now - 7 * 86400)
-        .bind(now - REFRESH_SECS)
-        .bind(now - NEGATIVE_SECS)
-        .bind(limit)
-        .bind(magnetar_core::enrich::MIN_DISPLAY_CONFIDENCE)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(ids.into_iter().map(|(id,)| id).collect())
-    }
-
-    /// Delete TMDB rows older than [`PURGE_SECS`] and poster files no row references.
-    pub async fn purge(&self, now: i64) -> Result<(u64, u64)> {
-        let rows =
-            sqlx::query("DELETE FROM media_extra WHERE source LIKE 'tmdb%' AND fetched_at < $1")
-                .bind(now - PURGE_SECS)
-                .execute(&self.pool)
-                .await
-                .map_err(db)?
-                .rows_affected();
-        let keep: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT json->>'sha256' FROM media_extra WHERE source = 'tmdb_image'",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db)?;
-        let keep: std::collections::HashSet<String> = keep.into_iter().map(|(s,)| s).collect();
-        let dir = self.cfg.image_dir.clone();
-        let files = tokio::task::spawn_blocking(move || remove_unreferenced(&dir, &keep))
-            .await
-            .map_err(|e| Error::Other(e.to_string()))?;
-        Ok((rows, files))
     }
 }
 
@@ -1113,7 +631,7 @@ async fn write_atomic(file: &Path, bytes: &[u8]) -> Result<()> {
     tokio::fs::rename(&tmp, file).await.map_err(io)
 }
 
-fn remove_unreferenced(dir: &Path, keep: &std::collections::HashSet<String>) -> u64 {
+pub(crate) fn remove_unreferenced(dir: &Path, keep: &std::collections::HashSet<String>) -> u64 {
     let mut removed = 0;
     let Ok(shards) = std::fs::read_dir(dir) else {
         return 0;
@@ -1131,69 +649,6 @@ fn remove_unreferenced(dir: &Path, keep: &std::collections::HashSet<String>) -> 
         }
     }
     removed
-}
-
-/// D48: backfill pass shortly after start, then every [`BACKFILL_EVERY`] (rows created from
-/// TMDB-only releases since then). Only runs with a TMDB token (no `Tmdb` otherwise).
-pub async fn backfill_loop(tmdb: Arc<Tmdb>, mut shutdown: watch::Receiver<bool>) {
-    let mut wait = BACKFILL_DELAY;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
-            _ = crate::daemons::stop_requested(&mut shutdown) => return,
-        }
-        wait = BACKFILL_EVERY;
-        let started = Instant::now();
-        let run = tmdb.backfill_imdb(magnetar_core::now(), u64::MAX);
-        tokio::select! {
-            r = run => match r {
-                Ok(r) if r.checked > 0 => tracing::info!(
-                    checked = r.checked, set = r.set, merged = r.merged, no_imdb = r.no_imdb,
-                    skipped = r.skipped, failed = r.failed,
-                    "tmdb imdb backfill: done in {:.0} s", started.elapsed().as_secs_f64()
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("{e}"),
-            },
-            _ = crate::daemons::stop_requested(&mut shutdown) => return,
-        }
-    }
-}
-
-/// Background prefetch of recently matched popular media plus the 6-month purge.
-pub async fn prefetch_loop(tmdb: Arc<Tmdb>, mut shutdown: watch::Receiver<bool>) {
-    let per_tick = (i64::from(tmdb.cfg.prefetch_per_hour) + 5) / 6;
-    let mut last_purge: Option<Instant> = None;
-    loop {
-        let now = magnetar_core::now();
-        if last_purge.is_none_or(|t| t.elapsed() >= PURGE_EVERY) {
-            match tmdb.purge(now).await {
-                Ok((rows, files)) if rows + files > 0 => {
-                    tracing::info!("tmdb purge: {rows} rows, {files} images older than 6 months")
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("tmdb purge: {e}"),
-            }
-            last_purge = Some(Instant::now());
-        }
-        if per_tick > 0 {
-            match tmdb.prefetch_candidates(now, per_tick).await {
-                Ok(ids) => {
-                    for media_id in ids {
-                        tmdb.enqueue(Job {
-                            media_id,
-                            season: None,
-                        });
-                    }
-                }
-                Err(e) => tracing::debug!("tmdb prefetch: {e}"),
-            }
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(PREFETCH_TICK) => {}
-            _ = crate::daemons::stop_requested(&mut shutdown) => return,
-        }
-    }
 }
 
 #[cfg(test)]

@@ -23,6 +23,16 @@ fun formatCount(n: Long, lowerBound: Boolean = false): String =
 fun resultsText(n: Long, lowerBound: Boolean): String =
     formatCount(n, lowerBound) + if (n == 1L && !lowerBound) " result" else " results"
 
+/** "The 1,200 oldest comments are not shown."; null when all are ([total] is null from an older server). */
+fun commentsLeftOut(shown: Int, total: Long?): String? {
+    val n = (total ?: return null) - shown
+    return when {
+        n <= 0 -> null
+        n == 1L -> "The oldest comment is not shown."
+        else -> "The ${formatCount(n)} oldest comments are not shown."
+    }
+}
+
 /** "3m", "5h", "12d", "2y" relative to [nowSec]. */
 fun formatAge(epochSec: Long, nowSec: Long = System.currentTimeMillis() / 1000): String {
     val d = (nowSec - epochSec).coerceAtLeast(0)

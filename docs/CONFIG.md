@@ -1,240 +1,370 @@
 # Configuration reference
 
-The authoritative definition is ARCHITECTURE.md §4 (setting keys), §8.1 (`FfiConfig`) and §9
-(server CLI and env). This page collects them in one place.
+Every setting of `magnetar-server`, its default and its range. The source is
+`crates/server/src/config.rs`.
+
+- **With Docker**, put settings in `.env` (template: `.env.example`) and run `docker compose up -d`.
+  A few settings need one more step: see [Docker Compose](#docker-compose).
+- **Without Docker**, set environment variables. docs/LINUX.md shows where the install script keeps them.
+- **As a flag**, every `MAGNETAR_X_Y` setting is also `--x-y`, and `DATABASE_URL` is `--database-url`.
+  Flags go before the command: `magnetar-server --search-commit-secs 30 serve`. Do not pass secrets as flags:
+  other users of the machine can see them in the process list.
+
+Marks such as D109 refer to the decision table in ARCHITECTURE.md.
+
+> **Before you turn on anything with DHT in its name**, or the download engine, read "Network load" in
+> the README. Too much of either can overload a consumer router.
 
 ## Server: `magnetar-server`
 
-```
-magnetar-server serve                 # API + /relay endpoint + crawler, liveness, trust, notifier, NIP-66 loops
-magnetar-server migrate               # apply sqlx migrations (idempotent)
-magnetar-server crawl-once [--seconds N]
-magnetar-server selftest              # DB, DNS, TLS (NIP-11 of a seed relay), UDP
-magnetar-server enrich [--reimport] [--rematch]   # refresh IMDb datasets, link all pending torrents, JSON report
-magnetar-server liveness [--limit N]  # seed-check batches now (configured rates), one JSON line per batch
-magnetar-server attrs [--force]       # parse release attributes (language, quality, …) of torrents without current ones, JSON report
-magnetar-server worker [--seconds N]  # crawl worker for a main server: seed checks + DHT, no database (docs/WORKERS.md)
-magnetar-server --version
-```
+| Command | What it does |
+|---|---|
+| `serve` | The server: API, web UI, `/relay`, Nostr crawl, seed checks, trust scores, alerts |
+| `migrate` | Create or update the database schema, then exit. `serve` does it too |
+| `import --from <url> [--pause-ms 50] [--report <file>]` | Copy the torrents of a database of 2026 into the new one, once, then compare both ([DOCKER.md](DOCKER.md#changing-over-from-a-version-of-2026)). The old one is only read |
+| `crawl-once [--seconds 600]` | One Nostr crawl pass |
+| `selftest` | Check the database, DNS, TLS to a relay, and UDP |
+| `enrich [--reimport] [--rematch]` | Refresh the IMDb data, link torrents to titles |
+| `enrich-anime [--force]` | The same for the anime data |
+| `liveness [--limit 2000]` | Seed-check that many due torrents now |
+| `attrs [--force]` | Read language, quality and so on from the names again, if this version does it differently. `--force`: in any case |
+| `forget-worker <name>` | After a worker token leaked: delete every torrent description and header probe that worker supplied (docs/WORKERS.md, "After a token leak") |
+| `recheck-worker <name>` | After a leak, or wrong counts from a worker: check again every torrent whose seed counts came from it |
+| `worker [--seconds N]` | Crawl worker for another server, without a database (docs/WORKERS.md). Runs until stopped unless `--seconds` is given |
+| `--version` | Print the version |
+
+Logs go to stderr. The one-shot commands print their report on stdout.
+
+There is no `dht` command any more: only a worker crawls the DHT (D156). For a crawl of limited length, use
+`worker --seconds N`.
+
+**One program per database.** `serve` holds a lock on its database and checks it every 10 s. A second
+`serve` on the same database stops with exit status 1, and `import` refuses to run beside it (status 2).
+If another program takes the lock, for example after a long loss of the connection, `serve` stops with status 1.
+
+| Exit status of `serve` and the commands that write | Meaning |
+|---|---|
+| 1 | an error, or another program holds the database |
+| 2 | refused, nothing was changed: the database was made by a version of 2026, by a newer version or by something else, Postgres is older than 18, or an import into it is not finished |
+
+`import` has its own list in [DOCKER.md](DOCKER.md#changing-over-from-a-version-of-2026), `worker` in docs/WORKERS.md.
+
+The state directory is `$XDG_STATE_HOME/magnetar`, else `~/.local/state/magnetar`. In the image it
+is `/data/state/magnetar`. The tables below call it `<state dir>`.
+
+A blank value (`NAME=`) counts as unset for the optional numbers and switches. A blank path, such as
+`MAGNETAR_BLOCKLIST_FILE=`, is an error. A setting on the wrong side, such as `MAGNETAR_DHT` on `serve` or
+`MAGNETAR_WORKER_TOKENS` on a worker, only logs a warning at start.
 
 ### Environment
 
-| Variable | Default | Notes |
-|---|---|---|
-| `DATABASE_URL` | none (required) | TCP `postgres://magnetar:<pw>@127.0.0.1:5432/magnetar` (in `compose.yml` the host is the `db` service), or a unix socket `postgres://magnetar@localhost/magnetar?host=/run/postgresql` |
-| `MAGNETAR_DB_POOL` | `10` | sqlx pool size: Postgres connections the server may open (ARCHITECTURE.md D37). Keep it below the server's `max_connections` |
-| `MAGNETAR_BIND` | `127.0.0.1:8787` | The image sets `0.0.0.0:8787` (inside the container; the host side is `MAGNETAR_PUBLISH`). Natively, keep loopback and put Tailscale serve or a reverse proxy in front (docs/DEPLOY.md) |
-| `MAGNETAR_API_TOKEN` | none (required for `serve`) | `Authorization: Bearer <token>` on everything except `GET /health`. The `/relay` WebSocket also accepts `?token=` |
-| `MAGNETAR_ROOT_NPUB` | unset | npub or hex. The root of the web of trust. Can also be set via `PUT /api/v1/settings/trust` |
-| `MAGNETAR_NTFY_URL` | unset (e.g. `https://ntfy.sh`) | Root URL. Publishing uses the JSON form (`POST <root>/`) |
-| `MAGNETAR_NTFY_TOPIC` | unset (e.g. `magnetar-$(openssl rand -hex 12)`) | Topics are public secrets. ntfy.sh allows 250 messages a day; Magnetar sends at most one per poll (every 15 min, so ≤ 96 a day) covering all saved searches with new hits (D34) |
-| `MAGNETAR_DOWNLOADS` | `true` | Start the librqbit download engine with `serve`. `false` saves memory and disk on a device that only indexes; download requests then answer `downloads_unavailable`. The engine runs its own DHT node (librqbit, up to 250 q/s while downloading), outside Magnetar's pace and router probe: `false` on a small home router (D109) |
-| `MAGNETAR_DOWNLOAD_DIR` | `~/Downloads/magnetar` (image: `/data/downloads`) | librqbit output for server downloads |
-| `MAGNETAR_WEB_UI` | `true` | Serve the web UI (D132–D135, docs/WEB.md) at `/` with `serve`: the SPA routes, `/_app/{version}/…` (immutable), `/sw.js`, `/manifest.webmanifest`, and `/api/v1/web/{login,session,logout}` (session cookie for the API token, D133). `false`: none of those routes (JSON 404) and session cookies are ignored; the bearer API is the same either way. Crawl workers never serve it. Behind `tailscale serve` on 8443 the UI is at `https://<host>:8443/` |
-| `MAGNETAR_NOSTR_CRAWL` | `true` | Crawl Nostr relays with `serve` (D118). `false`: no relay is contacted at all (the relay crawl, its indexer metadata of kinds 0/3/10000/10002, NIP-66 discovery); the API, phone sync (`events/batch`, `/relay`), seed checks, enrichment, trust scoring from the stored graph, the saved-search notifier (alone, every 15 min) and the worker endpoints keep running. `crawl-once` still crawls when run by hand |
-| `MAGNETAR_CRAWL_INTERVAL_SECS` | `900` | Pause between crawl passes, at least 60. `0` = continuous: passes run back to back with a 30 s pause (120 s after a failed pass or when every relay is backed off). Use it on an always-on server with bandwidth to spare. Indexer metadata and saved-search notifications still run at most every 15 min (ARCHITECTURE.md D32) |
-| `MAGNETAR_CRAWL_MAX_RELAYS` | `30` | Relays crawled per pass (at least 1). Seeds come first, then the best-yielding stored relays |
-| `MAGNETAR_CRAWL_EXPLORE_RELAYS` | `10` | Of `MAGNETAR_CRAWL_MAX_RELAYS`, slots kept for relays with no events yet: never-tried first, then the one whose last success is oldest. This is how newly discovered relays (NIP-65 lists, relay hints, kind-3 maps) get crawled. `0` disables exploration |
-| `MAGNETAR_SEED_RELAYS` | built-in list | comma-separated `wss://` URLs |
-| `MAGNETAR_NIP66` | `true` | NIP-66 relay discovery with `serve`: at startup, then every 6 h, new relays from monitor events are added with source `nip66` (ARCHITECTURE.md D35) |
-| `MAGNETAR_NIP66_MONITORS` | `wss://relaypag.es, wss://monitorlizard.nostr1.com, wss://relay.nostr.watch, wss://nos.lol, wss://relay.damus.io` | comma-separated relays queried for kind 10166/30166 monitor events |
-| `MAGNETAR_OWN_ADDRS` | unset | comma-separated addresses or networks of our own (`203.0.113.7,2a01:db8:1:2::/56`; a bare IPv6 address stands for its /64) that no tracker scrape, untrusted relay, DHT walk or download peer is sent to (ARCHITECTURE.md D112). This host's public interface addresses (and the /64 of each IPv6 one) and the WAN address the DHT crawler or UPnP learns are refused without it; set it to the line's WAN IPv4 on a server in a Docker bridge network with the DHT crawler off. A malformed entry stops the process |
-| `MAGNETAR_NIP66_TRUSTED` | built-in list of 12 monitor pubkeys (`nip66::DEFAULT_TRUSTED_MONITORS`) | comma-separated hex pubkeys of trusted NIP-66 monitors. They get their own request and page budget, and only relays they report escape the cap of 100 new relays per run from other announced monitors (ARCHITECTURE.md D36) |
-| `MAGNETAR_SEARCH_INDEX` | `true` | Embedded Tantivy search index (ARCHITECTURE.md D43, docs/SEARCH.md). Built in the background at the first start (~465 k infohashes: about 35 s on a laptop; searches use Postgres meanwhile), then kept current within ~1–2 s through a change log written by database triggers. `false` = every search runs in Postgres (slow on large indexes) and the change log is emptied hourly; an existing index directory is removed, since it would go stale |
-| `MAGNETAR_SEARCH_INDEX_DIR` | `<state dir>/search-index` (`$XDG_STATE_HOME/magnetar/search-index` or `~/.local/state/magnetar/search-index`; image: `/data/state/magnetar/search-index`) | Index files (derived data: delete the directory to force a rebuild). About 0.7 KiB per infohash on disk (~320 MB for 465 k); the server needs exclusive use of it (one `serve` per directory, and one `serve` with the index per database: two would consume each other's change log). A non-empty directory without Tantivy files is never deleted: the index then stays off (searches use Postgres) |
-| `MAGNETAR_LIVENESS_BATCH` | `2000` | Seed checks (docs/LIVENESS.md, ARCHITECTURE.md D45): infohashes per batch (1–50 000). Batches run back to back while a full batch is due |
-| `MAGNETAR_LIVENESS_INTERVAL_SECS` | `60` | Pause after a batch that emptied the queue (at least 5) |
-| `MAGNETAR_LIVENESS_TRACKER_RPS` | `1` | Scrape requests per second per tracker; one request carries 74 infohashes (UDP) or 50 (HTTP). A failing tracker is skipped for 2 min, doubling up to 6 h |
-| `MAGNETAR_LIVENESS_TRACKER_CONCURRENCY` | `16` | Trackers scraped at the same time |
-| `MAGNETAR_LIVENESS_DHT` | `true` | DHT (BEP 33) for infohashes no tracker answered. `false` leaves them unknown |
-| `MAGNETAR_LIVENESS_FALLBACK_TRACKERS` | `true` | Torrents that list no tracker (DHT-only ones) are scraped on the default public trackers their magnet links get. `false`: only the DHT asks for them (if on), so no public tracker is contacted; `scripts/webcheck.sh` sets it (D136) |
-| `MAGNETAR_LIVENESS_DHT_CONCURRENCY` | `32` | DHT walks at the same time (~25–50 nodes asked per walk). 32 cleared ~29 k torrents an hour on a home line in the measurement; lower it on a weak connection. Every walk query waits for the process's shared DHT pace, and no more walks run at once than that pace can feed (rate × 10 s ÷ 40 queries, at least 1; D109) |
-| `MAGNETAR_LIVENESS_DHT_QPS` | `20` | the seed checker's shared pace while the DHT crawler is off (1–20000): its DHT walks and each tracker contact (D113) take a permit, and the router health probe brakes it. It applies with `MAGNETAR_LIVENESS_DHT=false` too, then to tracker contacts only (D146). With the crawler on, walks and crawler share `MAGNETAR_DHT_QPS` instead (D109) |
-| `MAGNETAR_NET_DESTS` | `1024` | Destination budget (D150, serve and worker): distinct public destination IPs this process may contact in any 300 s, the home router's route-cache lifetime (4 096 entries on the neufbox, shared with the whole LAN). Covers Nostr relays, tracker scrapes, TMDB, IMDb, DB-IP, ntfy and the anime lists; not the DHT engine, the BEP 9 fetcher or header probes (their own paces), nor librqbit downloads (no hook). Loopback, LAN, tailnet (100.64/10, ULA) and link-local addresses are not counted. A connection over the budget waits (at most 30 s and at most half its own connect timeout), then fails with the error `budget` without sending anything; trackers and relays deferred this way get no failure and no backoff. Waits and refusals are logged every 10 min. Every subcommand installs it (serve, worker, crawl-once, liveness, enrich…). The router health brake divides it by 2^level. `0` turns the budget off |
-| `MAGNETAR_NET_FLOWS` | `20` | Destination budget: new outbound connections per second (burst of one second); braked like `MAGNETAR_NET_DESTS` |
-| `RUST_LOG` | `info` | tracing `EnvFilter` syntax, e.g. `info,magnetar_core=debug` |
-| `MAGNETAR_IMDB` | `true` | Offline IMDb identification (D40, docs/ENRICHMENT.md): downloads the IMDb non-commercial datasets (~293 MB: title.basics, title.ratings, title.episode) and imports them (~585 MB in Postgres). `false` keeps strong-ID linking (i tags, description links) and skips all downloads |
-| `MAGNETAR_IMDB_AKAS` | `false` | Also import `title.akas` (+519 MB download, +~300 MB in Postgres, import ~4.5 min instead of ~1.5): localised titles, +2.8 points correct on French YGG releases |
-| `MAGNETAR_DATASET_DIR` | `<state dir>/datasets` (`$XDG_STATE_HOME/magnetar/datasets` or `~/.local/state/magnetar/datasets`) | Where dataset files are kept between refreshes (conditional GET; a `<file>.last-modified` sidecar stores the server's date) |
-| `MAGNETAR_IMDB_REFRESH_HOURS` | `168` | Conditional re-download every N hours; the tables are rebuilt and swapped only when a file changed (or the UNLOGGED tables were emptied by a crash) |
-| `MAGNETAR_ANIME_DB` | `true` | Offline anime identification with `serve` (docs/ENRICHMENT-ANIME.md, D41): imports anime-offline-database + Fribb anime-lists (checked weekly, conditional GET, ~14 MB download, ~40 k rows) and links anime-category torrents to `media`. `false` = no download, no matching. One-shot: `magnetar-server enrich-anime [--force]` prints a JSON report. Needs the `media`/`torrent_media` tables of the IMDb enrichment |
-| `MAGNETAR_ANIME_AOD_URL` | `https://github.com/cedya77/anime-offline-database/releases/latest/download/anime-offline-database.jsonl.zst` | URL or local path of the AOD JSONL (`.zst` or plain). Use `…/releases/download/2026-43/…` to pin a weekly release, or a local file for offline / air-gapped installs |
-| `MAGNETAR_ANIME_FRIBB_URL` | `https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json` | URL or local path of Fribb `anime-list-full.json`; pin with a commit SHA instead of `master`. `none` = AOD only: no season remap and no IMDb/TMDB/TVDB ids (Fribb has no licence file, see docs/ENRICHMENT-ANIME.md) |
-| `MAGNETAR_TMDB_TOKEN` | unset = TMDB off | Your own TMDB API Read Access Token (v4, sent as `Authorization: Bearer`) or v3 API key (32 hex, sent as `api_key`). Only the server uses it; never put it in the app. Posters/overviews/episode names for matched media, fetched lazily by ID and cached ≤ 6 months (docs/ENRICHMENT-TMDB.md, D42) |
-| `MAGNETAR_TMDB_LANGS` | `en-US,fr-FR` | TMDB languages, preferred first; the overview shown is the first language that has one. One details request covers all of them (`append_to_response=translations`); episode names cost one request per language |
-| `MAGNETAR_IMAGE_CACHE_DIR` | `$XDG_CACHE_HOME/magnetar/images`, else `~/.cache/magnetar/images` | Content-addressed poster files (`w342`, `<sha256[0..2]>/<sha256>.<ext>`), served by `GET /api/v1/media/{id}/poster`. Files no row references are removed with the 6-month purge |
-| `MAGNETAR_TMDB_RPS` | `20` | Token bucket for all TMDB requests (API + images), bursts of up to 5. TMDB's documented ceiling is around 40/s; 429/5xx are retried 3 times honouring `Retry-After` |
-| `MAGNETAR_TMDB_PREFETCH_PER_HOUR` | `60` | Background prefetch of media matched in the last 7 days without fresh TMDB data, most releases first (checked every 10 min). `0` = only when a detail is opened |
-
-`GET /api/v1/stats` reports the crawler under `crawler`: `running`, `last_run` (unix end time of
-the last pass), `last_report`, `passes` since start, `last_error` and `next_run` (while pausing),
-and the search index under `search_index` (null when disabled): `state` (`building` | `ready` |
-`error`), `docs`, `build_done`/`build_total`, `build_secs`, `last_commit`, `pending` changes,
-`lag_secs` (age of the oldest pending change), `bytes` on disk, `error`, and the seed checks
-under `liveness` (null from servers older than D45): `enabled`, `torrents`, `never_checked`,
-`due_now`, `checked_24h`, `checks_per_hour`, `alive`/`dead`/`unknown`, `trackers`,
-`trackers_backed_off`, `dht_nodes`, `last_batch` (a `BatchReport`) and `last_batch_at`
-(docs/LIVENESS.md).
-
-Release attributes (ARCHITECTURE.md D44, docs/FILTERS.md) need no configuration: `serve` parses
-new torrents as they arrive and, at startup, any torrent stored before D44 or by an older parser
-(`release::PARSER_VERSION`), in chunks of 2000 off the async runtime; `magnetar-server attrs`
-does the same once (`--force`: every torrent again). `GET /health` lists `features`
-(`filters`, `facet_set`, `media_releases`, `liveness_history`); the app hides what a server
-does not list.
-
-librqbit keeps its session and DHT state in `<state dir>/downloads`, where the state dir is
-`$XDG_STATE_HOME/magnetar` (default `~/.local/state/magnetar`). The image keeps it under
-`/data/state` (docs/DOCKER.md).
-
-### Docker Compose only
-
-`compose.yml` reads `.env` (template: `.env.example`); docs/DOCKER.md lists which of the
-variables above it passes to the server. Two more are used by compose itself:
+**Basics**
 
 | Variable | Default | Notes |
 |---|---|---|
-| `MAGNETAR_VERSION` | `latest` | image tag of `ghcr.io/awake-devel/magnetar`: `latest` (newest non-prerelease), `X.Y.Z`, `X.Y.Z-rc1`, or `edge` (newest `main`) |
-| `MAGNETAR_PUBLISH` | `127.0.0.1:8787` | where the host publishes the API (exact format in docs/DOCKER.md). Change it only to put it on a LAN or Tailscale address |
-| `POSTGRES_MAX_WAL_SIZE` | `8GB` | `db` service: disk space the write-ahead log may use between checkpoints (docs/DOCKER.md "Postgres settings", D145) |
-| `MAGNETAR_DB_DIR` | (volume `db-data`) | `db` service: an absolute host path keeps the Postgres files there (bind mount) instead of the named volume, e.g. on a fast internal disk when `/var/lib/docker` is on a slow one (docs/DOCKER.md "Moving the database to another disk", D149). The directory must hold the volume's contents or be empty (a new database) |
-| `POSTGRES_SHARED_BUFFERS` | `1GB` | `db` service: memory for Postgres's page cache; keep the service's `mem_limit` at least twice this |
+| `DATABASE_URL` | required, except for `worker` | `postgres://magnetar:<password>@127.0.0.1:5432/magnetar`, or a socket: `postgres://magnetar@localhost/magnetar?host=/run/postgresql`. Compose builds it. Postgres 18 or later |
+| `MAGNETAR_DB_POOL` | `10` | Postgres connections in total: half for what people ask for, half for the crawl, at least 2 each. A few more are opened for the lock and for maintenance. Keep it well below Postgres's `max_connections` |
+| `MAGNETAR_API_TOKEN` | required for `serve` | Clients send it as `Authorization: Bearer <token>`. Only `GET /health`, the web UI's own files and its sign-in work without it |
+| `MAGNETAR_BIND` | `127.0.0.1:8787` | Address the server listens on, in plain HTTP. `compose.yml` fixes `0.0.0.0:8787` inside the container. Put Tailscale or a reverse proxy in front (docs/DEPLOY.md) |
+| `MAGNETAR_WEB_UI` | `true` | Serve the web UI (docs/WEB.md). `false`: no web pages, and session cookies are ignored |
+| `RUST_LOG` | `info` | Log level, for example `info,magnetar_core=debug` |
+| `MAGNETAR_OWN_ADDRS` | unset | Your own public addresses or networks, comma-separated: `203.0.113.7,2001:db8:1:200::/56`. Trackers, relays and peers at these addresses are never contacted. Addresses on the machine's own interfaces are found without it. A server never learns its public IPv4 address by itself (only a crawling worker does): set it here. A bare IPv6 address stands for its /64. A malformed entry stops the process. Workers use it too |
 
-The Postgres credentials and volumes are described in docs/DOCKER.md.
+**Trust and alerts**
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_ROOT_NPUB` | unset | Your Nostr public key (npub or hex), the root of the trust scores. Written to the database at every start, so it replaces a root set in the app or web UI. Leave it unset to manage the root there |
+| `MAGNETAR_NTFY_TOPIC` | unset (no alerts sent) | ntfy topic for saved-search alerts. Anyone who knows the topic can read it: use a random one, `magnetar-$(openssl rand -hex 12)`. At most one message every 15 min |
+| `MAGNETAR_NTFY_URL` | `https://ntfy.sh` once a topic is set | Root URL of the ntfy server |
+
+**Nostr crawl**
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_NOSTR_CRAWL` | `true` | `false`: `serve` contacts no relay. Everything else keeps running. `crawl-once` still crawls |
+| `MAGNETAR_CRAWL_INTERVAL_SECS` | `900` | Pause between passes. 1 to 59 count as 60. `0` = continuous: 30 s between passes, 120 s after a failed one |
+| `MAGNETAR_CRAWL_MAX_RELAYS` | `30` | Relays per pass (at least 1). Seed relays first, then the most productive ones |
+| `MAGNETAR_CRAWL_EXPLORE_RELAYS` | `10` | How many of those are kept for relays that gave nothing yet. `0`: no exploration |
+| `MAGNETAR_SEED_RELAYS` | [built-in list](#built-in-seed-relays-architecturemd-9) | Comma-separated `wss://` URLs. Replaces the list and the `crawl.seed_relays` database setting |
+| `MAGNETAR_NIP66` | `true` | Find new relays from relay-monitor events (NIP-66), at start and every 6 h |
+| `MAGNETAR_NIP66_MONITORS` | `wss://relaypag.es`, `wss://monitorlizard.nostr1.com`, `wss://relay.nostr.watch`, `wss://nos.lol`, `wss://relay.damus.io` | Relays asked for those events |
+| `MAGNETAR_NIP66_TRUSTED` | 12 built-in keys | Hex public keys of monitors you trust. Other monitors can add at most 100 relays per run |
+
+**Search index and downloads**
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_SEARCH_INDEX_DIR` | `<state dir>/search-index-v2` | The search index (docs/SEARCH.md). It is derived from the database: delete the directory while the server is stopped to have it built again. A directory that cannot be used stops `serve`, and an index of another database in it is replaced, so do not point it at the `search-index` of 2026 |
+| `MAGNETAR_SEARCH_COMMIT_SECS` | `60` | Seconds a change waits at most before searches show it (1 to 3,600). Your own edits and newly blocked torrents do not wait, and 5,000 waiting changes are applied at once. Lower means more disk writes |
+| `MAGNETAR_DOWNLOADS` | `false` | Download engine for `serve`. It runs **its own DHT node** and contacts trackers and peers, and none of Magnetar's limits apply to it: leave it off behind a home router (D109, D162). While off, download requests answer 503 |
+| `MAGNETAR_DOWNLOAD_DIR` | `~/Downloads/magnetar` | Where downloads go. In the image: `/data/downloads`. The engine's session is in `<state dir>/downloads` |
+
+**Seed checks** (docs/LIVENESS.md)
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_LIVENESS_LOCAL` | `true` | `false`: the server makes no seed checks of its own. Workers, checks asked for in the app and the totals go on. The database setting `liveness.enabled` does the same; the server checks only when both allow it |
+| `MAGNETAR_LIVENESS_BATCH` | `2000` | Torrents per batch (1 to 50,000), also the most a worker gets at once. Workers ask for `MAGNETAR_WORKER_LIVENESS_BATCH` |
+| `MAGNETAR_LIVENESS_INTERVAL_SECS` | `60` | Pause once nothing more is due (at least 5) |
+| `MAGNETAR_LIVENESS_TRACKER_RPS` | `1` | Requests per second to each tracker. One request covers 74 torrents (UDP) or 50 (HTTP) |
+| `MAGNETAR_LIVENESS_TRACKER_CONCURRENCY` | `16` | Trackers asked at the same time |
+| `MAGNETAR_LIVENESS_FALLBACK_TRACKERS` | `true` | Ask default public trackers about torrents that list none. `false`: only the DHT is asked, if it is on |
+| `MAGNETAR_LIVENESS_DHT` | `false` on the server, `true` on a worker | Ask the DHT when no tracker answered. The server leaves this to its workers, within the limits of their lines. **Without a worker, torrents that only the DHT knows are then never checked**: turn it on if your line can take it (about 40 queries per torrent) |
+| `MAGNETAR_LIVENESS_DHT_CONCURRENCY` | `32` | DHT lookups at the same time. The query rate caps it further: one lookup per 4 queries per second, so 5 lookups at the default rate of 20 (D109) |
+| `MAGNETAR_LIVENESS_DHT_QPS` | `20` | DHT queries and new tracker contacts per second, together (1 to 20,000). It holds with the DHT lookups off too. On a worker that crawls, both take their turns from `MAGNETAR_DHT_QPS`, and the lookups get at most this much of it |
+
+**Limit on what the server contacts** (D150)
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_NET_DESTS` | `1024` | Different public addresses in any 300 s (0 to 1,000,000; `0` = no limit). On a worker the line decides: 128 with `home`, else 1,024 |
+| `MAGNETAR_NET_FLOWS` | `20` | New connections per second (1 to 100,000). On a worker: 5 with `home`, 10 with `shared`, 20 with `direct` |
+
+They cover Nostr relays, trackers, TMDB, IMDb, DB-IP, ntfy and the anime lists. They do not cover the DHT, the
+download engine or a worker's connections to peers (a worker has limits for all of them together, below).
+Addresses on your own network are not counted. A connection over the limit waits, at most 30 s, then is given up
+without being counted as a failure of the tracker or relay. The router health probe lowers both when the router
+struggles.
+
+**Titles, posters and anime**
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_IMDB` | `true` | Identify films and series with IMDb's free data files: about 293 MB to download, 585 MB in Postgres (docs/ENRICHMENT.md). `false`: no download, only links from IDs given by the publisher |
+| `MAGNETAR_IMDB_AKAS` | `false` | Also import translated titles: about 519 MB more to download, 300 MB more in Postgres. After you turn it on, run `magnetar-server enrich --rematch`: an import does not look again at torrents that found no title, and the next one may be a week away (`MAGNETAR_IMDB_REFRESH_HOURS`) |
+| `MAGNETAR_IMDB_REFRESH_HOURS` | `168` | Hours between checks for new IMDb files, counted from the last import, not from the start of the server |
+| `MAGNETAR_DATASET_DIR` | `<state dir>/datasets` | Where the downloaded files are kept |
+| `MAGNETAR_ANIME_DB` | `true` | Identify anime (docs/ENRICHMENT-ANIME.md): about 14 MB, checked weekly |
+| `MAGNETAR_ANIME_AOD_URL` | latest release of `cedya77/anime-offline-database` on GitHub | URL or local path of the `.jsonl` or `.jsonl.zst` file. Use a release URL to pin a version |
+| `MAGNETAR_ANIME_FRIBB_URL` | `anime-list-full.json` of `Fribb/anime-lists` on GitHub | URL or local path. `none`: do without it, and lose season mapping and the IMDb, TMDB and TVDB ids |
+| `MAGNETAR_TMDB_TOKEN` | unset (TMDB off) | Your own TMDB read token (v4) or API key (v3), for posters and overviews (docs/ENRICHMENT-TMDB.md). Only the server uses it |
+| `MAGNETAR_TMDB_LANGS` | `en-US,fr-FR` | Languages, preferred first. An overview is shown in the first language that has one |
+| `MAGNETAR_TMDB_RPS` | `20` | TMDB requests per second |
+| `MAGNETAR_TMDB_PREFETCH_PER_HOUR` | `60` | Titles fetched ahead of time per hour. `0`: only when someone opens one |
+| `MAGNETAR_IMAGE_CACHE_DIR` | `$XDG_CACHE_HOME/magnetar/images`, else `~/.cache/magnetar/images` | Poster files. In the image: `/data/.cache/magnetar/images` |
+
+Reading language, quality and similar attributes from torrent names needs no setting (docs/FILTERS.md).
+`GET /api/v1/stats` reports how each part is doing (docs/STATS.md), and `GET /health` lists what the
+server supports (docs/API.md, "Basics").
+
+### Docker Compose
+
+`compose.yml` reads these from `.env` itself:
+
+| Variable | Default | Notes |
+|---|---|---|
+| `POSTGRES_PASSWORD` | required | Database password |
+| `POSTGRES_USER`, `POSTGRES_DB` | `magnetar` | Database user and name |
+| `POSTGRES_MAX_WAL_SIZE` | `8GB` | Disk space for Postgres's write-ahead log between checkpoints (docs/DOCKER.md, "Postgres settings") |
+| `POSTGRES_SHARED_BUFFERS` | `2GB` | Postgres page cache. If you set a memory limit, make it at least twice this |
+| `MAGNETAR_DB_DIR` | volume `db-v2` | Host directory for the database files instead (absolute path). **`-v2` is added to the name**, and it must not end in a slash (docs/DOCKER.md, "What lives where") |
+| `MAGNETAR_VERSION` | `latest` | Image tag: `latest` (newest release that is not a pre-release), an exact version such as `0.4.0`, or `edge` (newest `main`) |
+| `MAGNETAR_PUBLISH` | `127.0.0.1:8787` | Host address and port of the API. It is plain HTTP |
+| `MAGNETAR_DATA` | volume `magnetar-data` | Host folder to use for `/data` instead |
+| `MAGNETAR_UID`, `MAGNETAR_GID` | `10001` | User the server runs as. Set them to the owner of a `MAGNETAR_DATA` folder |
+| `MAGNETAR_DHT_PUBLISH` | `6891-6894` | Host UDP ports of the DHT crawler. Only read by `docker/compose.worker.yml` |
+| `TS_AUTHKEY`, `TS_HOSTNAME`, `TS_EXTRA_ARGS` | unset, `magnetar`, unset | Optional Tailscale container (docs/DOCKER.md) |
+
+`compose.yml` hands the server only the variables it lists: every setting of this page that the server
+reads, except `MAGNETAR_DHT_METADATA_MAX`. Three are fixed there, whatever `.env` says: `MAGNETAR_BIND`,
+`MAGNETAR_PROBE` and `MAGNETAR_PROBE_UPLOAD`. To pass another variable, add it in a `compose.override.yml`:
+
+```yaml
+services:
+  magnetar:
+    environment:
+      MAGNETAR_DHT_METADATA_MAX: "33554432"
+```
+
+### One-time import
+
+Read only by the command `import` ([DOCKER.md](DOCKER.md#changing-over-from-a-version-of-2026)). Remove both from
+`.env` afterwards: the URL holds a password.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_IMPORT_FROM` | none | URL of the old database, instead of `--from`. As a variable it does not show in the process list |
+| `MAGNETAR_IMPORT_PAUSE_MS` | `50` | Pause after each batch in ms (0 to 60,000). More is gentler on the disk |
+
+### Nightly dumps
+
+`scripts/backup.sh` reads these from its own environment, not from `.env` (docs/DOCKER.md, "Backups"):
+`MAGNETAR_BACKUP_DEST`, `MAGNETAR_BACKUP_KEEP` (7), `MAGNETAR_BACKUP_KEEP_WEEKLY` (4),
+`MAGNETAR_BACKUP_ALLOW_SMALLER`, `DOCKER`, `COMPOSE_DIR`.
 
 ### Settings stored in the database (key/value)
 
-| Key | Type | Default |
+| Key | Default | Notes |
 |---|---|---|
-| `trust.root` | hex pubkey | from `MAGNETAR_ROOT_NPUB` |
-| `trust.threshold` | int 0-100 | 20 |
-| `crawl.seed_relays` | JSON array | built-in list |
-| `liveness.enabled` | bool | |
-| `ntfy.url`, `ntfy.topic` | string | from env |
+| `trust.root` | unset | Hex public key. Set it in the app, the web UI or `PUT /api/v1/settings/trust` |
+| `trust.threshold` | `20` | 0 to 100. Same places |
+| `crawl.seed_relays` | unset | JSON array of relay URLs. `MAGNETAR_SEED_RELAYS` wins over it |
+| `liveness.enabled` | on | `false` turns the server's own seed checks off, as `MAGNETAR_LIVENESS_LOCAL=false` does |
+| `ntfy.url`, `ntfy.topic` | unset | They win over `MAGNETAR_NTFY_URL` and `MAGNETAR_NTFY_TOPIC` |
 
-### DHT crawler (stages 1–4: discovery, metadata fetch, classification and blocklist, search and ops)
+Only the two trust settings have an API route. The others are changed with SQL, in the `settings` table. A
+value there is a JSON string, whatever it holds: read it with `SELECT key, value #>> '{}' FROM settings`.
 
-Designed in docs/DHT.md (ARCHITECTURE.md D49–D75, D93). Stage 1 implements discovery: BEP 51
-sampling, passive capture, triage into `dht_seen` and peer collection; stage 2 downloads and
-verifies each torrent's metadata from its peers (BEP 9, TCP); stage 3 classifies it (category,
-adult tag) and passes every name through the hard illegal-content blocklist before anything
-is stored (D68, D69). Stored DHT torrents get release attributes, seed checks and IMDb/anime
-links. Since stage 4 they are search results mixed equally with Nostr ones (D51, D73: they
-pass any trust threshold, carry `origin` `dht` or `both`, and have a Source filter chip).
+### DHT crawler
 
-**Since D156 the crawler runs in `magnetar-server worker` only** (docs/WORKERS.md): `serve` is
-the index and never crawls. The settings below are read by `worker`; on `serve` and every other
-command a `MAGNETAR_DHT` other than `off` only logs a warning at start
-("MAGNETAR_DHT=<mode> has no effect on `serve` since D156 …") and changes nothing, the pace of
-the server's seed checks included (that is always `MAGNETAR_LIVENESS_DHT_QPS`). `serve` still
-reads `MAGNETAR_DHT_PROBE` (its router health probe), `MAGNETAR_DHT_FETCH_KNOWN` and
-`MAGNETAR_DHT_METADATA_MAX` (for what workers triage and upload) and `MAGNETAR_BLOCKLIST_FILE`.
-`/health` never lists feature `dht`, and `dht` in `/api/v1/stats` and `/api/v1/stats/health` is
-always null; workers report their DHT counters in the worker lines.
+It finds torrents in the BitTorrent DHT, downloads their metadata from peers, and drops anything on the
+illegal-content blocklist before storing it (docs/DHT.md). It runs only in `magnetar-server worker` (D156), and
+only once `MAGNETAR_LINE` says what the worker crawls from. Crawling shows your IP address to other BitTorrent
+users.
+
+**The line** (D161) sets limits that the worker keeps to, whatever it does, and the rates that go with them:
+
+| | `home` | `shared` | `direct` |
+|---|---:|---:|---:|
+| For | a small consumer router, shared with a household | a router that holds more, shared with other services | a server with its own address and no router on the way |
+| `MAGNETAR_LINE_DESTS`: different public addresses in any 300 s | 1,024 | 4,096 | no limit |
+| `MAGNETAR_LINE_ENTRIES`: router entries held at once, as estimated from what it sent | 4,096 | 4,096 | no limit |
+| `MAGNETAR_DHT_QPS`: DHT queries per second | 10 | 40 | 50 `polite`, 200 `aggressive` |
+| `MAGNETAR_DHT_TCP_RATE`: new TCP connections per second | 3 | 12 | half of the query rate, 5 to 150 |
+| `MAGNETAR_DHT_TCP_MAX`: TCP connections open at once | 50 | 200 | 350 |
+| `MAGNETAR_DHT_FETCH_CONCURRENCY`: metadata downloads at once | 8 | 32 | 16 `polite`, 64 `aggressive` |
+| `MAGNETAR_NET_DESTS`, `MAGNETAR_NET_FLOWS`: kept free for trackers and server calls | 128, 5 | 1,024, 10 | 1,024, 20 |
+
+A setting given explicitly wins over the line's value. `home` was measured for 30 minutes on one home line and
+`shared` for 2 hours on one line with a server, both in `polite` mode. The `shared` run was paused 28 % of the time and averaged
+11 queries/s; 2 more hours on the home line ran without a pause, at 14. Other routers, longer runs and `direct` are **UNVERIFIED** (docs/WORKERS.md, "What was measured").
 
 | Variable | Default | Notes |
 |---|---|---|
-| `MAGNETAR_DHT` | `off` | worker only (D156; `docker/compose.worker.yml` sets `aggressive`): `off`, `polite` (BEP 51 sampling only, read-only node) or `aggressive` (sampling + passive listening on open UDP ports, UPnP when asked). Crawling shows the host's IP in swarms: opt in deliberately. On `serve` a value other than `off` only logs a warning |
-| `MAGNETAR_DHT_PORT` | `6891` | first UDP port (aggressive, 1–65504); virtual node *i* uses `PORT + i` |
-| `MAGNETAR_DHT_NODES` | `4` aggressive, `1` polite | 1–32. Each virtual node has its own UDP socket, receive task and lock (D106). BEP 42 gives 8 node-id prefixes per IPv4 address: from the 9th node on, prefixes repeat (still valid ids). Measured on the fiber line: docs/DHT.md §20 |
-| `MAGNETAR_DHT_QPS` | `200` / `50` | outbound DHT queries per second, all kinds, over every virtual node **and the seed checker's DHT walks** (D109) (1–20000; the engine sends ≥ 93 % of 20 000 on loopback, docs/DHT.md §20). Router benchmark: 300 safe, 400 breaks the neufbox; with UPnP and seed checks running, 75 already filled its 16 384-entry NAT table (D109) |
-| `MAGNETAR_DHT_POOL` | `1000000` / `200000` | nodes kept for sampling (1000–20000000) |
-| `MAGNETAR_DHT_FETCH_KNOWN` | `false` | also queue infohashes already known from Nostr |
-| `MAGNETAR_DHT_PEER_LOOKUPS` | 0.4 × `MAGNETAR_DHT_QPS` (8–4096) / `8` | peer collections running at once (1–8192). Each waits ~8.6 s for its walk and costs ~2.35 q/s, so this, not the query rate, limits a worker's output: a fixed 64 held any rate to ~180 real q/s (D114, docs/benchmarks/2026-10-31-worker-collectors) |
-| `MAGNETAR_DHT_LOOKUP_TIMEOUT_MS` | `4000` | soft per-query timeout of peer lookups, ms (100–4000; D93). A node silent this long no longer holds up the lookup: the next node is asked, and its answer is still used if it comes within the 4 s hard timeout. Also applies to the `get_peers` sent to the node that sampled a hash. 4000 = no widening (the old behaviour) |
-| `MAGNETAR_DHT_PEERS_PER_HASH` | `24` | peers the metadata fetcher tries per infohash (1–64), 4 at once; a lookup stops once it knows this many (D93) |
-| `MAGNETAR_DHT_SAMPLE_PRIORITY` | `0` | share of the KRPC budget (0–1) reserved for BEP 51 sampling and sent ahead of the lookups' queue, charged to the same cap (D106, docs/DHT.md §20). 0 = the sampler queues behind every lookup query (about 1 % of the queries at 2048 lookups); D62 backpressure still pauses it |
-| `MAGNETAR_DHT_FETCH_CONCURRENCY` | `128` / `16` | metadata fetches in flight (1–2048); each opens ≤ 4 TCP connections at once, within the two limits below |
-| `MAGNETAR_DHT_TCP_RATE` | half of `MAGNETAR_DHT_QPS`, 5–150 | new TCP connection attempts per second, all fetches (1–2000). Each attempt is a NAT entry on the router, held up to 120 s when the peer never answers: on the user's SFR neufbox 200/s alone was safe and 400/s cut the line (docs/research/router-bench.md, D109) |
-| `MAGNETAR_DHT_TCP_MAX` | `350` | TCP connections open at once (1–10000); the same router held ~440 |
-| `MAGNETAR_DHT_PROBE` | `1.1.1.1:443,9.9.9.9:443` | router health probe: a TCP connect to every target every 2 s (a failure = all of them failed), one probe per process; when latency triples (or ≥ 40 ms more) or 3 of the last 6 fail, the brake level rises by one (at most every 12 s, up to 3) and DHT queries (crawler and seed-check walks) and TCP attempts run at 1/2^level; after 5 calm minutes it drops by one, then one per calm minute (D109). Also runs with only seed checks on, `MAGNETAR_LIVENESS_DHT=false` included: tracker scrapes are braked too (D113, D146). `off` disables it. ICMP is not used: blocked or rate-limited on that line |
-| `MAGNETAR_DHT_METADATA_MAX` | `16777216` | largest info dictionary accepted, bytes (16384–67108864); larger torrents are marked `oversize` and not retried. The decode budget is 6 × this per decode slot (4 slots on the server, 2 on a crawl worker: 384 MiB and 192 MiB at the default). One decode of a dict of `size` bytes holding `values` bencode values reserves `3 × size + 112 B × values + min(3 × this, 8 × size + 1 MiB)` (the last term bounds the strings the parse builds, D110), at most the whole budget: ~20 × this for a dict of this size at the `this / 8` value limit, so such a dict decodes alone |
-| `MAGNETAR_DHT_UPNP` | off unless `true` | worker, aggressive mode: map the crawler's UDP ports on the router with UPnP IGD (external = internal port, 1 h lease renewed every 30 min, removed at a clean stop; D57, D72). A worker maps only with an explicit `true` (it may sit behind another person's router); polite mode has nothing to map. Only UDP: the crawler never listens on TCP. Builds without the `upnp` cargo feature ignore it |
-| `MAGNETAR_DHT_UPNP_GATEWAY` | the default gateway (`/proc/net/route`) | `host[:port]` (port 1900) for a unicast SSDP M-SEARCH, tried before the multicast one (the user's MiniUPnPd answers unicast only); required in Docker |
-| `MAGNETAR_DHT_UPNP_LOCAL_IP` | the address the route to the gateway leaves from | LAN address the router forwards to; required in Docker (the host's LAN address) |
-| `MAGNETAR_BLOCKLIST_FILE` | unset | extra illegal-content terms, one per line, 1–3 words each (`context:` prefix = only for adult torrents, `#` comments). Adds to the built-in list, for the DHT crawler and Nostr ingest alike; nothing can disable the list. A file that cannot be read or has a malformed line stops the server at start (the error names the line number, never its text) |
+| `MAGNETAR_LINE` | unset (no crawl) | `home`, `shared`, `direct` or `off`. Unset or `off`: the worker does not crawl, and its seed checks keep to the limits of `home` |
+| `MAGNETAR_LINE_DESTS`, `MAGNETAR_LINE_ENTRIES` | the line's | 0 to 1,000,000. `0` = no limit. A restart is no way around them: the worker first waits until 300 s after its last run sent something (D223) |
+| `MAGNETAR_DHT` | `off` | `polite`: ask other nodes for torrents, answer nothing. `aggressive`: also answer, and listen on open UDP ports |
+| `MAGNETAR_DHT_QPS` | the line's | DHT queries per second, seed-check lookups included (1 to 20,000) |
+| `MAGNETAR_DHT_TCP_RATE` | the line's | New TCP connections per second to fetch metadata and for header probes (1 to 2,000). An attempt nobody answers can hold a router entry for up to 120 s |
+| `MAGNETAR_DHT_TCP_MAX` | the line's | TCP connections open at once (1 to 10,000) |
+| `MAGNETAR_DHT_FETCH_CONCURRENCY` | the line's | Metadata downloads at once (1 to 2,048), each with up to 4 connections |
+| `MAGNETAR_CONNTRACK_CEILING` | half of `nf_conntrack_max`, at most 12,000 | Entries in this machine's connection table that pause all new work, until the count is under 80 % of it. `0` = off. Every program's entries count. Set it by hand when other programs on the machine hold thousands already |
+| `MAGNETAR_DNS_PROBE` | `1.1.1.1:53,9.9.9.9:53` | Resolvers asked every 2 s, each time from a new port. When more answers get lost than this line usually loses, new work pauses. The first minute measures what is usual: no crawl and no seed checks start before. `off` disables it, but not the wait after a restart (D223) |
+| `MAGNETAR_DHT_PROBE` | `1.1.1.1:443,9.9.9.9:443` | Router health probe, see below. `off` disables it. The server uses it too |
+| `MAGNETAR_DHT_COLLECT` | `source` | How peers are found for a new torrent. `source`: ask the node that named it. `lookup`: a full search for each, the older way, which contacts far more addresses (D160) |
+| `MAGNETAR_DHT_LOOKUP_SHARE` | `0.1` | With `source`: share of the queries (0.01 to 1) for full searches, for torrents whose source had no usable peer |
+| `MAGNETAR_DHT_PEER_LOOKUPS` | 0.4 × `MAGNETAR_DHT_QPS`, between 8 and 4,096, in `aggressive`; `8` in `polite` | Full searches at once (1 to 8,192). With `source` it no longer sets the load |
+| `MAGNETAR_DHT_UPNP` | off | `true`: ask the router to forward the UDP ports in `aggressive` mode (1 h lease, renewed every 30 min, removed at a clean stop) |
+| `MAGNETAR_DHT_UPNP_GATEWAY` | the default gateway | Router address, `host[:port]`. Set it in Docker |
+| `MAGNETAR_DHT_UPNP_LOCAL_IP` | found from the route | This machine's LAN address. Set it in Docker |
+| `MAGNETAR_DHT_PORT` | `6891` | First UDP port in `aggressive` (1 to 65504). `polite` uses a random one |
+| `MAGNETAR_DHT_NODES` | `4` in `aggressive`, `1` in `polite` | DHT nodes to run (1 to 32), one UDP port each, counting up from the first |
+| `MAGNETAR_DHT_POOL` | `200000` | DHT nodes remembered (1,000 to 20,000,000) |
+| `MAGNETAR_DHT_PEERS_PER_HASH` | `24` | Peers tried per torrent (1 to 64) |
+| `MAGNETAR_DHT_LOOKUP_TIMEOUT_MS` | `4000` | How long a silent node holds up a search, in ms (100 to 4,000). Later answers still count, up to 4 s |
+| `MAGNETAR_DHT_SAMPLE_PRIORITY` | `0` | Share of the queries (0 to 1) reserved for finding new torrents. `0`: they wait behind the peer searches |
+| `MAGNETAR_DHT_METADATA_MAX` | `16777216` | Largest metadata accepted, in bytes (16,384 to 67,108,864). A higher value also raises the memory used to read it. The server refuses uploads above its own value |
 
-Each option also exists as a flag (`--dht aggressive`, `--dht-nodes 2`, …). Bounded run with a
-JSON report: `magnetar-server worker --seconds 270`, against a main server (the `dht` command
-and its `--dry-run` were removed in D156; there is no database-free run any more). Measured on
-the laptop with the removed `dht` command (aggressive, no port opened, 270 s): ~1.6 % of one
-core, 47 MB RSS; see docs/DHT.md §13.
+These two are read by the server and also concern the crawl:
 
-### Crawl map (docs/CRAWLMAP.md, ARCHITECTURE.md D101–D105)
-
-| Variable | Default | |
+| Variable | Default | Notes |
 |---|---|---|
-| `MAGNETAR_GEOIP` | `on` | DB-IP Lite databases (CC BY 4.0) for counts by country and network: `on` (country + ASN, ~18 MB in memory), `country` (~8 MB), `off` (nothing downloaded or counted). Server and worker |
-| `MAGNETAR_GEOIP_DIR` | `<state dir>/geoip` (worker: `<worker state dir>/geoip`) | where `dbip-country-lite.mmdb` / `dbip-asn-lite.mmdb` live |
-| `MAGNETAR_GEOIP_DOWNLOAD` | `true` | download on first start and refresh monthly; `false` = only read the directory (offline) |
+| `MAGNETAR_DHT_FETCH_KNOWN` | `false` | Workers also fetch the metadata of torrents already known from Nostr |
+| `MAGNETAR_DHT_SEEN_MAX_ROWS` | `20000000` | Torrents heard of in the DHT that the database remembers (at least 100,000). Over it, those that were never fetched are forgotten sooner than 7 days after they were due (D173) |
 
-### Crawl workers (docs/WORKERS.md, ARCHITECTURE.md D96–D100)
+| Variable (server and workers) | Default | Notes |
+|---|---|---|
+| `MAGNETAR_BLOCKLIST_FILE` | unset | More illegal-content terms: one per line, 1 to 3 words. `context:` before a term applies it to adult torrents only; `#` starts a comment. It adds to the built-in list, which cannot be turned off, and also covers Nostr. An unreadable or malformed file stops the process |
+
+**What the limits do.** Before a worker starts a piece of work (a search, a metadata download, a seed-check
+lookup, a header probe), it reserves the addresses and router entries that work may cost at most. If they are
+not free, the work waits. So the number of addresses is bounded for everything the worker sends, not only for
+DHT queries. Three things stay outside: what strangers send to an open port, what other programs on the line use,
+and the real state of the router, which nobody can read from here. Entries are an estimate.
+
+**The router health probe** opens a TCP connection to every target, every 2 s on a worker. If 3 of the last 6
+rounds fail (no target answered), or latency rises to three times its normal value (and by at least 40 ms), it
+halves the DHT queries, tracker contacts and new TCP connections. It can do that three times, 12 s apart at the
+earliest. After 5 calm minutes it goes back up one step, then one step per calm minute. A server without DHT
+lookups sends little, so its probe does too: nothing when the server sent nothing for 30 s, every 10 s while the
+router is calm, every 2 s until that is known and from the first bad round on. The probe reacts to a router that
+already struggles. It cannot see how full the router's tables are.
+
+### Crawl map (docs/CRAWLMAP.md)
+
+For the server and workers. Counts by country and network come from the DB-IP Lite databases (CC BY 4.0).
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAGNETAR_GEOIP` | `on` | `on`: countries and networks (about 18 MB of memory). `country`: about 8 MB. `off`: nothing downloaded or counted |
+| `MAGNETAR_GEOIP_DIR` | `<state dir>/geoip`, on a worker `<worker state dir>/geoip` | Holds `dbip-country-lite.mmdb` and `dbip-asn-lite.mmdb` |
+| `MAGNETAR_GEOIP_DOWNLOAD` | `true` | Download at the first start, then monthly. `false`: only read the directory |
+
+### Crawl workers (docs/WORKERS.md)
 
 On the **server**:
 
 | Variable | Default | Notes |
 |---|---|---|
-| `MAGNETAR_WORKER_TOKENS` | unset (no worker can connect) | `name:token,name:token`: one token per worker (name 1–32 of `a-z0-9_-`, token ≥ 24 characters, e.g. `openssl rand -hex 32`), separate from `MAGNETAR_API_TOKEN` (a worker token only reaches `/api/v1/worker/*`, the API token never does). The server refuses to start on a malformed list or a token equal to the API token |
-| `MAGNETAR_WORKER_LEASE_SECS` | `900` | seed-check lease length (60–86400); an unanswered lease is due again for anyone at its end |
-| `MAGNETAR_WORKER_TRIAGE_NEW_PER_HOUR` | `100000` | new DHT hashes one worker's triage may queue per hour (D113; token bucket, burst one hour's worth; re-queued hashes do not count); beyond it the worker is told to fetch nothing new (`capped` in the triage answer, a warning in the server log at most once a minute). `0` = no cap. The default is ~1.5× the 66 k/h a laptop worker queued in aggressive mode (docs/WORKERS.md §6); a worker faster than that needs a higher value. It bounds, but does not stop, dicts a leaked worker token makes up (docs/WORKERS.md §7) |
+| `MAGNETAR_WORKER_TOKENS` | unset (no worker can connect) | `name:token,name:token`. Name: 1 to 32 of `a-z0-9_-`. Token: at least 24 characters (`openssl rand -hex 32`), different for each worker and from the API token. A bad list stops the server |
+| `MAGNETAR_WORKER_LEASE_SECS` | `900` | How long a worker may hold a seed-check batch (60 to 86,400) |
+| `MAGNETAR_WORKER_TRIAGE_NEW_PER_HOUR` | `100000` | New DHT torrents one worker may queue per hour. `0` = no cap. It limits what a leaked worker token can add. A worker that crawls uses at most about 3,600 × its query rate: 36,000 with `home`, 144,000 with `shared` at full speed (in the measured run it averaged 11 queries per second, so it stayed below). Over the cap it stops looking for new torrents for a minute at a time |
 
-On a **worker** (`magnetar-server worker`): `MAGNETAR_WORKER_SERVER` (required, the server's
-URL), `MAGNETAR_WORKER_TOKEN` (required), `MAGNETAR_WORKER_STATE_DIR` (`<state dir>/worker`),
-`MAGNETAR_WORKER_LIVENESS` (`true`), `MAGNETAR_WORKER_LIVENESS_BATCH` (`500`),
-`MAGNETAR_WORKER_MIN_FREE_MB` (`250`), `MAGNETAR_WORKER_RSS_MAX_MB` (`0` = off),
-`MAGNETAR_WORKER_UPLOAD_BUFFER_MB` (`16`), plus the `MAGNETAR_DHT_*` and `MAGNETAR_LIVENESS_*`
-variables above (worker defaults: pool 200 000, 64 fetches, UPnP off). Profiles for the EEE
-and RPI lines: docs/WORKERS.md §3.
+On a **worker**, besides the settings of ["DHT crawler"](#dht-crawler). The second column is the default of
+`magnetar-server worker`, the third what `docker/compose.worker.yml` sets instead:
 
-| Variable | Default | Notes |
-|---|---|---|
-| `MAGNETAR_DHT_DISCOVER` | `true` | worker only (D118): find new torrents (BEP 51 sampling, triage of hashes heard in incoming `get_peers` / `announce_peer`). `false`: the engine runs no sampler and nothing it hears goes to the server; the DHT node only serves peer lookups (the probe backfill). It still answers queries as a node in `aggressive` mode; `polite` is the quieter choice then. Ignored by `serve` and `dht` |
-
-### Header probes (docs/PROBES.md, ARCHITECTURE.md D117)
-
-**Worker settings only.** `serve` and every other command never build a prober: with
-`MAGNETAR_PROBE=true` they log a warning and ignore it (`compose.yml` pins it to `false`). Probes
-follow the worker crawler's metadata fetches, so they also need `MAGNETAR_DHT`.
-
-| Variable | Default | EEE / RPI profile | Notes |
+| Variable | Default | Compose file | Notes |
 |---|---|---|---|
-| `MAGNETAR_PROBE` | `false` | `false` (production: `true`, docs/PROBES.md §8) | after a verified dict that passed the blocklist (adult and BEP 27 private included, D119), read the few 16 KiB blocks sniff needs from the peer that sent it (and one more) to learn real file types, console ids and video / audio quality; results go up with the dict |
-| `MAGNETAR_PROBE_UPLOAD` | `false` | `false` (production: `true`) | **on is sharing**: announce (`HAVE`) and serve the whole SHA-1-checked pieces a probe holds, only to that probe's peers, at most 4 MiB and 256 KiB/s per probe, from memory only. Off: no piece data ever leaves, `HAVE_NONE`, never an unchoke |
-| `MAGNETAR_PROBE_WHOLE_PIECE_MAX` | `1048576` | same | pieces up to this length (16 KiB–16 MiB, at most `MAGNETAR_PROBE_MAX_BYTES`) are fetched whole and hash-checked, so their results count as verified: 55 % of sampled torrents, 1.23 MiB per torrent on average (planner, policy D′). Longer pieces: only the blocks sniff reads, stored as unverified, unless a result is surprising |
-| `MAGNETAR_PROBE_PER_MIN` | `30` | `120` / `12` | probes started per minute (1–6000), paced with no burst; a torrent that finishes while no turn is free is not probed (counted `rate`). Pi: ~0.2 probe/s × 1.23 MiB keeps it well under its ~3 000 packets/s router knee (**UNVERIFIED**) |
-| `MAGNETAR_PROBE_PARALLEL` | `8` | `32` / `4` | probes at once (1–256); memory ≤ parallel × `MAGNETAR_PROBE_MAX_BYTES` (Pi: 32 MiB of its 200 MB RSS cap). Busy: not probed (`busy`) |
-| `MAGNETAR_PROBE_PEERS` | `2` | same | live connections one probe may use (1–8): the metadata peer, plus one for the agreement read or when the first stays choked. Dropped peers do not count (D142); every candidate address is tried, 4 attempts at a time, until this many are alive (constants, docs/PROBES.md §13). They count against `MAGNETAR_DHT_TCP_MAX` and the TCP pace |
-| `MAGNETAR_PROBE_MAX_BYTES` | `8388608` | same | piece bytes one probe may download (64 KiB–64 MiB). Blocks mode p99 is 3.1 MiB; whole-piece mode p99 10.7 MiB, so ~1–2 % end `incomplete` |
-| `MAGNETAR_PROBE_BACKFILL` | `false` | `false` | probe torrents indexed before probes existed (D118, docs/PROBES.md §10): lease them from the server (DHT rows and Nostr-only rows that a default search shows, i.e. not from a blocked publisher and at or above the trust threshold; most known seeders first), look their peers up in the DHT, fetch the info dict again and probe it through the same connection. Needs `MAGNETAR_PROBE=true` (ignored with a warning otherwise); paced by the probe settings (at most 2 × `MAGNETAR_PROBE_PARALLEL` leased torrents in the worker at once, each waiting up to 30 s for its probe turn). Same traffic shape as new finds: one DHT lookup, metadata TCP attempts and a probe per torrent (**UNVERIFIED** on real swarms) |
+| `MAGNETAR_WORKER_SERVER` | required | required | URL of the main server, with its port when that is not 443 |
+| `MAGNETAR_WORKER_TOKEN` | required | required | This worker's token |
+| `MAGNETAR_WORKER_STATE_DIR` | `<state dir>/worker` | fixed | DHT node ids and contacts, and when the worker last sent something. It must outlive a restart: without it the worker does not wait for its last run's addresses (D223) |
+| `MAGNETAR_WORKER_LIVENESS` | `true` | same | Take seed checks from the server. With this and the crawl off, the worker refuses to start |
+| `MAGNETAR_WORKER_LIVENESS_BATCH` | `500` | `1000` | Most torrents per batch (1 to 50,000). It takes fewer when its line has no room for the DHT lookups they need |
+| `MAGNETAR_WORKER_MIN_FREE_MB` | `250` | same | Slow down when the machine has less free memory. `0` = off |
+| `MAGNETAR_WORKER_RSS_MAX_MB` | `0` (off) | same | Slow down when the worker itself uses more memory |
+| `MAGNETAR_WORKER_UPLOAD_BUFFER_MB` | `16` | same | Results kept in memory until sent (1 to 1,024) |
+| `MAGNETAR_DHT_DISCOVER` | `true` | same | `false`: find no new torrents, only look up peers for the probe backfill |
+| `MAGNETAR_DHT` | `off` | `polite` | Without `MAGNETAR_LINE` it does nothing |
+| `MAGNETAR_DHT_PORT` | `6891` | fixed | It must match the file's `ports:` |
 
-Fixed (docs/PROBES.md §5): 15 s unchoke wait, 10 s stall, 45 s per probe, 64 requests in flight
-(capped by the peer's `reqq`), 8 target files, sniff caps per file (16 KiB first read, 64 KiB
-for video, 10 rounds, 4 MiB; a video payload in whole pieces up to `MAGNETAR_PROBE_MAX_BYTES` less the other targets'
-first reads, D120), dicts over
-2 MiB not probed, upload 4 MiB and 256 KiB/s per probe.
+The compose file sets no rate: the line's values apply unless `docker/worker.env` says otherwise.
+
+A worker also reads the `MAGNETAR_LIVENESS_TRACKER_*`, `MAGNETAR_LIVENESS_DHT*`,
+`MAGNETAR_LIVENESS_FALLBACK_TRACKERS`, `MAGNETAR_GEOIP*`, `MAGNETAR_OWN_ADDRS` and
+`MAGNETAR_BLOCKLIST_FILE` settings above. All of them can go in `docker/worker.env`.
+`MAGNETAR_WORKER_SERVER_HOST` and `MAGNETAR_WORKER_SERVER_IP` belong to the compose file: set both
+when the container cannot resolve the server's Tailscale name.
+
+### Header probes (docs/PROBES.md)
+
+**Only for workers**, and only while they crawl. The server never probes: it ignores these settings, and
+`compose.yml` turns them off. A probe downloads small parts of a torrent's
+files to learn their real type, languages and quality. Read "Legal" in the README first.
+
+| Variable | Default | Compose file | Notes |
+|---|---|---|---|
+| `MAGNETAR_PROBE` | `false` | `false` | Probe each torrent whose metadata was just fetched, adult and private ones included |
+| `MAGNETAR_PROBE_UPLOAD` | `false` | `false` | **On is sharing**: offers the checked pieces a probe holds to that probe's peers, at most 4 MiB and 256 KiB/s per probe. Off: no file data is ever sent |
+| `MAGNETAR_PROBE_WHOLE_PIECE_MAX` | `1048576` | same | Pieces up to this size (16 KiB to 16 MiB, never above `MAGNETAR_PROBE_MAX_BYTES`) are fetched whole and hash-checked, so their results count as verified. In our sample that covers 55 % of torrents, at 1.23 MiB per torrent on average |
+| `MAGNETAR_PROBE_PER_MIN` | `30` | same | Probes started per minute (1 to 6,000). After a lull up to 4 may start together. Torrents beyond it are not probed |
+| `MAGNETAR_PROBE_PARALLEL` | `8` | same | Probes at once (1 to 256). Memory: up to this × `MAGNETAR_PROBE_MAX_BYTES` |
+| `MAGNETAR_PROBE_PEERS` | `2` | same | Live connections per probe (1 to 8). They count against the line's limits |
+| `MAGNETAR_PROBE_CONNECT_ATTEMPTS` | `8` | same | Connections one probe may try to find those peers (0 to 1,000). `0`: only the one the metadata came from |
+| `MAGNETAR_PROBE_MAX_BYTES` | `8388608` | same | Most bytes one probe may download (64 KiB to 64 MiB) |
+| `MAGNETAR_PROBE_BACKFILL` | `false` | `false` | Also probe torrents indexed before probes existed. Needs `MAGNETAR_PROBE=true`. **UNVERIFIED** on real swarms |
+
+Other limits are fixed: docs/PROBES.md §5.
 
 ### Built-in seed relays (ARCHITECTURE.md §9)
 
-`wss://nostr.oxtr.dev, wss://relay.nostr.net, wss://nos.lol, wss://relay.primal.net,
-wss://relay.damus.io, wss://relay.snort.social, wss://nostr.mom, wss://nostr21.com,
-wss://nostr.wine, wss://nostr.land, wss://offchain.pub, wss://nostr.bitcoiner.social`.
-The indexers used for kinds 0/3/10000/10002 are `wss://purplepag.es`,
-`wss://user.kindpag.es` and `wss://indexer.coracle.social`.
+`wss://nostr.oxtr.dev`, `wss://relay.nostr.net`, `wss://nos.lol`, `wss://relay.primal.net`,
+`wss://relay.damus.io`, `wss://relay.snort.social`, `wss://nostr.mom`, `wss://nostr21.com`,
+`wss://nostr.wine`, `wss://nostr.land`, `wss://offchain.pub`, `wss://nostr.bitcoiner.social`.
+
+Profiles, follow lists, mute lists, relay lists, reports and mute sets (kinds 0, 3, 10000, 10002,
+1984, 30007) come from three more relays: `wss://purplepag.es`, `wss://user.kindpag.es` and
+`wss://indexer.coracle.social`.
 
 ## Android app settings
 
-Settings map to `FfiConfig` (ARCHITECTURE.md §8.1):
+The app only talks to your server. It has six settings (docs/APP.md):
 
-| Setting | `FfiConfig` field | Default / notes |
+| Setting | Default | Notes |
 |---|---|---|
-| Server URL | `server_url` | empty, meaning offline only (local crawl and search). Typically `https://<machine>.<tailnet>.ts.net`. `http://` works too, with a warning unless the host is loopback or Tailscale (ARCHITECTURE.md D39) |
-| API token | `api_token` | the server's `MAGNETAR_API_TOKEN` |
-| Root npub | `root_pubkey` | npub, nprofile or hex |
-| Trust threshold | `trust_threshold` | 20. Results below it are hidden (`min_trust`) |
-| Cache cap (MB) | `cache_cap_mb` | `cleanup` evicts only torrents that are synced and not pinned, by LRU |
-| Relays | `seed_relays` | the phone crawls at most 8 relays per run |
-| Download directory | `download_dir` | app-private `getExternalFilesDir(DIRECTORY_DOWNLOADS)/magnetar` |
-| ntfy | | server-side; the app falls back to local notifications |
-
-Background work is a WorkManager job every hour, and only while the phone is **unmetered
-and charging**: crawl, sync, cleanup, then poll saved searches.
+| Server URL | empty | `https://<machine>.<tailnet>.ts.net`, with the port if it is not 443. Plain `http://` gives a warning unless the host is local or on Tailscale |
+| API token | empty | The server's `MAGNETAR_API_TOKEN` |
+| Trust root | empty | npub, nprofile or hex. Private keys are refused. Sent to the server when you save |
+| Trust threshold | `20` | 0 to 100. Sent to the server when you save |
+| Show adult content | off | Kept on the phone |
+| Saved-search notifications | on | The app asks the server once an hour, when it has a network connection |

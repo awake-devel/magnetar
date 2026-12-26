@@ -1,15 +1,13 @@
 //! DHT crawl building blocks (docs/DHT.md, D49–D55, D156): the options a crawler is built from,
-//! the shared pacer, and the pieces the worker's crawler and the server's fleet ingest share
-//! (seen filter, fetch queue, content [`screen`], the `dht_seen` store and the batched writer
-//! [`persist`]). The crawl itself runs in `worker` only; `serve` is the index (D156).
+//! the shared pacer, the worker's seen filter and fetch queue, and the content [`screen`] that
+//! the worker and the server's writer of fetched dicts (`db::persist`) share. The crawl itself
+//! runs in `worker` only; `serve` is the index (D156).
 
 pub mod classify;
 pub mod health;
-pub mod persist;
 pub mod queue;
 pub mod screen;
 pub mod seen;
-pub mod store;
 pub mod upnp;
 
 use std::net::{SocketAddr, SocketAddrV4};
@@ -22,6 +20,7 @@ use magnetar_core::liveness::dht::BOOTSTRAP;
 use tokio::time::Instant;
 
 use crate::config::{Config, DhtMode};
+use queue::Collect;
 use screen::Screen;
 
 #[derive(Clone, Debug)]
@@ -44,6 +43,12 @@ pub struct DhtOptions {
     pub qps: u32,
     pub pool_cap: usize,
     pub peer_lookups: usize,
+    /// How peers are found for sampled hashes (`MAGNETAR_DHT_COLLECT`).
+    pub collect: Collect,
+    /// By source: nodes asked at once ([`default_source_nodes`]), and the lookups' share of the
+    /// query rate (`MAGNETAR_DHT_LOOKUP_SHARE`).
+    pub source_nodes: usize,
+    pub lookup_share: f64,
     /// Soft per-query timeout of lookups (`MAGNETAR_DHT_LOOKUP_TIMEOUT_MS`, D93).
     pub lookup_timeout: Duration,
     /// Peers tried per hash, and where a lookup stops (`MAGNETAR_DHT_PEERS_PER_HASH`).
@@ -79,6 +84,13 @@ pub fn default_tcp_rate(qps: u32) -> u32 {
 /// the budget without queueing far past it.
 pub fn default_peer_lookups(qps: u32) -> usize {
     (qps as usize * 2 / 5).clamp(8, 4096)
+}
+
+/// Source nodes asked at once for a query rate: one per q/s, as each is asked at 1 q/s, 16-4096.
+/// The sampler then lives on what silent and finished nodes leave, and finds more nodes to ask
+/// whenever too few are being asked.
+pub fn default_source_nodes(qps: u32) -> usize {
+    (qps as usize).clamp(16, 4096)
 }
 
 /// The pacer every sender of the process shares (D109, D146): a worker's crawl engine, the seed
@@ -138,6 +150,9 @@ impl DhtOptions {
                 } else {
                     8
                 }),
+            collect: cfg.dht_collect,
+            source_nodes: default_source_nodes(qps),
+            lookup_share: cfg.dht_lookup_share,
             lookup_timeout: Duration::from_millis(u64::from(cfg.dht_lookup_timeout_ms)),
             peers_per_hash: cfg.dht_peers_per_hash as usize,
             sample_priority: if cfg.dht_sample_priority.is_finite() {
@@ -155,7 +170,7 @@ impl DhtOptions {
             // The process-wide blocklist (installed at start); None stores nothing.
             screen: screen::global_screen(),
             tcp_rate: cfg.dht_tcp_rate.unwrap_or_else(|| default_tcp_rate(qps)),
-            tcp_max: cfg.dht_tcp_max as usize,
+            tcp_max: cfg.dht_tcp_max.unwrap_or(350) as usize,
             health_targets: health::parse_targets(&cfg.dht_probe),
             // Polite mode uses an ephemeral port: nothing to map. The worker clears this unless
             // `MAGNETAR_DHT_UPNP=true` is set explicitly (docs/WORKERS.md §4).
@@ -231,6 +246,27 @@ mod tests {
             polite.peer_lookups, 8,
             "polite mode keeps its small fixed default"
         );
+    }
+
+    #[test]
+    fn peers_come_from_the_source_nodes_by_default() {
+        use super::{Collect, DhtOptions};
+        use crate::config::{Cli, DhtMode};
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let args = ["magnetar-server"].iter().chain(args).chain(&["worker"]);
+            Cli::try_parse_from(args)
+        };
+        let o = parse(&["--dht-qps", "120"]).unwrap();
+        let o = DhtOptions::from_config(&o.config, DhtMode::Aggressive).unwrap();
+        assert_eq!((o.collect, o.source_nodes), (Collect::Source, 120));
+        assert_eq!(o.lookup_share, 0.1);
+        let o = parse(&["--dht-collect", "lookup", "--dht-lookup-share", "0.5"]).unwrap();
+        let o = DhtOptions::from_config(&o.config, DhtMode::Polite).unwrap();
+        assert_eq!((o.collect, o.lookup_share), (Collect::Lookup, 0.5));
+        for bad in ["0", "1.5", "NaN", "x"] {
+            assert!(parse(&["--dht-lookup-share", bad]).is_err(), "{bad}");
+        }
     }
 
     #[test]

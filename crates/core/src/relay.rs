@@ -465,6 +465,7 @@ fn tls() -> Arc<rustls::ClientConfig> {
 async fn connect_any(addrs: &[std::net::SocketAddr]) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
     for a in addrs {
+        crate::netledger::global().tcp_unseen(crate::netledger::Class::Other, a.ip());
         match TcpStream::connect(a).await {
             Ok(s) => return Ok(s),
             Err(e) => last = e,

@@ -9,10 +9,10 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// Which daemons stopped before shutdown (shared with the API's `/health`).
 #[derive(Clone, Debug, Default)]
@@ -95,11 +95,13 @@ impl Daemons {
         self.tasks.push((name, watcher));
     }
 
-    /// After shutdown was requested: wait for each daemon, at most `grace` each.
-    pub async fn join(self, grace: Duration) {
+    /// After shutdown was requested: wait for the daemons, for all of them until `deadline`.
+    /// One each would add up to minutes, and whoever stops us kills after half a minute.
+    pub async fn join(self, deadline: Instant) {
         for (name, t) in self.tasks {
-            if tokio::time::timeout(grace, t).await.is_err() {
-                tracing::warn!("daemon {name} did not stop in {} s", grace.as_secs());
+            // One that has ended is seen to have, also past the deadline.
+            if tokio::time::timeout_at(deadline, t).await.is_err() {
+                tracing::warn!("daemon {name} did not stop in time");
             }
         }
     }
@@ -108,6 +110,7 @@ impl Daemons {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn early_exit_and_panic_are_recorded_by_name() {
@@ -125,7 +128,7 @@ mod tests {
         dead.sort();
         assert_eq!(dead, ["panics", "quits"]);
         tx.send(true).unwrap();
-        d.join(Duration::from_secs(1)).await;
+        d.join(Instant::now() + Duration::from_secs(1)).await;
         // A daemon that stops because shutdown was asked is not "dead".
         assert_eq!(health.dead().len(), 2);
     }
@@ -139,6 +142,20 @@ mod tests {
         d.spawn_job("bad-job", async { panic!("boom") });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(health.dead(), ["bad-job"]);
+    }
+
+    #[tokio::test]
+    async fn stuck_daemons_share_one_deadline() {
+        let (_tx, rx) = watch::channel(false);
+        let mut d = Daemons::new(rx);
+        for _ in 0..10 {
+            d.spawn("stuck", std::future::pending());
+        }
+        let started = Instant::now();
+        d.join(started + Duration::from_millis(200)).await;
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_millis(1000), "{took:?}");
     }
 
     #[tokio::test]

@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 use magnetar_core::enrich::ids::imdb_num;
 use magnetar_core::model::TorrentFile;
-use magnetar_server::enrich::{imdb, match_one};
+use magnetar_server::db::enrich::match_one;
+use magnetar_server::db::enrich_imdb::resolve_title;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -57,14 +58,14 @@ async fn main() -> anyhow::Result<()> {
             f[3]
         };
         total += 1;
-        let m = match_one(&pool, title, if dht { &files } else { &[] }, fuzzy).await?;
+        let m = match_one(&pool, title, if dht { &files[..] } else { &[] }, fuzzy).await?;
         let Some(m) = m else {
             none += 1;
             println!("NONE\t{}\t{title}", f[1]);
             continue;
         };
         let mut conn = pool.acquire().await?;
-        let parent = match imdb::resolve_title(&mut conn, truth).await? {
+        let parent = match resolve_title(&mut conn, i32::try_from(truth)?).await? {
             Some((row, _, _)) => u32::try_from(row.id).unwrap_or(0),
             None => truth,
         };

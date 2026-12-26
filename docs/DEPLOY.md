@@ -1,96 +1,127 @@
 # Deploying the Magnetar server
 
-The server is `magnetar-server` plus a Postgres 18 database. It crawls Nostr relays all the
-time, keeps the full index, and is what the Android app syncs to and searches through. The
-app also works without it (offline crawl and search on the phone), but the server is the
-always-on part, so put it on a machine that stays on.
+The server is `magnetar-server` plus a Postgres 18 database. It crawls Nostr relays, keeps the
+index and answers the Android app and the web UI. Both need it: neither can crawl or search on
+its own. Put the server on a machine that stays on.
 
-There are two ways to run it. Both are configured only with environment variables (an `.env`
-file), and neither installs systemd units, timers or udev rules.
+There are two ways to run it. Both are configured with environment variables in a file, and
+neither installs systemd units, timers or udev rules.
 
 | | Docker Compose (recommended) | Native Linux binary |
 |---|---|---|
-| What you get | `magnetar-server` and `postgres:18` as two containers, restarted by Docker | one static binary, your own Postgres 18 |
-| Architectures | image `ghcr.io/awake-devel/magnetar` for `linux/amd64` and `linux/arm64` | `magnetar-server-x86_64-linux`, `magnetar-server-aarch64-linux` from the release |
-| Updates | `docker compose pull && docker compose up -d` | replace the binary, restart |
-| Guide | [docs/DOCKER.md](DOCKER.md) | [docs/LINUX.md](LINUX.md) |
+| What you get | the server and `postgres:18` as two containers | one static binary; Postgres 18 is yours or a container |
+| Architectures | `linux/amd64`, `linux/arm64` | x86_64, aarch64 |
+| After a reboot | Docker restarts it | you start it, or add your own autostart |
+| Guide | [DOCKER.md](DOCKER.md) | [LINUX.md](LINUX.md) |
 
-`serve` applies the database migrations itself at startup, so an update needs no extra step.
+The server applies database migrations when it starts. An older version then refuses to start
+on that database, so take a dump before every update. A database of 2026 is not migrated: its torrents are copied into a
+new one ([DOCKER.md](DOCKER.md#changing-over-from-a-version-of-2026)).
+
+> **On a home internet line**, the defaults are the careful ones: no DHT, no download engine, at most 1,024 different
+> addresses in 5 minutes. Before you turn on downloads or start a crawl worker, read "Network load" in the
+> [README](../README.md#network-load).
 
 ## Which one for which device
 
 | Device | Use | Notes |
 |---|---|---|
-| Linux PC or home server (x86_64 or arm64) | Docker Compose, or the native binary if you already run Postgres | Any distribution with Docker Engine and the compose plugin |
-| Synology NAS, x86_64 models | Docker Compose through **Container Manager** (DSM 7.2+): Project > Create, point it at a folder with `compose.yml` and `.env` | Keep the data on a volume, not on the system partition. ARM Synology models are not a target: the arm64 image may run on the aarch64 ones but this is **UNVERIFIED**, and 32-bit ARM has no image |
-| Raspberry Pi 4 / 5 | Docker Compose, or the native `aarch64` binary | Needs a **64-bit** OS (`uname -m` prints `aarch64`). Put Postgres on an SSD rather than the SD card: the crawler writes constantly. The full server has not run on a real Pi (**UNVERIFIED**); the `aarch64` binary runs as a crawl worker on a Pi 3B (v0.3.1, 2026-10-31), see docs/WORKERS.md |
-| VPS | Docker Compose | Never publish port 8787 on the public interface without TLS: use Tailscale or a reverse proxy with HTTPS (below) |
-| Mac (Intel or Apple Silicon) / Windows | Docker Desktop (WSL 2 backend on Windows), Docker Compose | Docker pulls the right architecture by itself. Only useful while the machine is on |
+| Linux PC or home server (x86_64 or arm64) | Docker Compose, or the binary if you already run Postgres | any distribution |
+| Synology NAS, x86_64 models | Docker Compose through **Container Manager** (DSM 7.2+) | **UNVERIFIED** on a real DSM. ARM models are not a target; 32-bit ARM has no image |
+| Raspberry Pi 4 or 5 | Docker Compose, or the `aarch64` binary | needs a 64-bit system (`uname -m` prints `aarch64`) and an SSD for Postgres. The full server is **UNVERIFIED** on a Pi; the binary has run as a crawl worker on a Pi 3B (v0.3.1) |
+| VPS | Docker Compose | never publish port 8787 on the public interface: put Tailscale or a [reverse proxy](#reverse-proxy-with-tls) in front |
+| Mac or Windows | Docker Desktop, Docker Compose | **UNVERIFIED**. Works only while the machine is awake |
 
-The phone itself is no longer a server target. The Termux setup was removed (ARCHITECTURE.md
-D39): Android kills long-running background processes, and a phone that sleeps is a poor
-crawler.
+A phone cannot be the server. The old Termux setup was removed, because Android stops programs
+that run for a long time in the background.
 
 ## Quick start with Docker Compose
 
+1. Get the files and create the settings file:
+
+   ```sh
+   git clone --branch v0.4.0 https://github.com/awake-devel/magnetar
+   cd magnetar
+   cp .env.example .env && chmod 600 .env
+   ```
+
+2. Edit `.env`. Compose does not run commands in this file, so paste the values themselves:
+
+   | Variable | Value |
+   |---|---|
+   | `POSTGRES_PASSWORD` | the output of `openssl rand -hex 24` |
+   | `MAGNETAR_API_TOKEN` | the output of `openssl rand -hex 32` |
+   | `MAGNETAR_VERSION` | `0.4.0`, so that an update happens when you decide it |
+   | `POSTGRES_SHARED_BUFFERS` | only with less than 8 GB of memory: about a quarter of it, such as `1GB` for 4 GB (default `2GB`) |
+
+3. Start it:
+
+   ```sh
+   docker compose pull        # if this is refused, run: docker compose build
+   docker compose up -d
+   curl -s http://127.0.0.1:8787/health
+   ```
+
+Without git, download the source archive of the tag, which holds the same files:
+
 ```sh
-git clone https://github.com/awake-devel/magnetar && cd magnetar
-cp .env.example .env
-$EDITOR .env                  # set the values marked required, e.g. MAGNETAR_API_TOKEN=$(openssl rand -hex 32)
-docker compose pull           # or: docker compose up -d --build   to build the image from source
-docker compose up -d
-curl -s http://127.0.0.1:8787/health
+curl -fL https://github.com/awake-devel/magnetar/archive/refs/tags/v0.4.0.tar.gz | tar xz
+cd magnetar-0.4.0
 ```
 
-Without git: releases after v0.1.0 also carry `compose.yml`, `.env.example` and
-`tailscale-serve.json` as assets. `compose.yml` looks for the last one in a `docker/`
-subfolder (only the `tailscale` profile uses it):
+Then continue with `cp .env.example .env` above. Keep using this folder when you update: Compose
+names the database volume after it ([Updating without git](DOCKER.md#updating-without-git)).
 
-```sh
-mkdir magnetar && cd magnetar
-base=https://github.com/awake-devel/magnetar/releases/download/vX.Y.Z
-for f in compose.yml .env.example tailscale-serve.json SHA256SUMS; do curl -fLO "$base/$f"; done
-sha256sum -c --ignore-missing SHA256SUMS
-mkdir -p docker && mv tailscale-serve.json docker/
-```
-
-This only pulls the published image: `docker compose up -d --build` needs the git checkout
-(the Dockerfile and the sources).
-[docs/DOCKER.md](DOCKER.md) has every variable, the volumes, `selftest`, logs, backups and
-upgrades. By default the API is published on `127.0.0.1:8787` only (`MAGNETAR_PUBLISH`
-changes that). The image tag follows `MAGNETAR_VERSION` (default `latest`, which only ever
-points at a non-prerelease; `edge` is the newest `main` build).
+[DOCKER.md](DOCKER.md) covers storage, updates, backups, limits and workers. By
+default the API is published on `127.0.0.1:8787` only.
 
 ## Native binary
 
-Download `magnetar-server-<arch>-linux` and `SHA256SUMS` from the release, check them with
-`sha256sum -c --ignore-missing SHA256SUMS`, and follow [docs/LINUX.md](LINUX.md) for Postgres,
-the env file, and starting it in the foreground or the background. To run it at boot, adapt
-one of the examples there yourself; Magnetar installs no service.
+[LINUX.md](LINUX.md) has an installer that downloads the binary of a release, checks its
+SHA-256 sum, writes the settings file and can start Postgres in a container. It installs nothing
+that starts at boot; the page has examples for that.
 
 ## Reaching the server from the phone
 
-Keep the server on loopback and put something with HTTPS in front of it. Every request
-except `GET /health` needs the bearer token, and the token must not cross a network in clear.
+Keep the server on loopback and put something with HTTPS in front of it. Every API request
+except `GET /health` needs the token, and the token must not cross a network in clear.
 
 ### Tailscale (recommended)
 
-Install Tailscale on the server (on Synology: Package Center > Tailscale) and on the phone,
-enable MagicDNS and HTTPS certificates for the tailnet (admin console, DNS page), then on the
-server:
+1. Install Tailscale on the server (on Synology: Package Center) and on the phone.
+2. In the Tailscale admin console, on the DNS page, enable MagicDNS and HTTPS certificates.
+3. On the server, see which HTTPS ports are in use. `tailscale serve` on a used port replaces
+   what was there:
 
-```sh
-tailscale serve --bg 127.0.0.1:8787     # https://<machine>.<tailnet>.ts.net -> 127.0.0.1:8787
-tailscale serve status
-```
+   ```sh
+   tailscale serve status
+   ```
 
-In the app, set the server URL to `https://<machine>.<tailnet>.ts.net`. Nothing is exposed
-outside the tailnet. Tailscale is optional: Magnetar does not depend on it.
+4. Publish Magnetar on a free port:
+
+   ```sh
+   tailscale serve --bg --https=8443 http://127.0.0.1:8787
+   ```
+
+   On Linux, run it with `sudo`, or run `sudo tailscale set --operator=$USER` once.
+
+The server URL is then `https://<machine>.<tailnet>.ts.net:8443`. Nothing is exposed outside the
+tailnet. Tailscale is optional: Magnetar does not depend on it.
 
 ### Reverse proxy with TLS
 
-Any proxy works if it forwards WebSocket upgrades (the phone syncs over `/relay`). Caddy
-handles certificates and WebSockets by itself:
+**Never open the server's own port to the internet, not even behind a TLS tunnel that only forwards bytes.** The server limits neither the
+time a client takes to send its headers nor the number of connections, so anyone could tie it up. The proxy has to
+limit both, refuse request headers over 16 KB, and slow down clients that keep failing to sign in (the server does so
+only for wrong tokens in total, not per client, D203).
+
+The app and the web UI only need plain HTTPS forwarding. Nostr clients that use `/relay` also
+need WebSocket upgrades, and crawl workers send uploads of up to 32 MB.
+
+> **The two short blocks below are for a tailnet or a LAN.** They contain none of the limits just named. Do not use them on the
+> internet as they are.
+
+Caddy handles certificates and WebSockets by itself:
 
 ```
 magnetar.example.com {
@@ -98,7 +129,7 @@ magnetar.example.com {
 }
 ```
 
-nginx needs the upgrade headers for `/relay`:
+nginx needs a few lines, inside your HTTPS `server` block:
 
 ```nginx
 location / {
@@ -107,31 +138,56 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 300s;
+    client_max_body_size 32m;
 }
 ```
 
-On Synology, Control Panel > Login Portal > Advanced > Reverse Proxy does the same; add the
+**On the internet**, add the limits. For nginx, these are values to start from, **UNVERIFIED**:
+
+```nginx
+# outside every server block (the http level):
+limit_conn_zone $binary_remote_addr zone=magnetar_conn:10m;
+limit_req_zone $binary_remote_addr zone=magnetar_login:10m rate=10r/m;
+
+# inside your HTTPS server block, beside the location above:
+client_header_timeout 10s;             # slow headers
+large_client_header_buffers 2 8k;      # about 16 KB of headers
+limit_conn magnetar_conn 50;           # connections per client address
+
+location = /api/v1/web/login {         # sign-in attempts
+    limit_req zone=magnetar_login burst=5 nodelay;
+    proxy_pass http://127.0.0.1:8787;
+}
+```
+
+For Caddy, the first two are global options, in `servers`: `timeouts { read_header 10s }` and `max_header_size 16KB`. Standard
+Caddy limits neither connections nor requests per client: that needs a plugin, or a firewall in front (**UNVERIFIED**).
+
+On Synology, Control Panel > Login Portal > Advanced > Reverse Proxy does the same. Add the
 **WebSocket** custom header to the rule.
 
 ### Plain HTTP on a trusted LAN
 
-Possible, not recommended. Publish the port on the LAN address (`MAGNETAR_PUBLISH` for
-Docker, `MAGNETAR_BIND` for the native binary, e.g. `192.168.1.20:8787`) and use
-`http://192.168.1.20:8787` in the app. The app accepts it and shows a warning: anyone on that
-network can read the token and the traffic. Plain `http://` to a `*.ts.net` name does not
-warn, because WireGuard already encrypts it and the name does not resolve without Tailscale.
-A `100.x.y.z` address still warns: it is only encrypted while Tailscale is connected on the
-phone, and outside the tunnel the same range is carrier-grade NAT. Use the `*.ts.net` name.
+Possible, not recommended. Publish the port on the LAN address (`MAGNETAR_PUBLISH` for Docker,
+`MAGNETAR_BIND` for the binary), for example `192.168.1.20:8787`, and use
+`http://192.168.1.20:8787` in the app.
+
+- The app accepts it and shows a warning: anyone on that network can read the token.
+- The web UI cannot sign in this way: its session cookie needs HTTPS, except on the server
+  itself.
+- `http://` to a `*.ts.net` name gives no warning, because Tailscale already encrypts it. A
+  `100.x.y.z` address does: it is only encrypted while Tailscale is connected on the phone.
 
 ## App setup
 
-1. Install `magnetar-<tag>.apk` from the release (allow "install unknown apps" for your
-   browser or file manager).
-2. Settings > Server URL: `https://<machine>.<tailnet>.ts.net` (or your proxy's URL). Leave it
-   empty to stay offline.
-3. API token: the `MAGNETAR_API_TOKEN` from the server's `.env`.
-4. Root npub (optional): your own npub, so the web of trust starts from your follows.
-5. Tap **Test connection**. **Stats → Status** then shows the server as reachable.
+1. Install `magnetar-<tag>.apk` from the release. Android asks you to allow installs from your
+   browser or file manager. The app needs Android 8.0 or newer.
+2. In **Settings**, set **Server URL** to the address from the section above. The app needs a
+   server; without one it has nothing to show.
+3. Set **API token** to the server's `MAGNETAR_API_TOKEN`.
+4. Tap **Test connection**, then **Save**.
+5. Optional: set **Trust root** to your own Nostr public key (`npub1...`). Publishers are then
+   rated starting from the accounts you follow.
 
-The app syncs what it crawls up to the server once an hour while the phone is on Wi-Fi and
-charging, or when you tap Sync now.
+**Stats > Status** shows the state of the server. The web UI needs no setup: open the server URL
+in a browser and sign in with the same token.

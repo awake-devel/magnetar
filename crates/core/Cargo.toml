@@ -17,6 +17,10 @@ dht-crawl = []
 # crates/sniff needs to learn real file types. Crawl workers only; never the phone build.
 probe = ["dht-crawl", "dep:sniff", "nix/process"]
 
+# Postgres encoding of `hash::InfoHash` and `hash::Key32` (server only). Here and not in the
+# server crate, because neither the types nor the sqlx traits belong to it.
+pg = ["dep:sqlx"]
+
 [dependencies]
 nostr.workspace = true
 negentropy.workspace = true
@@ -42,6 +46,7 @@ librqbit = { workspace = true, optional = true }
 parse-torrent-title = { workspace = true, optional = true }
 unicode-normalization = { workspace = true }
 sniff = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix.workspace = true

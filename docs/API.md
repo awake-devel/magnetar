@@ -1,54 +1,181 @@
-# HTTP API for a thin client
+# HTTP API
 
-What a client that talks only to the server's REST API (no Rust ffi, no phone-side crawl) uses,
-endpoint by endpoint. The full table with request/response types is ARCHITECTURE.md §6; the
-types are `magnetar_core::api` / `magnetar_core::model` (JSON field names = Rust field names,
-enums in `snake_case`). Checked for the app rebuild in 2026-10 (D77).
+The REST API of `magnetar-server`, endpoint by endpoint. The Android app and the web UI use nothing
+else. The types are in `crates/core/src/api.rs`, `model.rs` and `query.rs`: JSON field names are the
+Rust field names, and enum values are in `snake_case`. ARCHITECTURE.md §6 has the design.
 
 ## Basics
 
-- Base URL: the server's address, e.g. `https://<host>`. JSON in and out.
-- Auth: `Authorization: Bearer <MAGNETAR_API_TOKEN>` on everything except `GET /health`, the
-  poster images included (an image loader needs the header, e.g. an OkHttp interceptor).
-- Errors: `{"error": "<code>", "message": "…"}` with 4xx/5xx. Codes: `unauthorized`, `invalid`,
-  `invalid_body`, `not_found`, `search_index_unavailable` (503 while the index builds), `downloads_unavailable` (503),
-  `upstream` (502), `budget` (503: the process destination budget had no room, D150), `timeout`, `store`, `internal`.
-- Feature detection: `GET /health` → `{"status","version","db","features":[…]}`. A client
-  hides what the server does not list. Since this stage: `saved_search_poll` (D77) and
-  `browse_checked_dht` (D76), next to `filters`, `facet_set`, `media_releases`,
-  `liveness_history`, `stats`, `graphs`, `adult_filter`, `origin`, `crawl_sources`, `crawl_map`
-  (D102, D103), and `dht` (the server's own DHT crawler on: never listed since D156, which
-  removed that crawler; `dht` in the stats answers is then always null).
-- `status` is `"ok"`, or `"degraded"` when a background loop (crawler, seed checker, router
-  health probe, …) exited or panicked while the server runs (D147). Which one is only in the
-  server log: `/health` needs no token. `db` stays the database check.
-- Unknown query parameters are ignored; unknown JSON fields are ignored; every newer field has
-  a default, so an older server's answers still parse.
+- **Base URL**: your server's address, for example `https://<host>`. JSON in and out.
+- **Auth**: `Authorization: Bearer <MAGNETAR_API_TOKEN>` on everything except `GET /health`. Posters
+  need it too, so an image loader must send the header. The web UI signs in with a cookie instead
+  (see "Web sessions").
+- **Query strings**: lists are comma-separated or repeated. Booleans are `1`/`0`, `true`/`false`,
+  `yes`/`no` or `on`/`off`. An unknown parameter is ignored. A bad value for a known one gives 400.
+- **JSON bodies**: at most 8 MiB. Unknown fields are ignored.
+- **Older servers**: newer fields have a default, so an older server's answer still parses.
+- **Time limit**: the server cuts a request after 60 s with a plain 408, not the JSON error below. A
+  read of the database ends after 15 s with a 500, and stops when its client leaves (D200).
+- **Expensive reads are bounded** (D201): searches and facet counts wait their turn when many run at
+  once, and a cached chart or graph is computed once for all who ask. Nobody gets a 503 for it.
 
-## What each screen needs
+Try it:
+
+```sh
+curl http://127.0.0.1:8787/health
+curl -H "Authorization: Bearer $MAGNETAR_API_TOKEN" 'http://127.0.0.1:8787/api/v1/search?q=ubuntu&limit=5'
+```
+
+### Errors
+
+`{"error": "<code>", "message": "..."}`, with one of these codes:
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `invalid` | A bad parameter or value |
+| 400, 413, 415, 422 | `invalid_body` | The body is not JSON, is too large, or has the wrong shape |
+| 401 | `unauthorized` | Token missing or wrong |
+| 403 | `forbidden` | Web session only: CSRF token missing or wrong, or a request from another site |
+| 404 | `not_found` | |
+| 413 | `too_many_events` | More than 500 events in one batch |
+| 429 | `rate_limited` | Wait for the number of seconds in `Retry-After` |
+| 500 | `store`, `internal` | Database, search index or internal error. The details are only in the server log |
+| 502 | `upstream`, `refused` | A relay, tracker or other service failed, or refused |
+| 503 | `search_index_unavailable` | Facets and breakdowns only: no complete search index yet |
+| 503 | `downloads_unavailable` | The server runs without the download engine |
+| 503 | `budget` | The server may not contact more addresses for now (`MAGNETAR_NET_DESTS`, D150) |
+| 504 | `timeout` | A relay, tracker or other service did not answer in time, or a seed check had no room |
+
+The worker routes have more codes, see "Crawl workers".
+
+### Feature detection
+
+`GET /health` answers `{"status", "version", "db", "features": [...]}`. A client should hide what the
+server does not list. `status` is `ok`, or `degraded` when a background loop of the server died (D147;
+the log says which one). `db` says whether the database answers.
+
+- **Always listed by this version**: `filters`, `facet_set`, `media_releases`, `liveness_history`, `stats`,
+  `graphs`, `adult_filter`, `origin`, `saved_search_poll`, `browse_checked_dht`, `crawl_sources`,
+  `crawl_map`, `probe_filters`, `probe_kinds`, `probe_corrections`, `probe_file_kinds`.
+- **Listed only when on**: `workers` (worker tokens are set).
+- **Not listed any more**: `dht`. The server has no DHT crawler of its own since D156: the workers
+  crawl. `dht` in the stats answers is always null.
+
+## Endpoints
+
+### Search and torrents
 
 | Need | Endpoint | Notes |
 |---|---|---|
-| Search / browse | `GET /api/v1/search?q=…` or `POST /api/v1/search` (`SearchQuery`) | `SearchPage {hits, total, source, total_is_lower_bound}`. Query string: `q, cat, min_size, max_size, since, until, min_seeders, hide_dead, min_trust, sort (relevance/date/size/seeders/rating), desc, limit (≤ 200), offset (≤ 10 000, else 400 `invalid`, D110), lang, sub, res, source, codec, hdr, audio, genre, kind, min_rating, min_year, max_year, origin (nostr,dht), adult=1`. `min_trust` omitted = the server's threshold. |
-| Adult switch (off by default) | `adult=1` / `"include_adult": true` on every search, facet, breakdown, releases and saved-search poll | Adult torrents are hidden, never deleted (D52, D70). Selecting category `porn` also shows them. |
-| Empty-query browse | same | D76: no text and no source filter → DHT-only torrents only once a seed check found peers. Text searches, `origin=dht` and any `probe_*` filter (D122) list every DHT result. |
-| Result row | `TorrentSummary` | `title, category, total_size, file_count, created_at, seeders, leechers, dead, best_peers` (max of tracker seeders and DHT peer estimate; show this when `seeders` is null), `trust, publisher_count, origin (nostr/dht/both), media_title, media_year, media_kind, media_id, media_rating, attrs` (resolution, languages, …), `matched_file`. |
-| Filter sheet counts | `POST /api/v1/facets` (`{query, fields, size, sizes}`) or `GET /api/v1/facets?field=…` | Disjunctive counts (docs/FILTERS.md); 503 while the index builds. `sizes` (D137) overrides `size` per field. |
-| File-kind names | `GET /api/v1/probe/file-kinds` | D137: groups and labels with names and extensions, static per server version (below). |
-| Detail | `GET /api/v1/torrents/{infohash}` | `TorrentDetail`: summary, `magnet` (ready to hand to a torrent app), files, description, events, comments, trackers, `trust` (score + factors), `media` (`MediaInfo` incl. `poster`), `dht` (`DhtInfo` for DHT rows), `probe` (`ProbeInfo`, header-probe results, absent when never probed; see below). 404 unknown. |
-| Seed check now | `POST /api/v1/torrents/{infohash}/liveness` | `Liveness {seeders, leechers, dht_peers_est, source, checked_at, expires_at, …}`. Works for DHT-only torrents since D77 (was 404). Rate-limited since D113: a repeat within a minute returns the stored result, more than 20 a minute server-wide → `429` with `Retry-After`. |
-| Seed history chart | `GET /api/v1/torrents/{infohash}/liveness-history?days=N` | ≤ 90 days, oldest first. |
-| Title page | `GET /api/v1/media/{id}/releases` (+ search query string) or `POST` (`SearchQuery`) | `MediaReleases {media, total, truncated, groups}`; `GET /api/v1/media/{id}/torrents` = flat `SearchPage`. |
-| Posters | `GET /api/v1/media/{id}/poster` | Image bytes, `ETag` + `If-None-Match` → 304, `Cache-Control: private, max-age=604800`; 404 when there is no poster or TMDB is not configured. URL: `MediaInfo.poster` (server-relative), or built from a hit's `media_id`. No backdrops or stills. |
-| Stats tab | `GET\|POST /api/v1/stats/breakdown`, `GET /api/v1/stats/timeseries`, `GET /api/v1/stats/health`, `GET /api/v1/stats`, `GET /api/v1/stats/sources`, `GET /api/v1/stats/map` | docs/STATS.md. Breakdowns count the whole catalogue (D76 does not apply). |
-| Graphs | `GET /api/v1/graphs/wot`, `/relays`, `/media/{id}`, `/swarm/{infohash}` | `Graph {kind, nodes, edges, truncated, note}`. |
-| Trust settings | `GET` / `PUT /api/v1/settings/trust` (`{"root": npub-or-hex or null, "threshold": 0–100}`) | |
-| Block / trust a publisher | `PUT /api/v1/overrides/{pubkey}` (`{"action": "block"\|"trust"\|null}`) | 204. There is no list endpoint: a client that shows "blocked publishers" keeps its own list. |
-| Publisher trust | `GET /api/v1/trust/{pubkey}` | `TrustScore`. |
-| Relays | `GET` / `PUT /api/v1/relays` (`{"url","enabled"}`) | The server's crawl relays. |
-| Saved searches | `GET /api/v1/saved-searches`, `POST` (create, `id` 0), `GET\|PUT\|DELETE /api/v1/saved-searches/{id}` | Stored on the server (`SavedSearch {id, name, query, notify, last_checked, last_seen_created_at}`). `POST {"name","query","notify"}` is enough (every field defaults). `PUT` takes name, query and notify and keeps the server notifier's watermarks (a changed query resets them). An edit made while the server notifier runs is kept: the notifier writes only its watermark columns. |
-| Notifications | `GET /api/v1/saved-searches/poll?since=<watermark>[&adult=1][&all=1][&id=1,2]` | See below. |
-| Server downloads | `GET\|POST /api/v1/downloads`, `POST /api/v1/downloads/{id}/{pause\|resume}`, `DELETE /api/v1/downloads/{id}` | Only when the server runs with downloads; 503 `downloads_unavailable` otherwise. |
+| Search or browse | `GET` or `POST /api/v1/search` | Answers `SearchPage {hits, total, source, total_is_lower_bound, partial}`. Parameters: [below](#search-parameters) |
+| Filter counts | `GET /api/v1/facets?field=...&size=20` plus search parameters, or `POST /api/v1/facets` with `{query, fields, size, sizes}` | How many results each filter value has (docs/FILTERS.md). `field` is required on `GET`. `size` is at most 200, or 512 for `probe_file_kind`. `sizes` sets it per field. 503 while no complete search index answers |
+| File-kind names | `GET /api/v1/probe/file-kinds` | The same for the life of a server version. See "Header probes" |
+| One torrent | `GET /api/v1/torrents/{infohash}` | `TorrentDetail`: summary, `magnet`, files, description, events, comments, trackers, `trust`, `media` for a matched title, `dht` for a torrent found in the DHT, `probe` when it was probed. `comments` holds the newest 500, oldest first; `comments_total` is the number of all (absent from older servers, D216). 404 when unknown |
+| Check seeds now | `POST /api/v1/torrents/{infohash}/liveness` | `Liveness {seeders, leechers, dht_peers_est, source, checked_at, expires_at, ...}`. Takes up to 30 s. A check without an answer returns the stored result. Within a minute of the last check you get the stored result. More than 20 checks a minute on the whole server, or 2 at once, gives 429 |
+| Seed history | `GET /api/v1/torrents/{infohash}/liveness-history?days=90` | Oldest first, at most one point a day. 90 days is the default and the maximum |
+| Correct a probe result | `POST /api/v1/torrents/{infohash}/probe/corrections`, `DELETE .../corrections/{id}` | See "Track corrections" |
+
+A search hit (`TorrentSummary`) holds, among others, `title`, `category`, `total_size`, `file_count`,
+`created_at`, `seeders`, `leechers`, `dead`, `best_peers`, `trust`, `publisher_count`, `origin`
+(`nostr`, `dht`, `both`), `media_id`, `media_title`, `media_year`, `media_kind`, `media_rating`,
+`attrs` (resolution, languages and so on) and `matched_file`. `best_peers` is the larger of the
+tracker's seeders and the DHT estimate: show it when `seeders` is null.
+
+`liveness.source` says who gave the counts: `udp` or `http` (a tracker), `dht` (an estimate) or
+`dht_values` (peers counted one by one), and `none` when nobody has answered yet. `discovery` is no
+check: the count is the peers known when a worker fetched the metadata (D179). Say so instead of
+showing it as a check.
+
+`partial: true` means that the search index does not hold every torrent yet: it is being built, newest
+torrents first, and no older index can answer. More results may come: tell the user (D217). `total` is then a lower bound
+(`total_is_lower_bound`); in all other cases it is exact.
+
+### Search parameters
+
+| Query string | JSON (`SearchQuery`) | Notes |
+|---|---|---|
+| `q` | `text` | Empty = browse |
+| `cat` | `categories` | |
+| `min_size`, `max_size` | same | Bytes |
+| `since`, `until` | same | Unix time |
+| `min_seeders`, `hide_dead` | same | `hide_dead` leaves out torrents whose last answer was zero peers, however old that answer is |
+| `min_trust` | same | Left out = the server's threshold |
+| `adult` | `include_adult` | Off by default. Category `porn` shows adult torrents too. They are hidden, never deleted |
+| `sort` | same | `relevance` (default), `date`, `size`, `seeders`, `rating`. Without text, `relevance` means `date` |
+| `desc` | `descending` | **The default differs: on in a query string, off in JSON.** `relevance` is always best first |
+| `limit`, `offset` | same | `limit`: 50 by default, 200 at most (higher values count as 200). `offset` above 10,000 gives 400 |
+| `lang`, `sub`, `res`, `source`, `codec`, `hdr`, `audio` | `languages`, `subtitles`, `resolutions`, `sources`, `video_codecs`, `hdr`, `audio` | Read from the torrent's name (docs/FILTERS.md) |
+| `genre`, `kind` | `genres`, `media_kinds` | Of the matched title |
+| `min_rating`, `min_year`, `max_year` | same | Of the matched title |
+| `origin` | `origins` | `nostr`, `dht` |
+| `probe_*` | `probe_*` | See "Header probes" |
+
+A list holds at most 400 distinct values, else 400 `invalid`.
+
+**Browsing hides DHT torrents without peers** (D76): with no text and no `origin` or `probe_*` filter, a
+torrent known only from the DHT is listed when the last count found peers. A freshly fetched one counts:
+peers have just served its metadata (D179).
+
+### Titles
+
+| Need | Endpoint | Notes |
+|---|---|---|
+| Releases of a title | `GET /api/v1/media/{id}/releases` plus search parameters, or `POST` with a `SearchQuery` | `MediaReleases {media, total, truncated, groups}`. 404 for an unknown title |
+| The same, not grouped | `GET /api/v1/media/{id}/torrents` plus search parameters | `SearchPage` |
+| Poster | `GET /api/v1/media/{id}/poster` | Image bytes, cacheable for 7 days, with `ETag` and 304. 404 when there is none or TMDB is off. There are no backdrops or stills |
+
+### Stats and graphs (docs/STATS.md)
+
+| Endpoint | Notes |
+|---|---|
+| `GET /api/v1/stats` | Totals, and the state of the crawler, search index, seed checks and workers |
+| `GET /api/v1/stats/breakdown?field=...&top=...` plus search parameters, or `POST` with a `BreakdownRequest` | Top values per field, over the whole index. `file_group` narrows the `file_kind` field. 503 while no complete search index answers |
+| `GET /api/v1/stats/timeseries?metric=a,b&bucket=day&since=...` | `bucket`: `hour` or `day` (default) |
+| `GET /api/v1/stats/health` | Seed-check and search-index backlogs, relay health, Nostr crawler state |
+| `GET /api/v1/stats/sources`, `GET /api/v1/stats/map` | See "Crawl map" |
+| `GET /api/v1/graphs/wot`, `/relays`, `/media/{id}`, `/swarm/{infohash}` | `Graph {kind, nodes, edges, truncated, note}` |
+
+### Trust, relays, saved searches
+
+| Endpoint | Notes |
+|---|---|
+| `GET` or `PUT /api/v1/settings/trust` | `{"root": "<npub or hex>" or null, "threshold": 0 to 100}`. A root set with `MAGNETAR_ROOT_NPUB` comes back at the next server start |
+| `GET /api/v1/trust/{pubkey}` | `TrustScore` of a publisher |
+| `PUT /api/v1/overrides/{pubkey}` | `{"action": "block"}`, `"trust"`, or `null` to clear. Answers 204. No endpoint lists the overrides |
+| `GET` or `PUT /api/v1/relays` | The relays the server crawls. `PUT {"url", "enabled"}` answers the full list |
+| `GET` or `POST /api/v1/saved-searches` | Create with `{"name", "query", "notify"}`. The name must not be empty |
+| `GET`, `PUT` or `DELETE /api/v1/saved-searches/{id}` | `PUT` changes name, query and notify. A changed query restarts the server's own alerts for it. `DELETE` answers 204 |
+| `GET /api/v1/saved-searches/poll` | See "Saved-search notifications" |
+
+### Server downloads
+
+Only with `MAGNETAR_DOWNLOADS` on, else 503.
+
+| Endpoint | Notes |
+|---|---|
+| `GET /api/v1/downloads` | List of `DownloadInfo` |
+| `POST /api/v1/downloads` | `{"magnet": "magnet:?..."}`. Answers a `DownloadInfo` |
+| `POST /api/v1/downloads/{id}/pause`, `/resume` | 204 |
+| `DELETE /api/v1/downloads/{id}` | 204. Files are kept unless you add `?delete_files=true` |
+
+### Nostr events and relay
+
+These two need the API token. A web session cookie does not open them.
+
+| Endpoint | Notes |
+|---|---|
+| `POST /api/v1/events/batch` | Add signed Nostr events: `{"events": [...]}`, at most 500. Answers `{"results": [{"id", "accepted", "duplicate", "message"}]}`, in the order of the events |
+| `GET /relay` | WebSocket: a Nostr relay (NIP-01) with NIP-77 sync over the server's events. Clients that cannot set headers may use `/relay?token=<API token>`. Limits: 16 MiB per message, 32 subscriptions, 10 filters per request |
+
+What the answers mean, on both:
+
+- An event the server has already is `duplicate: already have this event` and counts as accepted. Its id
+  decides, before any signature is checked, so a changed copy under the same id gets the same answer and
+  changes nothing.
+- `invalid: event cannot be stored`: the database refuses a value of this event, and would refuse it
+  again. The other events of the batch are not affected.
+- `error: ...`: the database failed. Every event of that part of the batch gets it, and nothing of the
+  part was stored: send them again.
 
 ## Saved-search notifications (D77)
 
@@ -61,24 +188,25 @@ enums in `snake_case`). Checked for the app rebuild in 2026-10 (D77).
               "hits": [TorrentSummary, …], "truncated": false}]}
 ```
 
+- The poll waits for the search index: while it does not cover every torrent yet, the answer has no
+  hits and the same `watermark`, so nothing is skipped.
 - Stateless on the server: nothing is written. The client stores `watermark` and sends it back
   as `since`. So two phones, a phone and the server's own ntfy notifier (D25) never take each
   other's new hits.
 - First poll (no `since`): no hits, `watermark` = the server's clock.
-- "New" = `created_at > since` (the publication time, as the ntfy notifier and the old phone
-  poller): hits newest first, at most 200 per search (`truncated` when there were more); the
-  next watermark is the newest `created_at` returned, or `since` when nothing matched. An event
+- "New" = `created_at > since` (the publication time, as in the ntfy notifier): hits newest
+  first, at most 200 per search; `truncated` when there were more, or may have been. The next
+  watermark is the newest `created_at` returned, or `since` when nothing matched. An event
   that reaches the server late with an older `created_at` than the watermark is not reported
   (Nostr events are accepted up to 15 min in the future, so a watermark cannot run ahead by
   more than that). The same holds for a DHT torrent stored long after it was first sighted
-  (its `created_at` is the first sighting), and for a saved search with no text, where D76
-  lists a DHT-only torrent only after a seed check: such a torrent can predate the watermark by
-  the time it becomes visible. A per-arrival watermark would need an arrival time in the
+  (its `created_at` is the first sighting). A torrent also shows up to a minute after it was
+  stored (`MAGNETAR_SEARCH_COMMIT_SECS`): one stored in the last minute before a client's first
+  poll is not reported to it. A per-arrival watermark would need an arrival time in the
   search index; not done.
 - `adult=1` adds the client's adult switch to every query; otherwise each saved query's own
   `include_adult` applies.
-- A periodic poll from Android WorkManager (e.g. 15 min) is enough; each poll is one search per
-  saved search.
+- Each poll runs one search per saved search. The Android app polls once an hour.
 
 ## Crawl map (D101–D105)
 
@@ -92,10 +220,33 @@ top 50 networks, `available`/`reason` when the geo database is off or missing, a
 ## Crawl workers
 
 `/api/v1/worker/*` is for `magnetar-server worker` only (worker tokens, docs/WORKERS.md): the
-app's API token gets 401 there. `GET /api/v1/stats` gains `workers` (one `WorkerStats` per
-configured worker: connected, version, leases held, seed results and metadata per minute, DHT
-state; empty without workers), and `/health` lists the feature `workers` when tokens are
-configured. Clients may ignore both.
+API token gets 401 there. All are `POST`: `hello`, `heartbeat`, `liveness/lease`,
+`liveness/results`, `liveness/release`, `dht/triage`, `dht/results`, `probe/lease` and
+`probe/release`, with the header `X-Magnetar-Worker-Api: 1`. Their own error codes are
+`workers_disabled` (403), `worker_api_mismatch` (409) and `busy` (503 with `Retry-After`: all
+slots for this worker are taken, or a row it needs stayed locked for 5 s; the same request may be
+sent again). The two uploads (`liveness/results`, `dht/results`) have 60 s to send their body,
+else 408, and are then written to their end, whoever still waits (D199).
+
+`GET /api/v1/stats` has `workers`: one `WorkerStats` per configured worker, empty without workers.
+It holds connected, version, leases held (counted at most every 30 s), seed results and metadata
+per minute, the DHT state, and `net`, what the worker costs its line (D158, D161; absent from
+older workers):
+
+- `net.ledger`: addresses contacted in the last 300 s (`dests_300s`), new flows per second, router
+  entries (estimated), and totals per kind of sender.
+- `net.line`: the limits of the line, what counts against them, and how many units of work got their
+  room (`admitted`) or not (`refused`), by kind.
+- `net.conntrack`, `net.conntrack_max`, `net.conntrack_ceiling`, `net.dns_loss`: what the worker's own
+  machine sees.
+- `net.paused` (`conntrack`, `dns_loss`, `restart` or `dns_baseline`), `net.pauses`, `net.paused_secs`.
+- `dht.collect`: how peers were found (`method` `source` or `lookup`), `dht.source`: questions to the
+  nodes that named a hash, `dht.connects` and `dht.probe.connects`: TCP attempts and how they ended.
+
+Fields of the worker protocol, all optional (worker API stays 1): `dht` in the lease request and in
+`liveness/results` (false = this worker does not ask the DHT, D177; default true), `retry` in a triage
+(sent before without an answer, D157), and the failure code `not_tried` (no packet was sent, so it is
+no attempt, D159).
 
 Worker wire additions for header probes (D117, docs/PROBES.md), all optional (worker API stays
 1): `DhtResult.probe` (`ProbeReport {v, status, bytes_in, uploaded, peers, files: [ProbeFile]}`,
@@ -105,7 +256,8 @@ Probe backfill (D118, docs/PROBES.md §10), all optional too: the routes `probe/
 `probe/release`, `DhtAck.backfill_stored` (new DHT rows from backfill dicts, not in `stored`),
 `WorkerDhtState.discover` and `.backfill` (`WorkerBackfillState`),
 `WorkerStats.backfill_*_total`, and `StatsResponse.probe_backfill` (`ProbeBackfillStats`: the
-server's queue, absent without workers).
+server's queue, absent without workers). The queue holds the best 200,000 torrents or so, not the
+catalogue: `waiting` and `remaining` count what is in it, so do not make a percentage of them (D181).
 
 ## Header probes (D117)
 
@@ -135,8 +287,9 @@ never send it; the Android app shows it as the detail's "Detected" card since D1
 ```
 
 - `index` points into `files` of the same response (the Nostr event's list when there is one,
-  else the DHT row's); `path` is that entry's path. A probed file the shown list does not hold
-  (matched by path, with or without the root folder, and size) is left out.
+  else the one of the metadata fetched from the DHT); `path` is that entry's path. A probed file
+  the shown list does not hold (matched by path, with or without the root folder, and size) is
+  left out, and so is one beyond the 5,000 files the server stores.
 - `label` is a sniff label id (`video.mkv`, `game.ps5.pkg`, `exe.pe`, …), `confidence` 80–100.
 - `verified`: the bytes the detection read were SHA-1 checked against the torrent's piece
   hashes; `false` means 16 KiB blocks from one peer, not checked (docs/PROBES.md §3).
@@ -179,8 +332,7 @@ kinds". A server without `probe_kinds` ignores the fields and answers unfiltered
 only to a server that lists it.
 
 File kinds (D137–D139, `features` lists `probe_file_kinds`): `SearchQuery.probe_file_kinds`
-(query string `probe_file_kind`, comma list or repeated; at most 400 distinct values, else 400
-`invalid`), the facet `probe_file_kind` (groups and labels of every probed file in one facet),
+(query string `probe_file_kind`, comma list or repeated), the facet `probe_file_kind` (groups and labels of every probed file in one facet),
 `FacetsRequest.sizes` (per-field size, `{"probe_file_kind": 400}`, capped at 512 for that
 field and 200 for the others; `GET /api/v1/facets?field=probe_file_kind&size=400` uses the
 same cap), the Stats breakdowns `file_group` / `file_kind` with `BreakdownRequest.file_group`
@@ -203,8 +355,9 @@ for the life of a server version: cache it keyed by `/health` `version`.
 ]}
 ```
 
-(Shortened: every group and label is listed.) A group value (`video`) matches any of its labels, a label value only itself (`exe.pe` is not
-`exe.pe.dotnet`); every probed file counts, verified or not (docs/FILTERS.md "File kind"). A
+(Shortened: every group and label is listed.) A group value (`video`) matches any of its labels, a
+label value only itself (`exe.pe` is not `exe.pe.dotnet`); every probed file counts, verified or
+not (docs/FILTERS.md "File kind"). A
 server without `probe_file_kinds` ignores the field and answers unfiltered: send it, the facet,
 `sizes`, `file_group` and the catalogue call only to a server that lists it.
 
@@ -212,9 +365,9 @@ server without `probe_file_kinds` ignores the field and answers unfiltered: send
 
 `features` lists `probe_corrections`. The user corrects, per audio and subtitle track, what VLC
 shows: the language, the kinds, the name, a track that does not exist, and a track the probe
-missed. Corrections are stored apart from the detection, survive every re-probe, and apply
-everywhere: the detail's `probe`, the stored tags, both search paths and the facet counts
-(docs/PROBES.md §12, docs/FILTERS.md). Not correctable: codec, resolution, HDR.
+missed. Corrections are stored apart from the detection, survive every re-probe and even the
+torrent (they apply again when it comes back), and apply everywhere: the detail's `probe`, the
+stored tags, search and the facet counts (docs/PROBES.md §12, docs/FILTERS.md). Not correctable: codec, resolution, HDR.
 
 | Route | Body | Answer |
 |---|---|---|
@@ -298,7 +451,7 @@ What the detail adds (every field defaulted, absent ones left out):
 }
 ```
 
-- `dht_index` (always sent): the file's index in the DHT row's list, what `file` names.
+- `dht_index` (always sent): the file's index in the list of the fetched metadata, what `file` names.
 - Track values are **effective**: the detection with the correction's fields replaced. `pos`
   (always set on a detected track) is its 0-based position; the app shows "Track {pos+1}" as
   VLC numbers them. An added track has no `pos` and an empty `codec`.
@@ -335,11 +488,11 @@ included; definitions in docs/PROBES.md §12):
 
 With `MAGNETAR_WEB_UI` on (the default), the web UI (docs/WEB.md) signs in once with the API
 token and then uses an HttpOnly session cookie instead of the bearer token. The bearer API is
-unchanged: the app and the workers keep sending `Authorization: Bearer`.
+unchanged: the app and the workers send `Authorization: Bearer`.
 
 | Route | Auth | Answer |
 |---|---|---|
-| `POST /api/v1/web/login` `{"token": "…"}` | none | 200 `{"csrf", "expires_at", "created_at", "ntfy"}` + `Set-Cookie`; 401 `unauthorized` ("token rejected"); 415 when not `application/json`; 413 over 1 KiB; 403 `forbidden` when `Sec-Fetch-Site` is present and not `same-origin`/`none`; 429 `rate_limited` + `Retry-After` after 5 failed sign-ins in a rolling minute (server-wide, the right token included) |
+| `POST /api/v1/web/login` `{"token": "…"}` | none | 200 `{"csrf", "expires_at", "created_at", "ntfy"}` + `Set-Cookie`; 401 `unauthorized` ("token rejected"); 400 `invalid_body` for bad JSON; 415 when not `application/json`; 413 over 1 KiB; 403 `forbidden` when `Sec-Fetch-Site` is present and not `same-origin`/`none`; 429 `rate_limited` + `Retry-After` for a wrong token after 5 failed sign-ins in a rolling minute, server-wide. The right token always signs in (D203) |
 | `GET /api/v1/web/session` | cookie | 200 `{"csrf", "expires_at", "created_at", "ntfy"}` or 401 |
 | `POST /api/v1/web/logout[?all=1]` | cookie + CSRF | 204 + a clearing `Set-Cookie` (`Max-Age=0`); `all=1` ends every web session |
 
@@ -371,10 +524,9 @@ Every API and `/health` answer carries `X-Content-Type-Options: nosniff`,
 (CSP with Trusted Types and the one `magnetar` policy, `X-Frame-Options: DENY`, COOP/CORP, `Permissions-Policy`,
 `X-Robots-Tag: noindex`). Bodies and status codes are unchanged.
 
-## Not in the API (phone-local by design)
+## Not in the API
 
-- Pinned / hidden torrents: client state.
-- The phone's own Nostr crawl, sync and SQLite cache (ffi only): a thin client has no offline
-  search; it can cache pages itself.
-- Downloads on the phone: a thin client hands `TorrentDetail.magnet` to a torrent app (or uses
-  the server downloads above).
+- **A list of blocked or trusted publishers.** A client that wants to show one keeps its own.
+- **Pinned or hidden torrents.** That is up to the client.
+- **Downloads to the phone or browser.** A client hands `TorrentDetail.magnet` to a torrent app, or uses
+  the server downloads above.

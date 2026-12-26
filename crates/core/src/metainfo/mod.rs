@@ -8,6 +8,8 @@ pub mod fetch;
 pub mod info;
 pub mod wire;
 
+#[cfg(feature = "probe")]
+pub(crate) use fetch::{ConnPlace, WriteHalf};
 pub use fetch::{
     FetchConfig, FetchFailure, FetchStats, Fetched, Fetcher, Handoff, Identity, Outcome,
     PEX_HANDOFF_MSGS, PeerConn, PeerError, PeerState, PexBatch, RawError, outcome_from_raw,

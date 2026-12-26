@@ -20,6 +20,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::netledger::{self, Class};
 
 /// IPv4 ranges never contacted (network, prefix length): "this network", RFC 1918, CGNAT and
 /// Tailscale (100.64/10), loopback, link-local, IETF protocol assignments (192.0.0/24), the three
@@ -481,6 +482,10 @@ impl reqwest::dns::Resolve for PolicyResolver {
                 .resolve(&host, &host, 0, this.timeout)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            // Only the tracker client uses this resolver. The first address is dialled first.
+            if let Some(a) = addrs.first() {
+                netledger::global().tcp_unseen(Class::Tracker, a.ip());
+            }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }

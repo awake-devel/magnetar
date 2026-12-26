@@ -1,20 +1,23 @@
-//! Tantivy search index (D43) against Postgres: semantics parity with the SQL search, text
-//! matching, near-real-time updates, rebuild/resume, facets, counters, latency.
-//! Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED), except the in-memory latency test.
+//! Tantivy search index (D43): filters, sorts and grouping, text matching, near-real-time updates,
+//! rebuild/resume, facets, counters, latency. Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED),
+//! except the in-memory latency test.
 
 use crate::common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::fixtures::{checked, dht_torrent, dict, listing};
 use common::*;
 use magnetar_core::model::*;
 use magnetar_core::query::{SearchPage, SearchQuery, Sort};
 use magnetar_core::store::Store;
 use magnetar_server::PgStore;
+use magnetar_server::db::feed::Feed;
+use magnetar_server::db::torrents::{Dict, Supply, insert_dicts};
 use magnetar_server::search_index::schema::IndexDoc;
-use magnetar_server::search_index::{self, SearchIndex, index_query, load};
+use magnetar_server::search_index::source::Source;
+use magnetar_server::search_index::{self, SearchIndex, index_query};
 
 fn q(text: &str) -> SearchQuery {
     SearchQuery {
@@ -29,88 +32,62 @@ fn titles(page: &SearchPage) -> Vec<String> {
     page.hits.iter().map(|h| h.title.clone()).collect()
 }
 
-fn live(infohash: u64, seeders: Option<u32>, dht: Option<u32>, expires_at: i64) -> Liveness {
-    Liveness {
-        infohash: ih(infohash),
-        seeders,
-        leechers: seeders.map(|_| 1),
-        completed: None,
-        dht_peers_est: dht,
-        source: LivenessSource::Udp,
-        trackers_ok: 1,
-        trackers_failed: 0,
-        checked_at: NOW - 10,
-        expires_at,
-    }
-}
-
 fn temp_index_dir() -> PathBuf {
     std::env::temp_dir().join(format!("magnetar-ix-{:016x}", rand::random::<u64>()))
 }
 
-/// A built index attached to the test store, removed on drop.
-struct Ix {
-    idx: Arc<SearchIndex>,
-    dir: PathBuf,
+/// A listing with its event; returns the torrent's id.
+async fn put(s: &PgStore, t: T) -> i64 {
+    listing(&s.pools().crawl, t).await.torrent_id
 }
 
-impl Drop for Ix {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-async fn index_for(store: &PgStore) -> Ix {
-    let dir = temp_index_dir();
-    let id = load::database_id(store.pool()).await.unwrap();
-    assert!(!id.is_empty(), "the migration names the database");
-    let idx = SearchIndex::open_async(dir.clone(), id).await.unwrap();
-    assert!(!idx.is_ready());
-    search_index::build(store.pool(), &idx).await.unwrap();
-    assert!(idx.is_ready());
-    store.attach_search_index(idx.clone());
-    Ix { idx, dir }
-}
-
-/// Apply every queued change.
-async fn sync(store: &PgStore, ix: &Ix) {
-    while search_index::apply_changes(store.pool(), &ix.idx)
-        .await
-        .unwrap()
-        > 0
-    {}
-}
-
-/// Same database, no index: the Postgres search.
-fn pg_only(store: &PgStore) -> PgStore {
-    PgStore::from_pool(store.pool().clone())
-}
-
-/// (infohash, title, trust, publisher_count, dead, seeders) of one hit.
-type HitShape = (String, String, u8, u32, Option<bool>, Option<u32>);
-
-/// What both searches must agree on (rank and matched_file differ by design).
-fn shape(p: &SearchPage) -> (u64, Vec<HitShape>) {
-    (
-        p.total,
-        p.hits
-            .iter()
-            .map(|h| {
-                (
-                    h.infohash.clone(),
-                    h.title.clone(),
-                    h.trust,
-                    h.publisher_count,
-                    h.dead,
-                    h.seeders,
-                )
-            })
-            .collect(),
+/// A listing with its publisher's trust, as ingest stores it.
+async fn put_trusted(s: &PgStore, t: T, trust: i16) -> i64 {
+    let l = listing(&s.pools().crawl, t).await;
+    sql(
+        s,
+        "UPDATE listings SET trust = $2 WHERE id = $1",
+        l.listing_id,
+        i64::from(trust),
     )
+    .await;
+    l.torrent_id
+}
+
+async fn sql(s: &PgStore, query: &'static str, a: i64, b: i64) {
+    let r = sqlx::query(query)
+        .bind(a)
+        .bind(b)
+        .execute(&s.pools().crawl)
+        .await
+        .unwrap();
+    assert_eq!(r.rows_affected(), 1, "{query}");
+}
+
+/// An answer of the DHT only: peers, no seed count.
+async fn dht_answered(s: &PgStore, torrent_id: i64, peers: i64) {
+    checked(&s.pools().crawl, torrent_id, 0).await;
+    sql(
+        s,
+        "UPDATE liveness SET source = 'dht', seeders = NULL, leechers = NULL,
+             dht_peers_est = $2::int, indexed_peers = $2::int
+         WHERE torrent_id = $1",
+        torrent_id,
+        peers,
+    )
+    .await;
+}
+
+/// The infohashes of a page in its order, as `ih` takes them.
+fn numbers(p: &SearchPage) -> Vec<u64> {
+    p.hits
+        .iter()
+        .map(|h| u64::from_str_radix(&h.infohash, 16).unwrap())
+        .collect()
 }
 
 #[tokio::test]
-async fn filters_sorts_and_grouping_match_postgres() {
+async fn filters_sorts_and_grouping() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
     put(
@@ -132,89 +109,131 @@ async fn filters_sorts_and_grouping_match_postgres() {
         torrent(3, 1, NOW - 100, 3, "audio unknown size").cat(Category::Audio),
     )
     .await;
-    put(
-        s,
-        torrent(4, 2, NOW - 50, 4, "pow bot")
-            .cat(Category::Anime)
-            .pow(21),
-    )
-    .await;
+    let pow = torrent(4, 2, NOW - 50, 4, "pow bot").cat(Category::Anime);
+    put_trusted(s, pow.pow(21), 20).await;
     // Same infohash three times: publisher 6 is earliest, 7 has PoW (highest trust).
     put(s, torrent(5, 5, NOW - 10, 7, "copy late")).await;
     put(s, torrent(6, 6, NOW - 60, 7, "copy early")).await;
-    put(s, torrent(7, 7, NOW - 5, 7, "copy pow").pow(24)).await;
+    put_trusted(s, torrent(7, 7, NOW - 5, 7, "copy pow").pow(24), 25).await;
     for (n, title) in [
         (11, "dead fresh"),
         (12, "dead stale"),
         (13, "alive"),
         (14, "dht only"),
     ] {
-        put(s, torrent(n, 3, NOW - n as i64, n, title).size(n * 10)).await;
+        let id = put(s, torrent(n, 3, NOW - n as i64, n, title).size(n * 10)).await;
+        match n {
+            11 | 12 => checked(&s.pools().crawl, id, 0).await,
+            13 => checked(&s.pools().crawl, id, 7).await,
+            _ => dht_answered(s, id, 3).await,
+        }
+        if n == 12 {
+            // An answer that is old at the `NOW` of the searches.
+            sql(
+                s,
+                "UPDATE liveness SET fresh_until = to_timestamp($2) WHERE torrent_id = $1",
+                id,
+                NOW - 1,
+            )
+            .await;
+        }
     }
-    s.put_liveness(&live(11, Some(0), None, NOW + 100))
-        .await
-        .unwrap();
-    s.put_liveness(&live(12, Some(0), None, NOW - 1))
-        .await
-        .unwrap();
-    s.put_liveness(&live(13, Some(7), None, NOW + 100))
-        .await
-        .unwrap();
-    s.put_liveness(&live(14, None, Some(3), NOW + 100))
-        .await
-        .unwrap();
-    let ix = index_for(s).await;
-    let pg = pg_only(s);
+    let ix = TestIndex::of(s).await;
     assert_eq!(ix.idx.num_docs(), 9);
 
-    let mut cases: Vec<SearchQuery> = Vec::new();
-    for sort in [Sort::Date, Sort::Size, Sort::Seeders] {
-        for desc in [true, false] {
+    // What the SQL search of the time answered, case by case: total and order.
+    let mut cases: Vec<(SearchQuery, u64, Vec<u64>)> = Vec::new();
+    let mut case = |f: SearchQuery, total: u64, want: &[u64]| cases.push((f, total, want.to_vec()));
+    for (sort, down, up) in [
+        (
+            Sort::Date,
+            [7, 11, 12, 13, 14, 4, 3, 2, 1],
+            [1, 2, 3, 4, 14, 13, 12, 11, 7],
+        ),
+        // Unknown sizes and counts come last in both directions, ties by date.
+        (
+            Sort::Size,
+            [2, 14, 13, 12, 11, 1, 7, 4, 3],
+            [1, 11, 12, 13, 14, 2, 7, 4, 3],
+        ),
+        (
+            Sort::Seeders,
+            [13, 14, 11, 12, 7, 4, 3, 2, 1],
+            [11, 12, 14, 13, 7, 4, 3, 2, 1],
+        ),
+    ] {
+        for (descending, want) in [(true, down), (false, up)] {
             let mut f = q("");
             f.sort = sort;
-            f.descending = desc;
-            cases.push(f);
+            f.descending = descending;
+            case(f, 9, &want);
         }
     }
     let mut f = q("");
     f.categories = vec![Category::Video, Category::Audio];
-    cases.push(f);
+    case(f, 3, &[3, 2, 1]);
     let mut f = q("");
     f.min_size = Some(500);
-    cases.push(f.clone());
+    case(f.clone(), 1, &[2]);
     f.min_size = None;
     f.max_size = Some(500);
-    cases.push(f);
-    // Date, size and category bounds apply to the canonical event in the index, to any event
-    // in Postgres (D43); this range does not split the copies of infohash 7.
+    case(f, 5, &[11, 12, 13, 14, 1]);
+    // Date, size and category bounds apply to the canonical event (D43).
     let mut f = q("");
     f.since = Some(NOW - 200);
     f.until = Some(NOW - 50);
     f.categories = vec![Category::Video, Category::Audio, Category::Anime];
-    cases.push(f);
+    case(f, 3, &[4, 3, 2]);
     let mut f = q("");
     f.hide_dead = true;
-    cases.push(f);
+    // By the last answer, however old: 12 is hidden, and its page calls it unknown.
+    case(f, 7, &[7, 13, 14, 4, 3, 2, 1]);
     let mut f = q("");
     f.min_seeders = Some(1);
-    cases.push(f);
+    case(f, 2, &[13, 14]);
     let mut f = q("");
     f.min_trust = None; // setting default 20: only the PoW events pass
-    cases.push(f.clone());
+    case(f.clone(), 2, &[7, 4]);
     f.min_trust = Some(21);
-    cases.push(f);
+    case(f, 1, &[7]);
     let mut f = q("");
     f.limit = 3;
     f.offset = 2;
-    cases.push(f);
+    case(f, 9, &[12, 13, 14]);
     let mut f = q("copy");
     f.sort = Sort::Date;
-    cases.push(f);
+    case(f, 1, &[7]);
 
-    for (i, c) in cases.iter().enumerate() {
-        let a = s.search(c, NOW).await.unwrap();
-        let b = pg.search(c, NOW).await.unwrap();
-        assert_eq!(shape(&a), shape(&b), "case {i}: {c:?}");
+    for (i, (c, total, want)) in cases.iter().enumerate() {
+        let p = s.search(c, NOW).await.unwrap();
+        assert_eq!((p.total, &numbers(&p)), (*total, want), "case {i}: {c:?}");
+        for (n, h) in want.iter().zip(&p.hits) {
+            // Only publishers with an event at the threshold are counted.
+            let copies = if c.min_trust == Some(0) { 3 } else { 1 };
+            let facts = match n {
+                1 => ("video small", 0, 1, None, None),
+                2 => ("video big", 0, 1, None, None),
+                3 => ("audio unknown size", 0, 1, None, None),
+                4 => ("pow bot", 20, 1, None, None),
+                7 => ("copy pow", 25, copies, None, None),
+                11 => ("dead fresh", 0, 1, Some(true), Some(0)),
+                12 => ("dead stale", 0, 1, None, Some(0)),
+                13 => ("alive", 0, 1, Some(false), Some(7)),
+                14 => ("dht only", 0, 1, Some(false), None),
+                n => panic!("{n}"),
+            };
+            assert_eq!(
+                (
+                    h.title.as_str(),
+                    h.trust,
+                    h.publisher_count,
+                    h.dead,
+                    h.seeders
+                ),
+                facts,
+                "case {i}"
+            );
+        }
     }
 
     let g = s.search(&q("copy"), NOW).await.unwrap();
@@ -230,21 +249,27 @@ async fn filters_sorts_and_grouping_match_postgres() {
     s.set_override(&hex64(1), Some(OverrideAction::Trust))
         .await
         .unwrap();
-    sync(s, &ix).await;
+    ix.sync().await;
     let mut f = q("");
     f.min_trust = Some(90);
-    for c in [q("copy"), q(""), f] {
+    let after_block = [11, 12, 13, 14, 4, 7, 3, 2, 1];
+    for (c, want) in [
+        (q("copy"), &[7][..]),
+        (q(""), &after_block[..]),
+        (f, &[3, 2, 1]),
+    ] {
+        let p = s.search(&c, NOW).await.unwrap();
         assert_eq!(
-            shape(&s.search(&c, NOW).await.unwrap()),
-            shape(&pg.search(&c, NOW).await.unwrap()),
+            (p.total, &numbers(&p)[..]),
+            (want.len() as u64, want),
             "{c:?}"
         );
     }
     let g = s.search(&q("copy"), NOW).await.unwrap();
     assert_eq!(titles(&g), vec!["copy early"]);
-    assert_eq!(g.hits[0].publisher_count, 2);
+    assert_eq!((g.hits[0].publisher_count, g.hits[0].trust), (2, 0));
     s.set_override(&hex64(7), None).await.unwrap();
-    sync(s, &ix).await;
+    ix.sync().await;
     assert_eq!(
         titles(&s.search(&q("copy"), NOW).await.unwrap()),
         vec!["copy pow"]
@@ -295,11 +320,12 @@ async fn text_matching() {
         ]),
     )
     .await;
-    let _ix = index_for(s).await;
+    let _ix = TestIndex::of(s).await;
 
     let page = s.search(&q("bunny 1080p"), NOW).await.unwrap();
     assert_eq!(titles(&page), vec!["Big.Buck.Bunny.2008.1080p.x264-GRP"]);
     assert_eq!((page.total, page.total_is_lower_bound), (1, false));
+    assert_eq!(page.source, "server");
     assert_eq!(page.hits[0].matched_file, None);
 
     let page = s.search(&q("big buck bun"), NOW).await.unwrap();
@@ -383,12 +409,24 @@ async fn text_matching() {
 async fn changes_reach_the_index_within_seconds() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    put(s, torrent(1, 1, NOW - 100, 1, "first release")).await;
-    let ix = index_for(s).await;
+    let first = put(s, torrent(1, 1, NOW - 100, 1, "first release")).await;
+    // Commits every second, so that the loop's tests are short.
+    let dir = temp_index_dir();
+    let options = search_index::Options {
+        commit_every: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let idx = SearchIndex::open_with(s.feed(), dir.clone(), options)
+        .await
+        .unwrap();
+    assert!(!idx.is_ready());
+    search_index::build(s.feed(), &idx).await.unwrap();
+    assert!(idx.is_ready());
+    s.attach_search_index(idx.clone());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let looper = tokio::spawn(search_index::index_loop(
-        s.pool().clone(),
-        ix.idx.clone(),
+        s.feed().clone(),
+        idx.clone(),
         stop_rx,
     ));
 
@@ -403,15 +441,13 @@ async fn changes_reach_the_index_within_seconds() {
         }
         eprintln!("{what}: indexed after {} ms", started.elapsed().as_millis());
     }
-    put(s, torrent(2, 1, NOW - 50, 2, "second release")).await;
+    let second = put(s, torrent(2, 1, NOW - 50, 2, "second release")).await;
     until("new torrent", async || {
         s.search(&q("second"), NOW).await.unwrap().total == 1
     })
     .await;
 
-    s.put_liveness(&live(2, Some(0), None, NOW + 100))
-        .await
-        .unwrap();
+    checked(&s.pools().crawl, second, 0).await;
     until("liveness", async || {
         s.search(&q("second"), NOW)
             .await
@@ -445,21 +481,20 @@ async fn changes_reach_the_index_within_seconds() {
     .await;
 
     let media_id: i64 = sqlx::query_scalar(
-        "INSERT INTO media (kind, imdb, title, year, genres, updated_at)
-         VALUES ('movie', 'tt0000001', 'First Film', 2001, '{Drama}', 0) RETURNING id",
+        "INSERT INTO media (kind, imdb, title, year, genres)
+         VALUES ('movie', 1, 'First Film', 2001, '{Drama}') RETURNING id",
     )
-    .fetch_one(s.pool())
+    .fetch_one(&s.pools().crawl)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO torrent_media (infohash, media_id, method, confidence, matcher_version, matched_at)
-         VALUES ($1, $2, 'manual', 1.0, 1, 0)",
+    sql(
+        s,
+        "INSERT INTO torrent_media (torrent_id, media_id, method, confidence, matcher_version)
+         VALUES ($1, $2, 'manual', 1.0, 1)",
+        first,
+        media_id,
     )
-    .bind(ih(1))
-    .bind(media_id)
-    .execute(s.pool())
-    .await
-    .unwrap();
+    .await;
     until("enrichment link", async || {
         s.search(&q("first"), NOW)
             .await
@@ -472,7 +507,7 @@ async fn changes_reach_the_index_within_seconds() {
     .await;
     sqlx::query("UPDATE media SET title = 'First Film (Remastered)' WHERE id = $1")
         .bind(media_id)
-        .execute(s.pool())
+        .execute(&s.pools().crawl)
         .await
         .unwrap();
     until("media title", async || {
@@ -514,6 +549,7 @@ async fn changes_reach_the_index_within_seconds() {
     assert!(st.last_commit.is_some() && st.bytes > 0);
     stop_tx.send(true).unwrap();
     looper.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -527,66 +563,58 @@ async fn rebuilds_when_stale_and_resumes_a_partial_build() {
         )
         .await;
     }
-    let id = load::database_id(s.pool()).await.unwrap();
+    let feed: &Feed = s.feed();
+    let id = feed.database_id().await.unwrap();
     let dir = temp_index_dir();
     {
-        let idx = SearchIndex::open_async(dir.clone(), id.clone())
-            .await
-            .unwrap();
-        search_index::build(s.pool(), &idx).await.unwrap();
+        let idx = open(&dir, &id);
+        search_index::build(feed, &idx).await.unwrap();
         assert_eq!(idx.num_docs(), 30);
     }
     // Reopened: ready at once.
-    let idx = SearchIndex::open_async(dir.clone(), id.clone())
-        .await
-        .unwrap();
+    let idx = open(&dir, &id);
     assert!(idx.is_ready());
     assert_eq!(idx.num_docs(), 30);
     drop(idx);
     // Another database: rebuilt from scratch.
-    let idx = SearchIndex::open_async(dir.clone(), "other".into())
-        .await
-        .unwrap();
+    let idx = open(&dir, "other");
     assert!(!idx.is_ready());
     assert_eq!(idx.num_docs(), 0);
     drop(idx);
     // Unreadable: rebuilt.
-    std::fs::write(dir.join("meta.json"), b"{ not json").unwrap();
-    let idx = SearchIndex::open_async(dir.clone(), id.clone())
-        .await
-        .unwrap();
+    std::fs::write(dir.join("index-1/meta.json"), b"{ not json").unwrap();
+    let idx = open(&dir, &id);
     assert!(!idx.is_ready());
     drop(idx);
 
     // A build interrupted after a committed chunk resumes after its cursor.
-    let idx = SearchIndex::open_async(dir.clone(), id.clone())
-        .await
-        .unwrap();
-    let cursor = idx.begin_build().unwrap();
+    let idx = open(&dir, &id);
+    let cursor = idx.begin_build(0).unwrap();
     assert_eq!(cursor, "");
-    let first = load::infohashes_after(s.pool(), "", 10).await.unwrap();
-    let docs = load::load_docs(s.pool(), &first).await.unwrap();
-    idx.add_build_chunk(docs, first.last().unwrap(), true)
-        .unwrap();
+    let first = feed.newest_after("", 10).await.unwrap();
+    let docs = feed.load(&first.ids).await.unwrap();
+    let place = first.cursor.unwrap();
+    idx.add_build_chunk(docs, &place, true).unwrap();
     // Uncommitted work is lost with the process.
-    let more = load::infohashes_after(s.pool(), first.last().unwrap(), 5)
-        .await
-        .unwrap();
-    let docs = load::load_docs(s.pool(), &more).await.unwrap();
-    idx.add_build_chunk(docs, more.last().unwrap(), false)
+    let more = feed.newest_after(&place, 5).await.unwrap();
+    let docs = feed.load(&more.ids).await.unwrap();
+    idx.add_build_chunk(docs, &more.cursor.unwrap(), false)
         .unwrap();
     drop(idx);
-    let idx = SearchIndex::open_async(dir.clone(), id.clone())
-        .await
-        .unwrap();
+    let idx = open(&dir, &id);
     assert!(!idx.is_ready());
     assert_eq!(idx.num_docs(), 10);
-    assert_eq!(idx.begin_build().unwrap(), *first.last().unwrap());
-    search_index::build(s.pool(), &idx).await.unwrap();
+    assert_eq!(idx.begin_build(0).unwrap(), place);
+    search_index::build(feed, &idx).await.unwrap();
     assert!(idx.is_ready());
     assert_eq!(idx.num_docs(), 30, "no document twice, none missing");
     drop(idx);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The index in `dir` of the database `id`.
+fn open(dir: &std::path::Path, id: &str) -> std::sync::Arc<SearchIndex> {
+    std::sync::Arc::new(SearchIndex::open(dir, id).unwrap())
 }
 
 /// Copy the files of an index directory (a backup of it).
@@ -596,6 +624,8 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         let e = e.unwrap();
         if e.file_type().unwrap().is_file() {
             std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        } else {
+            copy_dir(&e.path(), &to.join(e.file_name()));
         }
     }
 }
@@ -607,67 +637,67 @@ async fn open_rebuilds_damaged_or_out_of_step_indexes_and_never_wipes_other_dirs
     for n in 1..=5 {
         put(s, torrent(n, n, NOW - n as i64, n, &format!("release {n}"))).await;
     }
+    let feed: &Feed = s.feed();
     let dir = temp_index_dir();
     let backup = temp_index_dir();
     {
-        let idx = SearchIndex::open_for(s.pool(), dir.clone()).await.unwrap();
-        search_index::build(s.pool(), &idx).await.unwrap();
-        while search_index::apply_changes(s.pool(), &idx).await.unwrap() > 0 {}
+        let idx = SearchIndex::open_for(feed, dir.clone()).await.unwrap();
+        search_index::build(feed, &idx).await.unwrap();
+        while search_index::apply_changes(feed, &idx).await.unwrap() > 0 {}
     }
     // In step with the log: ready at once, also after more changes were applied.
-    let idx = SearchIndex::open_for(s.pool(), dir.clone()).await.unwrap();
+    let idx = SearchIndex::open_for(feed, dir.clone()).await.unwrap();
     assert!(idx.is_ready());
     put(s, torrent(6, 1, NOW, 6, "release 6")).await;
-    while search_index::apply_changes(s.pool(), &idx).await.unwrap() > 0 {}
+    while search_index::apply_changes(feed, &idx).await.unwrap() > 0 {}
     drop(idx);
     copy_dir(&dir, &backup);
-    let idx = SearchIndex::open_for(s.pool(), dir.clone()).await.unwrap();
+    let idx = SearchIndex::open_for(feed, dir.clone()).await.unwrap();
     assert!(idx.is_ready());
     put(s, torrent(7, 1, NOW, 7, "release 7")).await;
-    while search_index::apply_changes(s.pool(), &idx).await.unwrap() > 0 {}
+    while search_index::apply_changes(feed, &idx).await.unwrap() > 0 {}
     drop(idx);
 
     // The older copy misses release 7, whose log row is gone: rebuilt.
-    let idx = SearchIndex::open_for(s.pool(), backup.clone())
-        .await
-        .unwrap();
+    let idx = SearchIndex::open_for(feed, backup.clone()).await.unwrap();
     assert!(
         !idx.is_ready(),
         "an index behind the acknowledged log is rebuilt"
     );
-    search_index::build(s.pool(), &idx).await.unwrap();
+    search_index::build(feed, &idx).await.unwrap();
     assert_eq!(idx.num_docs(), 7);
     drop(idx);
-    let idx = SearchIndex::open_for(s.pool(), backup.clone())
-        .await
-        .unwrap();
+    let idx = SearchIndex::open_for(feed, backup.clone()).await.unwrap();
     assert!(idx.is_ready(), "a fresh build starts in step");
     drop(idx);
 
     // The database went back (restored from an older dump): its log is behind the index.
     sqlx::query("SELECT setval('search_changes_id_seq', 1)")
-        .execute(s.pool())
+        .execute(&s.pools().crawl)
         .await
         .unwrap();
-    sqlx::query("UPDATE meta SET value = 0 WHERE key = 'search_applied'")
-        .execute(s.pool())
+    sqlx::query("UPDATE app_state SET num = 0 WHERE key IN ('search_applied', 'search_intent')")
+        .execute(&s.pools().crawl)
         .await
         .unwrap();
-    let idx = SearchIndex::open_for(s.pool(), dir.clone()).await.unwrap();
+    let idx = SearchIndex::open_for(feed, dir.clone()).await.unwrap();
     assert!(!idx.is_ready(), "an index ahead of the log is rebuilt");
-    search_index::build(s.pool(), &idx).await.unwrap();
+    search_index::build(feed, &idx).await.unwrap();
     drop(idx);
 
     // A segment file lost: the reader cannot open it, the index is rebuilt.
     let seg = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .flat_map(|p| std::fs::read_dir(p).unwrap())
+        .map(|e| e.unwrap().path())
         .find(|p| p.extension().is_some_and(|x| x == "idx"))
         .expect("a segment file");
     std::fs::remove_file(seg).unwrap();
-    let idx = SearchIndex::open_for(s.pool(), dir.clone()).await.unwrap();
+    let idx = SearchIndex::open_for(feed, dir.clone()).await.unwrap();
     assert!(!idx.is_ready(), "a damaged index is rebuilt");
-    search_index::build(s.pool(), &idx).await.unwrap();
+    search_index::build(feed, &idx).await.unwrap();
     assert_eq!(idx.num_docs(), 7);
     drop(idx);
 
@@ -675,11 +705,7 @@ async fn open_rebuilds_damaged_or_out_of_step_indexes_and_never_wipes_other_dirs
     let other = temp_index_dir();
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("notes.txt"), b"mine").unwrap();
-    assert!(
-        SearchIndex::open_for(s.pool(), other.clone())
-            .await
-            .is_err()
-    );
+    assert!(SearchIndex::open_for(feed, other.clone()).await.is_err());
     assert_eq!(std::fs::read(other.join("notes.txt")).unwrap(), b"mine");
     for d in [&dir, &backup, &other] {
         let _ = std::fs::remove_dir_all(d);
@@ -703,43 +729,40 @@ async fn facets_stats_and_api() {
             )
         }
     };
-    put(
-        s,
-        torrent(1, 1, NOW - 10, 1, "linux iso").cat(Category::Application),
-    )
-    .await;
-    put(
-        s,
-        torrent(2, 2, NOW - 9, 2, "linux talk").cat(Category::Video),
-    )
-    .await;
-    put(
-        s,
-        torrent(3, 2, NOW - 8, 3, "cat video").cat(Category::Video),
-    )
-    .await;
-    put(
-        s,
-        torrent(4, 2, NOW - 7, 3, "cat video again").cat(Category::Video),
-    )
-    .await;
+    // Real events, so that the counters and the publisher ranking have something to count.
+    use nostr::prelude::Keys;
+    let [one, two] = [(); 2].map(|()| Keys::generate());
+    let event = |keys: &Keys, n: u64, title: &str, tag: &str| {
+        let tags = vec![
+            vec!["title".into(), title.into()],
+            vec!["x".into(), ih(n)],
+            vec!["t".into(), tag.into()],
+        ];
+        signed(keys, 2003, tags, "")
+    };
+    let events = [
+        event(&one, 1, "linux iso", "application"),
+        event(&two, 2, "linux talk", "video"),
+        event(&two, 3, "cat video", "video"),
+        event(&two, 3, "cat video again", "video"),
+    ];
+    s.ingest_page(&events, magnetar_core::now()).await.unwrap();
 
     // Counters behind /api/v1/stats and the crawler's publisher ranking.
     let st = s.stats().await.unwrap();
     assert_eq!((st.torrents, st.publishers, st.events), (3, 2, 4));
-    assert_eq!(s.publishers(10).await.unwrap(), vec![hex64(2), hex64(1)]);
+    assert_eq!(
+        s.publishers(10).await.unwrap(),
+        vec![two.public_key().to_hex(), one.public_key().to_hex()]
+    );
 
     let (code, body) = get("/api/v1/facets?field=category&min_trust=0".into()).await;
     assert_eq!(code, 503, "no index yet: {body}");
     let (_, body) = get("/api/v1/stats".into()).await;
     assert!(body["search_index"].is_null());
 
-    let _ix = index_for(s).await;
-    let f = s
-        .facets(&q(""), "category", 10, NOW)
-        .await
-        .unwrap()
-        .unwrap();
+    let _ix = TestIndex::of(s).await;
+    let f = s.facets(&q(""), "category", 10).await.unwrap().unwrap();
     assert_eq!(f.total, 3);
     let counts: Vec<(String, u64)> = f
         .counts
@@ -747,7 +770,7 @@ async fn facets_stats_and_api() {
         .map(|c| (c.value.clone(), c.count))
         .collect();
     assert_eq!(counts, vec![("video".into(), 2), ("application".into(), 1)]);
-    assert!(s.facets(&q(""), "nope", 10, NOW).await.is_err());
+    assert!(s.facets(&q(""), "nope", 10).await.is_err());
 
     let (code, body) = get("/api/v1/facets?field=category&q=linux&size=5&min_trust=0".into()).await;
     assert_eq!(code, 200);
@@ -766,48 +789,35 @@ async fn facets_stats_and_api() {
 }
 
 #[tokio::test]
-async fn postgres_fallback_count_is_a_lower_bound_above_the_cap() {
+async fn totals_are_exact() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    // Bulk rows straight into the tables (put_torrent one by one is slow for 1005).
+    let dicts: Vec<Dict> = (1..=1005)
+        .map(|n| dict(n, &format!("bulk {n}"), &[]))
+        .collect();
+    let mut tx = s.pools().crawl.begin().await.unwrap();
+    insert_dicts(&mut tx, &dicts, Supply::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // One second apart, the first the newest.
     sqlx::query(
-        "INSERT INTO events (id, pubkey, kind, created_at, raw, received_at)
-         SELECT lpad(to_hex(n), 64, '0'), lpad('1', 64, '0'), 2003, $1 - n, '{}', 0
-         FROM generate_series(1, 1005) n",
+        "UPDATE torrents SET first_seen_at =
+             to_timestamp($1 - ('x' || right(encode(infohash, 'hex'), 8))::bit(32)::int)",
     )
     .bind(NOW)
-    .execute(s.pool())
+    .execute(&s.pools().crawl)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO torrents (event_id, pubkey, created_at, infohash, title, category)
-         SELECT lpad(to_hex(n), 64, '0'), lpad('1', 64, '0'), $1 - n, lpad(to_hex(n), 40, '0'),
-                'bulk ' || n, 'other'
-         FROM generate_series(1, 1005) n",
-    )
-    .bind(NOW)
-    .execute(s.pool())
-    .await
-    .unwrap();
+    assert_eq!(s.stats().await.unwrap().torrents, 1005);
+
+    let _ix = TestIndex::of(s).await;
     let page = s.search(&q("bulk"), NOW).await.unwrap();
-    assert_eq!((page.total, page.total_is_lower_bound), (1000, true));
+    assert_eq!((page.total, page.total_is_lower_bound), (1005, false));
     let mut f = q("bulk");
     f.since = Some(NOW - 5);
     let page = s.search(&f, NOW).await.unwrap();
     assert_eq!((page.total, page.total_is_lower_bound), (5, false));
-    assert_eq!(
-        s.stats().await.unwrap().torrents,
-        1005,
-        "counter trigger on bulk insert"
-    );
-
-    let _ix = index_for(s).await;
-    let page = s.search(&q("bulk"), NOW).await.unwrap();
-    assert_eq!(
-        (page.total, page.total_is_lower_bound),
-        (1005, false),
-        "exact on the index"
-    );
 }
 
 // --- latency, in memory (no Postgres) -------------------------------------------------------
@@ -901,6 +911,8 @@ pub(crate) fn synthetic_doc_iter(n: u64) -> impl Iterator<Item = IndexDoc> {
         let trust = [0, 0, 0, 25, 25, 5][(next() % 6) as usize];
         IndexDoc {
             infohash: format!("{i:040x}"),
+            torrent_id: i as i64 + 1,
+            files_variant: None,
             event_id: format!("{i:064x}"),
             pubkey: format!("{:064x}", next() % 300),
             publishers: vec![format!("{:064x}", next() % 300)],
@@ -916,10 +928,7 @@ pub(crate) fn synthetic_doc_iter(n: u64) -> impl Iterator<Item = IndexDoc> {
             trust: trust as u8,
             pow_bits: 0,
             source_url: None,
-            seeders: (seeded > 0).then(|| (next() % 500) as u32),
-            leechers: (seeded > 0).then(|| (next() % 50) as u32),
             best_peers: (seeded > 0).then(|| (next() % 500) as u32),
-            expires_at: (seeded > 0).then_some(NOW + 3600),
             media: None,
             attrs: Some(magnetar_core::release::parse_release(&title, &[], cat)),
             dht_adult: false,
@@ -939,7 +948,7 @@ fn latency_bounds_in_memory() {
     let dir = temp_index_dir();
     let n = 20_000;
     let idx = SearchIndex::open(&dir, "latency").unwrap();
-    assert_eq!(idx.begin_build().unwrap(), "");
+    assert_eq!(idx.begin_build(0).unwrap(), "");
     let docs = synthetic_docs(n);
     for chunk in docs.chunks(5000) {
         idx.add_build_chunk(chunk.to_vec(), &chunk.last().unwrap().infohash, false)
@@ -951,7 +960,7 @@ fn latency_bounds_in_memory() {
     // that scans postings per term, a prefix exploding over the dictionary).
     let bound = Duration::from_millis(if cfg!(debug_assertions) { 1500 } else { 150 });
     for (name, sq) in search_query_set(NOW) {
-        let iq = index_query(&sq, &sq.text, sq.min_trust.unwrap_or(0), None, NOW);
+        let iq = index_query(&sq, &sq.text, sq.min_trust.unwrap_or(0), None);
         let mut worst = Duration::ZERO;
         for _ in 0..3 {
             let t = Instant::now();
@@ -971,10 +980,10 @@ fn latency_bounds_in_memory() {
 }
 
 /// D52: adult documents (canonical `porn`, or a DHT row classified `porn` under a Nostr event
-/// filed elsewhere) are hidden by default on both search paths; `include_adult` or selecting
+/// filed elsewhere) are hidden by default; `include_adult` or selecting
 /// `porn` shows them.
 #[tokio::test]
-async fn adult_hidden_by_default_on_both_paths() {
+async fn adult_hidden_by_default() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
     put(
@@ -992,24 +1001,16 @@ async fn adult_hidden_by_default_on_both_paths() {
         torrent(3, 1, NOW - 100, 3, "clip three").cat(Category::Video),
     )
     .await;
-    sqlx::query(
-        "INSERT INTO dht_torrents (infohash, title, file_count, total_size, category,
-             metadata_size, first_seen, fetched_at, discovered_via, classifier_version)
-         VALUES ($1, 'clip three dht', 1, 10, 'porn', 100, $2, $2, 'sample', 1)",
-    )
-    .bind(ih(3))
-    .bind(NOW)
-    .execute(s.pool())
-    .await
-    .unwrap();
-    let ix = index_for(s).await;
-    sync(s, &ix).await;
-    let pg = pg_only(s);
+    dht_torrent(&s.pools().crawl, 3, "clip three dht", &[]).await;
+    sqlx::query("UPDATE torrents SET category = 'porn' WHERE infohash = $1")
+        .bind(common::fixtures::hash(3))
+        .execute(&s.pools().crawl)
+        .await
+        .unwrap();
+    let ix = TestIndex::of(s).await;
+    ix.sync().await;
     let run = async |q: SearchQuery| {
-        let a = s.search(&q, NOW).await.unwrap();
-        let b = pg.search(&q, NOW).await.unwrap();
-        assert_eq!(shape(&a), shape(&b), "index vs Postgres for {q:?}");
-        let mut t = titles(&a);
+        let mut t = titles(&s.search(&q, NOW).await.unwrap());
         t.sort();
         t
     };
@@ -1020,43 +1021,14 @@ async fn adult_hidden_by_default_on_both_paths() {
     assert_eq!(run(all).await, vec!["clip one", "clip three", "clip two"]);
     let mut porn = q("clip");
     porn.categories = vec![Category::Porn];
-    // Choosing porn is consent. The index filters on the canonical category; the fallback on
-    // any row (D43), and since D51 its rows include the DHT row classified `porn`.
+    // The filter is on the canonical category (D43).
     assert_eq!(
         titles(&s.search(&porn, NOW).await.unwrap()),
         vec!["clip two"],
         "choosing porn is consent"
     );
-    let mut fallback = titles(&pg.search(&porn, NOW).await.unwrap());
-    fallback.sort();
-    assert_eq!(fallback, vec!["clip three dht", "clip two"]);
     // The API's query string: `adult=1`.
     let parsed = magnetar_server::api::parse_search_query(Some("q=clip&adult=1")).unwrap();
     assert!(parsed.include_adult);
     drop(ix);
-}
-
-/// D148: the Postgres fallback runs under a statement timeout. A query stuck behind a lock (or
-/// a full scan while the index rebuilds) is cancelled and answers Timeout, not a long wait.
-#[tokio::test]
-async fn postgres_fallback_search_times_out() {
-    let Some(db) = test_db().await else { return };
-    let store = db.store.clone().with_fallback_timeout_ms(300);
-    // Hold an exclusive lock on the table the fallback reads, so its first query must wait.
-    let mut lock = db.store.pool().begin().await.unwrap();
-    sqlx::query("LOCK TABLE torrents IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *lock)
-        .await
-        .unwrap();
-    let t = Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(10), store.search(&q("x"), 0)).await;
-    lock.rollback().await.unwrap();
-    let r = r.expect("the fallback search waited past the statement timeout");
-    assert!(
-        matches!(r, Err(magnetar_core::Error::Timeout(_))),
-        "want Timeout, got {r:?}"
-    );
-    assert!(t.elapsed() < Duration::from_secs(5));
-    // Once the lock is gone the same store searches normally.
-    assert_eq!(store.search(&q("x"), 0).await.unwrap().total, 0);
 }

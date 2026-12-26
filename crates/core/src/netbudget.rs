@@ -1,6 +1,6 @@
 //! Process-wide destination budget (D150, plan P0 "safety floor").
 //!
-//! A home router keeps one route-cache entry per destination IP (the neufbox: 4 096 entries,
+//! A home router keeps one route-cache entry per destination IP (a consumer router: 4 096,
 //! 300 s) and one NAT entry per flow. The DHT has its own pacer (D106, D109), but every other
 //! sender (Nostr relays, tracker scrapes, TMDB, IMDb, DB-IP, ntfy, anime lists) used to connect
 //! with no shared limit, so a new source could repeat the 2026-10-30 outage through another
@@ -15,22 +15,30 @@
 //! callers retry later without counting it as the target's failure. Loopback, private, link-local, CGNAT (tailnet) and
 //! ULA addresses never reach the home router's tables and are not counted.
 //!
+//! A UDP socket that is kept asks before each datagram ([`resend_until`]): its address leaves the
+//! window as any other does.
+//!
 //! The budget is installed once per process ([`install`]); without it (tests, CLI tools)
-//! [`admit`] lets everything through. librqbit (downloads) and the DHT engine are not under it:
-//! the first has no connect hook, the second has its own pacer.
+//! [`admit`] lets everything through. Not everything is under it: librqbit (downloads) has no
+//! connect hook, the DHT engine has its own pacer, and metadata fetches and header probes have
+//! the fetcher's pace. [`crate::netledger`] counts all of them but librqbit.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::error::{Error, Result};
+use crate::netledger::{self, Class};
 
 /// Highest brake level honoured (as the DHT pacer's `MAX_BRAKE_LEVEL`).
 const MAX_LEVEL: u8 = 3;
+/// A router forgets a UDP flow this long after its last packet, unless the flow was used more: the
+/// next datagram of the same socket then takes a new entry.
+const UDP_FLOW: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct BudgetConfig {
@@ -80,6 +88,7 @@ pub struct DestBudget {
     cfg: BudgetConfig,
     state: Mutex<State>,
     level: AtomicU8,
+    local: AtomicBool,
     admitted: AtomicU64,
     waited: AtomicU64,
     refused: AtomicU64,
@@ -88,6 +97,8 @@ pub struct DestBudget {
 /// What a caller must do now.
 enum Verdict {
     Go,
+    /// Go, on a flow that is open: no new connection.
+    Open,
     Wait(Duration),
 }
 
@@ -102,6 +113,7 @@ impl DestBudget {
             }),
             cfg,
             level: AtomicU8::new(0),
+            local: AtomicBool::new(false),
             admitted: AtomicU64::new(0),
             waited: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -110,6 +122,11 @@ impl DestBudget {
 
     pub fn config(&self) -> &BudgetConfig {
         &self.cfg
+    }
+
+    /// Test seam: count loopback and private destinations too.
+    pub fn count_local(&self, on: bool) {
+        self.local.store(on, Ordering::Relaxed);
     }
 
     /// The router health brake level (0 = none): both limits are divided by 2^level.
@@ -154,10 +171,17 @@ impl DestBudget {
         }
     }
 
-    fn try_take(&self, ip: IpAddr, now: Instant) -> Verdict {
+    /// `kept`: the socket is open already.
+    fn try_take(&self, ip: IpAddr, now: Instant, kept: bool) -> Verdict {
         let (max_dests, rate) = self.limits();
         let mut s = self.state.lock().unwrap();
         self.prune(&mut s, now);
+        let lately = |at: &Instant| now.saturating_duration_since(*at) < UDP_FLOW;
+        if kept && s.last.get(&ip).is_some_and(lately) {
+            s.last.insert(ip, now);
+            s.order.push_back((now, ip));
+            return Verdict::Open;
+        }
         let elapsed = now.saturating_duration_since(s.refilled).as_secs_f64();
         s.tokens = (s.tokens + elapsed * rate).min(rate.max(1.0));
         s.refilled = now;
@@ -204,7 +228,29 @@ impl DestBudget {
         ip: IpAddr,
         deadline: Option<Instant>,
     ) -> Result<()> {
-        if !counts(ip) {
+        self.ask(what, ip, deadline, false).await
+    }
+
+    /// [`DestBudget::admit_until`] for the next datagram on a UDP socket that is kept. It opens no
+    /// connection when the last one to `ip` left less than [`UDP_FLOW`] ago: then it passes, and
+    /// `ip` stays in the window. Otherwise it is asked for as a new one.
+    pub async fn resend_until(
+        &self,
+        what: &str,
+        ip: IpAddr,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        self.ask(what, ip, deadline, true).await
+    }
+
+    async fn ask(
+        &self,
+        what: &str,
+        ip: IpAddr,
+        deadline: Option<Instant>,
+        kept: bool,
+    ) -> Result<()> {
+        if !counts(ip) && !self.local.load(Ordering::Relaxed) {
             return Ok(());
         }
         let own = Instant::now() + self.cfg.max_wait;
@@ -212,7 +258,7 @@ impl DestBudget {
         let mut waited = false;
         loop {
             let now = Instant::now();
-            match self.try_take(ip, now) {
+            match self.try_take(ip, now, kept) {
                 Verdict::Go => {
                     self.admitted.fetch_add(1, Ordering::Relaxed);
                     if waited {
@@ -220,6 +266,7 @@ impl DestBudget {
                     }
                     return Ok(());
                 }
+                Verdict::Open => return Ok(()),
                 Verdict::Wait(d) => {
                     if now + d > deadline {
                         self.refused.fetch_add(1, Ordering::Relaxed);
@@ -290,6 +337,14 @@ pub async fn admit_until(what: &str, ip: IpAddr, deadline: Option<Instant>) -> R
     }
 }
 
+/// [`DestBudget::resend_until`] on the process budget; a no-op when none is installed.
+pub async fn resend_until(what: &str, ip: IpAddr, deadline: Option<Instant>) -> Result<()> {
+    match GLOBAL.get() {
+        Some(b) => b.resend_until(what, ip, deadline).await,
+        None => Ok(()),
+    }
+}
+
 /// The share of a caller's connect timeout the budget may wait: the rest is left for the
 /// DNS answer and the connect itself.
 pub fn wait_share(timeout: Duration) -> Option<Instant> {
@@ -331,7 +386,9 @@ pub async fn admit_host(what: &str, host: &str, port: u16, timeout: Duration) ->
             }
         }
     };
-    admit_until(what, ip, until).await
+    admit_until(what, ip, until).await?;
+    netledger::global().tcp_unseen(Class::Other, ip);
+    Ok(())
 }
 
 /// How long [`BudgetResolver`] may wait for room: under reqwest's 10 s connect timeout, which
@@ -355,6 +412,7 @@ impl reqwest::dns::Resolve for BudgetResolver {
                 admit_until(&host, first.ip(), Some(Instant::now() + RESOLVER_WAIT))
                     .await
                     .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+                netledger::global().tcp_unseen(Class::Other, first.ip());
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -419,6 +477,35 @@ mod tests {
         assert!(took <= Duration::from_millis(2200), "{took:?}");
     }
 
+    /// A kept socket costs nothing while its flow lives, a connection once the router has
+    /// forgotten the flow, and an address once that has left the window.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_socket_asks_again() {
+        let secs = |n| tokio::time::advance(Duration::from_secs(n));
+        let b = budget(1, 1.0);
+        let soon = || Some(Instant::now() + Duration::from_millis(500));
+        b.admit("t", ip(0)).await.unwrap();
+        for _ in 0..10 {
+            b.resend_until("t", ip(0), soon()).await.unwrap();
+        }
+        assert!(b.admit_until("t", ip(0), soon()).await.is_err(), "no token");
+        secs(29).await;
+        b.resend_until("t", ip(0), soon()).await.unwrap();
+        secs(280).await;
+        assert_eq!(b.stats().dests_now, 1, "300 s from the last datagram");
+        assert_eq!(b.stats().admitted, 1);
+        b.resend_until("t", ip(0), soon()).await.unwrap();
+        assert_eq!(b.stats().admitted, 2);
+        assert!(
+            b.admit_until("t", ip(0), soon()).await.is_err(),
+            "it took one"
+        );
+        secs(301).await;
+        b.admit("t", ip(1)).await.unwrap();
+        let e = b.resend_until("t", ip(0), soon()).await.unwrap_err();
+        assert!(matches!(e, Error::Budget(_)), "{e:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn brake_level_divides_the_limits() {
         let b = budget(8, 8.0);
@@ -470,7 +557,7 @@ mod tests {
             "192.168.0.1",
             "10.1.2.3",
             "172.20.0.5",
-            "100.90.16.31",
+            "100.64.0.1",
             "169.254.1.1",
             "::1",
             "fd7a:115c:a1e0::1",

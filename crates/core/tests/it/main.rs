@@ -13,6 +13,8 @@ mod dht_bench;
 mod dht_fake_network;
 mod dht_lookup;
 mod dht_shards;
+mod dht_source;
+mod fetch_pace;
 mod liveness;
 mod liveness_live;
 mod metainfo_fetch;

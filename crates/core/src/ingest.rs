@@ -14,6 +14,36 @@ pub const MAX_EVENT_BYTES: usize = 1 << 20;
 /// Kinds accepted on every ingest path.
 pub const ACCEPTED_KINDS: &[u16] = &[0, 3, 1111, 1984, 2003, 2004, 10000, 10002, 30007];
 
+/// Most events in one page of [`Store::ingest_page`], which is one transaction: what relays return at
+/// most for one REQ.
+pub const PAGE_EVENTS: usize = 500;
+/// Most bytes of text in one page, unless a single event has more. A usual page has under 1 MB.
+pub const PAGE_BYTES: usize = 8 << 20;
+
+/// Cut events into pages, in order.
+pub fn pages(events: &[RawEvent]) -> impl Iterator<Item = &[RawEvent]> {
+    let mut rest = events;
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let n = (rest.iter().take(PAGE_EVENTS))
+            .take_while(|e| {
+                let first = bytes == 0;
+                bytes += text_len(e);
+                first || bytes <= PAGE_BYTES
+            })
+            .count();
+        let (page, after) = rest.split_at(n);
+        rest = after;
+        (!page.is_empty()).then_some(page)
+    })
+}
+
+/// About the length of the event as JSON, never 0.
+fn text_len(ev: &RawEvent) -> usize {
+    let tags: usize = ev.tags.iter().flatten().map(|v| v.len() + 3).sum();
+    300 + ev.content.len() + tags
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestOutcome {
     Inserted,
@@ -47,7 +77,9 @@ pub fn screen_torrent(t: &ParsedTorrent) -> Verdict {
     texts.extend(t.files.iter().map(|f| f.path.as_str()));
     let mut hard_only: Vec<&str> = vec![&t.description];
     hard_only.extend(t.hashtags.iter().map(String::as_str));
-    let adult = t.category == Category::Porn || classify::adult_signal(&t.title, &texts[1..]);
+    let adult = t.category == Category::Porn
+        || classify::adult_signal(&t.title, &texts[1..])
+        || classify::screen_shape(&t.title);
     list.check(&texts, &hard_only, adult)
 }
 
@@ -169,5 +201,35 @@ fn serialized_len(raw: &RawEvent) -> usize {
     match serde_json::to_writer(&mut c, raw) {
         Ok(()) => c.0,
         Err(_) => usize::MAX,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(content: usize) -> RawEvent {
+        RawEvent {
+            id: String::new(),
+            pubkey: String::new(),
+            created_at: 0,
+            kind: 1,
+            tags: Vec::new(),
+            content: "x".repeat(content),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn pages_are_bounded_by_events_and_bytes() {
+        let lens = |evs: &[RawEvent]| pages(evs).map(<[_]>::len).collect::<Vec<_>>();
+        assert!(lens(&[]).is_empty());
+        assert_eq!(lens(&vec![ev(10); 1201]), [500, 500, 201]);
+        // An event over the bound goes alone, and nothing is left out.
+        let half = PAGE_BYTES / 2 + 1;
+        assert_eq!(
+            lens(&[ev(half), ev(half), ev(PAGE_BYTES * 2), ev(1), ev(1)]),
+            [1, 1, 1, 2]
+        );
     }
 }

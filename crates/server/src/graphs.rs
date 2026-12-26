@@ -4,19 +4,14 @@
 //! swarm sources.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 
-use magnetar_core::api::{Graph, GraphEdge, GraphNode, MAX_GRAPH_NODES};
+use magnetar_core::api::{Graph, GraphEdge, GraphNode, MAX_GRAPH_NODES, MediaReleases};
 use magnetar_core::error::Result;
 use magnetar_core::magnet::DEFAULT_TRACKERS;
-use magnetar_core::model::{LivenessSource, TrustFactor, npub};
-use magnetar_core::query::SearchQuery;
+use magnetar_core::model::{Liveness, LivenessSource, TorrentDetail, TrustFactor, npub};
 use magnetar_core::release;
-use magnetar_core::store::{Store, keys};
 use sqlx::types::Json;
-use sqlx::{FromRow, PgPool};
-
-use crate::liveness::LivenessService;
-use crate::store::{PgStore, db};
 
 /// Publishers in the trust graph (with a root the rest of the cap goes to the follows that
 /// connect them) and in the relay map.
@@ -118,27 +113,37 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-#[derive(FromRow)]
-struct PublisherRow {
-    pubkey: String,
-    torrents: i32,
-    score: Option<i16>,
-    factors: Option<Json<Vec<TrustFactor>>>,
-    name: Option<String>,
+pub(crate) struct PublisherRow {
+    pub(crate) pubkey: String,
+    pub(crate) torrents: i32,
+    pub(crate) score: Option<i16>,
+    pub(crate) factors: Option<Json<Vec<TrustFactor>>>,
+    pub(crate) name: Option<String>,
 }
 
-async fn top_publishers(pool: &PgPool, limit: usize) -> Result<Vec<PublisherRow>> {
-    sqlx::query_as(
-        "SELECT pc.pubkey, pc.torrents, tc.score, tc.factors, p.name
-         FROM publisher_counts pc
-         LEFT JOIN trust_cache tc ON tc.pubkey = pc.pubkey
-         LEFT JOIN profiles p ON p.pubkey = pc.pubkey
-         ORDER BY pc.torrents DESC, pc.pubkey LIMIT $1",
-    )
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await
-    .map_err(db)
+/// What [`wot_from`], [`relays_from`] and [`swarm_from`] read; `db::graphs` has the queries.
+pub(crate) trait GraphData: Sync {
+    fn trust_root(&self) -> impl Future<Output = Result<Option<String>>> + Send;
+    fn top_publishers(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<PublisherRow>>> + Send;
+    fn follows_of(&self, pubkey: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
+    fn follow_edges(
+        &self,
+        followers: &[String],
+        followees: &[String],
+    ) -> impl Future<Output = Result<Vec<(String, String)>>> + Send;
+    fn people(
+        &self,
+        pubkeys: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, PeopleRow>>> + Send;
+    /// (pubkey, url) of the write relays of these accounts, in that order.
+    fn write_relays(
+        &self,
+        pubkeys: &[String],
+    ) -> impl Future<Output = Result<Vec<(String, String)>>> + Send;
+    fn relay_rows(&self, urls: &[String]) -> impl Future<Output = Result<Vec<RelayRow>>> + Send;
 }
 
 fn publisher_node(p: &PublisherRow, kind: &str) -> GraphNode {
@@ -158,72 +163,30 @@ fn publisher_node(p: &PublisherRow, kind: &str) -> GraphNode {
     }
 }
 
-async fn trust_root(store: &PgStore) -> Result<Option<String>> {
-    Ok(store
-        .get_setting(keys::TRUST_ROOT)
-        .await?
-        .and_then(|v| serde_json::from_str::<Option<String>>(&v).ok().flatten())
-        .filter(|r| r.len() == 64))
-}
-
-#[derive(FromRow)]
-struct PeopleRow {
-    pubkey: String,
-    name: Option<String>,
-    score: Option<i16>,
-}
-
-async fn people(pool: &PgPool, pubkeys: &[String]) -> Result<HashMap<String, PeopleRow>> {
-    let rows: Vec<PeopleRow> = sqlx::query_as(
-        "SELECT k.pubkey, p.name, tc.score FROM unnest($1::text[]) AS k(pubkey)
-         LEFT JOIN profiles p ON p.pubkey = k.pubkey
-         LEFT JOIN trust_cache tc ON tc.pubkey = k.pubkey",
-    )
-    .bind(pubkeys)
-    .fetch_all(pool)
-    .await
-    .map_err(db)?;
-    Ok(rows.into_iter().map(|r| (r.pubkey.clone(), r)).collect())
-}
-
-async fn follow_edges(
-    pool: &PgPool,
-    followers: &[String],
-    followees: &[String],
-) -> Result<Vec<(String, String)>> {
-    sqlx::query_as(
-        "SELECT follower, followee FROM follows
-         WHERE follower = ANY($1) AND followee = ANY($2) ORDER BY follower, followee",
-    )
-    .bind(followers)
-    .bind(followees)
-    .fetch_all(pool)
-    .await
-    .map_err(db)
+pub(crate) struct PeopleRow {
+    pub(crate) name: Option<String>,
+    pub(crate) score: Option<i16>,
 }
 
 /// Web of trust: the trust root, its follows that follow the top publishers (most such
 /// follows first), the publishers with their score and its explanation (D18 factors).
 /// Without a root: the top publishers and who of them follows whom.
-pub async fn wot(store: &PgStore) -> Result<Graph> {
-    let pool = store.pool();
+pub(crate) async fn wot_from(data: &impl GraphData) -> Result<Graph> {
     let mut b = Builder::new("wot");
-    let root = trust_root(store).await?;
-    let pubs = top_publishers(
-        pool,
-        if root.is_some() {
+    let root = data.trust_root().await?;
+    let pubs = data
+        .top_publishers(if root.is_some() {
             WOT_PUBLISHERS
         } else {
             WOT_PUBLISHERS_NO_ROOT
-        },
-    )
-    .await?;
+        })
+        .await?;
     let pub_keys: Vec<String> = pubs.iter().map(|p| p.pubkey.clone()).collect();
     let Some(root) = root else {
         for p in &pubs {
             b.node("pk", &p.pubkey, || publisher_node(p, "publisher"));
         }
-        for (a, c) in follow_edges(pool, &pub_keys, &pub_keys).await? {
+        for (a, c) in data.follow_edges(&pub_keys, &pub_keys).await? {
             if let (Some(x), Some(y)) = (b.get("pk", &a), b.get("pk", &c)) {
                 b.edge(x, y, 1.0, "follows");
             }
@@ -233,7 +196,7 @@ pub async fn wot(store: &PgStore) -> Result<Graph> {
         return Ok(g);
     };
 
-    let d1: Vec<String> = store.follows_of(&root).await?;
+    let d1: Vec<String> = data.follows_of(&root).await?;
     let d1_set: HashSet<&str> = d1.iter().map(String::as_str).collect();
     let pub_set: HashSet<&str> = pub_keys.iter().map(String::as_str).collect();
     // Who among the root's follows (and the publishers themselves) follows which publisher.
@@ -243,7 +206,7 @@ pub async fn wot(store: &PgStore) -> Result<Graph> {
         .cloned()
         .collect();
     askers.extend(pub_keys.iter().cloned());
-    let edges = follow_edges(pool, &askers, &pub_keys).await?;
+    let edges = data.follow_edges(&askers, &pub_keys).await?;
     let mut reach: HashMap<&str, usize> = HashMap::new();
     for (f, _) in &edges {
         if d1_set.contains(f.as_str()) && !pub_set.contains(f.as_str()) {
@@ -260,7 +223,7 @@ pub async fn wot(store: &PgStore) -> Result<Graph> {
     let via_keys: Vec<String> = via.iter().map(|(k, _)| k.to_string()).collect();
     let mut ask: Vec<String> = via_keys.clone();
     ask.push(root.clone());
-    let who = people(pool, &ask).await?;
+    let who = data.people(&ask).await?;
 
     let root_pub = pubs.iter().find(|p| p.pubkey == root);
     let r = b
@@ -323,29 +286,21 @@ pub async fn wot(store: &PgStore) -> Result<Graph> {
     Ok(g)
 }
 
-#[derive(FromRow)]
-struct RelayRow {
-    url: String,
-    enabled: bool,
-    last_ok: Option<i64>,
-    events_found: i64,
-    consecutive_failures: i32,
+pub(crate) struct RelayRow {
+    pub(crate) url: String,
+    pub(crate) enabled: bool,
+    pub(crate) last_ok: Option<i64>,
+    pub(crate) events_found: i64,
+    pub(crate) consecutive_failures: i32,
 }
 
 /// Relays ↔ publishers: where the top publishers say they write (NIP-65 write relays; which
 /// relay delivered an event is not recorded), relays sized by the torrents of their publishers.
-pub async fn relays(store: &PgStore, now: i64) -> Result<Graph> {
-    let pool = store.pool();
+pub(crate) async fn relays_from(data: &impl GraphData, now: i64) -> Result<Graph> {
     let mut b = Builder::new("relays");
-    let pubs = top_publishers(pool, RELAY_PUBLISHERS).await?;
+    let pubs = data.top_publishers(RELAY_PUBLISHERS).await?;
     let keys: Vec<String> = pubs.iter().map(|p| p.pubkey.clone()).collect();
-    let lists: Vec<(String, String)> = sqlx::query_as(
-        "SELECT pubkey, url FROM relay_lists WHERE pubkey = ANY($1) AND write ORDER BY pubkey, url",
-    )
-    .bind(&keys)
-    .fetch_all(pool)
-    .await
-    .map_err(db)?;
+    let lists = data.write_relays(&keys).await?;
     let torrents: HashMap<&str, i32> = pubs
         .iter()
         .map(|p| (p.pubkey.as_str(), p.torrents))
@@ -365,14 +320,7 @@ pub async fn relays(store: &PgStore, now: i64) -> Result<Graph> {
         relays.truncate(room);
     }
     let urls: Vec<String> = relays.iter().map(|(u, _)| u.to_string()).collect();
-    let known: Vec<RelayRow> = sqlx::query_as(
-        "SELECT url, enabled, last_ok, events_found, consecutive_failures FROM relays
-         WHERE url = ANY($1)",
-    )
-    .bind(&urls)
-    .fetch_all(pool)
-    .await
-    .map_err(db)?;
+    let known = data.relay_rows(&urls).await?;
     let known: HashMap<&str, &RelayRow> = known.iter().map(|r| (r.url.as_str(), r)).collect();
     for (url, (n, t)) in &relays {
         b.node("relay", url, || {
@@ -431,12 +379,8 @@ pub async fn relays(store: &PgStore, now: i64) -> Result<Graph> {
 }
 
 /// One title's releases (D44 groups): the title, its qualities, the most seeded releases, and
-/// the languages, release groups and seasons they share. None for an unknown media.
-pub async fn media(store: &PgStore, media_id: i64, now: i64) -> Result<Option<Graph>> {
-    let q = SearchQuery::default();
-    let Some(r) = store.media_releases(media_id, &q, now).await? else {
-        return Ok(None);
-    };
+/// the languages, release groups and seasons they share.
+pub(crate) fn media_graph(media_id: i64, r: MediaReleases) -> Graph {
     let mut b = Builder::new("media");
     let title = r.media.as_ref().map_or_else(String::new, |m| match m.year {
         Some(y) => format!("{} ({y})", m.title),
@@ -523,7 +467,7 @@ pub async fn media(store: &PgStore, media_id: i64, now: i64) -> Result<Option<Gr
             b.edge(rn, sn, 1.0, "season");
         }
     }
-    Ok(Some(b.done()))
+    b.done()
 }
 
 fn source_label(s: LivenessSource) -> &'static str {
@@ -532,57 +476,68 @@ fn source_label(s: LivenessSource) -> &'static str {
         LivenessSource::Http => "an HTTP tracker",
         LivenessSource::Dht => "the DHT (peer estimate)",
         LivenessSource::DhtValues => "the DHT (peers found)",
+        LivenessSource::Discovery => "the DHT crawler (peers known when it fetched the metadata)",
         LivenessSource::None => "nobody",
     }
 }
 
+/// Counts of source `discovery`: no check gave them. There may have been one that nobody answered. The
+/// same words as on the detail pages (`atDiscovery` in swarm-card.js and Labels.kt).
+fn at_discovery(peers: u32) -> String {
+    let s = if peers == 1 { "" } else { "s" };
+    format!("{peers} peer{s} known when its metadata was fetched; no seed check has answered yet")
+}
+
+/// What the seed checks know of a torrent, for its node of the swarm graph.
+fn seed_lines(live: Option<&Liveness>, now: i64) -> Vec<String> {
+    let Some(l) = live.filter(|l| l.source != LivenessSource::Discovery) else {
+        return vec![match live.and_then(|l| l.dht_peers_est) {
+            Some(p) => at_discovery(p),
+            None => "not checked yet".into(),
+        }];
+    };
+    let mut detail = Vec::new();
+    if let Some(sd) = l.seeders {
+        detail.push(format!(
+            "{sd} seeders, {} leechers",
+            l.leechers.unwrap_or(0)
+        ));
+    }
+    if let Some(c) = l.completed {
+        detail.push(format!("{c} downloads completed"));
+    }
+    detail.push(format!("best answer from {}", source_label(l.source)));
+    detail.push(format!(
+        "{} trackers answered, {} failed, {} h ago",
+        l.trackers_ok,
+        l.trackers_failed,
+        (now - l.checked_at).max(0) / 3600
+    ));
+    detail
+}
+
 /// One torrent and where its peers are counted: its trackers (state of the server's checker),
-/// the DHT, and who published it. None for an unknown infohash.
-pub async fn swarm(
-    store: &PgStore,
-    liveness: &LivenessService,
+/// the DHT, and who published it. `tracker_state`: (failures, backing off) of a tracker the
+/// seed checker has asked.
+pub(crate) async fn swarm_from(
+    data: &impl GraphData,
+    d: TorrentDetail,
+    tracker_state: impl Fn(&str) -> Option<(u32, bool)>,
     infohash: &str,
     now: i64,
-) -> Result<Option<Graph>> {
-    let Some(d) = store.torrent_detail(infohash, now).await? else {
-        return Ok(None);
-    };
+) -> Result<Graph> {
     let mut b = Builder::new("swarm");
     let live = d.liveness.as_ref();
     let s = &d.summary;
     let t = b
-        .node("torrent", infohash, || {
-            let mut detail = Vec::new();
-            match live {
-                Some(l) => {
-                    if let Some(sd) = l.seeders {
-                        detail.push(format!(
-                            "{sd} seeders, {} leechers",
-                            l.leechers.unwrap_or(0)
-                        ));
-                    }
-                    if let Some(c) = l.completed {
-                        detail.push(format!("{c} downloads completed"));
-                    }
-                    detail.push(format!("best answer from {}", source_label(l.source)));
-                    detail.push(format!(
-                        "{} trackers answered, {} failed, {} h ago",
-                        l.trackers_ok,
-                        l.trackers_failed,
-                        (now - l.checked_at).max(0) / 3600
-                    ));
-                }
-                None => detail.push("not checked yet".into()),
-            }
-            GraphNode {
-                detail,
-                ..node(
-                    infohash,
-                    "torrent",
-                    s.title.clone(),
-                    f64::from(live.and_then(|l| l.best_peers()).unwrap_or(0)),
-                )
-            }
+        .node("torrent", infohash, || GraphNode {
+            detail: seed_lines(live, now),
+            ..node(
+                infohash,
+                "torrent",
+                s.title.clone(),
+                f64::from(live.and_then(|l| l.best_peers()).unwrap_or(0)),
+            )
         })
         .expect("first node");
     let (trackers, fallback) = if d.trackers.is_empty() {
@@ -597,7 +552,7 @@ pub async fn swarm(
         (d.trackers.clone(), false)
     };
     for url in &trackers {
-        let state = liveness.tracker_state(url);
+        let state = tracker_state(url);
         let Some(n) = b.node("tracker", url, || {
             let mut detail = Vec::new();
             if fallback {
@@ -635,9 +590,10 @@ pub async fn swarm(
         l.dht_peers_est.is_some()
             || matches!(l.source, LivenessSource::Dht | LivenessSource::DhtValues)
     }) && let Some(n) = b.node("dht", "dht", || GraphNode {
-        detail: vec![match l.dht_peers_est {
-            Some(p) => format!("≈ {p} peers (BEP 33 estimate)"),
-            None => "asked, no estimate".into(),
+        detail: vec![match (l.source, l.dht_peers_est) {
+            (LivenessSource::Discovery, Some(p)) => at_discovery(p),
+            (_, Some(p)) => format!("≈ {p} peers (BEP 33 estimate)"),
+            (_, None) => "asked, no estimate".into(),
         }],
         ..node(
             "dht",
@@ -655,7 +611,7 @@ pub async fn swarm(
         .filter(|e| seen.insert(e.pubkey.clone()))
         .map(|e| e.pubkey.clone())
         .collect();
-    let who = people(store.pool(), &pks).await?;
+    let who = data.people(&pks).await?;
     for e in &d.events {
         let w = who.get(&e.pubkey);
         let Some(n) = b.node("pk", &e.pubkey, || GraphNode {
@@ -675,7 +631,7 @@ pub async fn swarm(
         };
         b.edge(n, t, 1.0, "published");
     }
-    Ok(Some(b.done()))
+    Ok(b.done())
 }
 
 #[cfg(test)]
@@ -702,6 +658,36 @@ mod tests {
         let g = b.done();
         assert_eq!(g.nodes.len(), MAX_GRAPH_NODES);
         assert!(g.truncated);
+    }
+
+    /// Peers known when a crawler fetched the metadata are not shown as the answer of a check.
+    #[test]
+    fn peers_seen_at_discovery_are_not_a_check() {
+        let l = |source, peers| Liveness {
+            infohash: "ab".repeat(20),
+            seeders: None,
+            leechers: None,
+            completed: None,
+            dht_peers_est: peers,
+            source,
+            trackers_ok: 0,
+            trackers_failed: 0,
+            checked_at: 0,
+            expires_at: 0,
+        };
+        assert_eq!(seed_lines(None, 7200), ["not checked yet"]);
+        assert_eq!(
+            seed_lines(Some(&l(LivenessSource::Discovery, Some(3))), 7200),
+            ["3 peers known when its metadata was fetched; no seed check has answered yet"]
+        );
+        assert!(at_discovery(1).starts_with("1 peer known"));
+        assert_eq!(
+            seed_lines(Some(&l(LivenessSource::Dht, Some(3))), 7200),
+            [
+                "best answer from the DHT (peer estimate)",
+                "0 trackers answered, 0 failed, 2 h ago"
+            ]
+        );
     }
 
     #[test]

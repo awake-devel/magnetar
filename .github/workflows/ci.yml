@@ -1,7 +1,8 @@
 # fmt, clippy -D warnings and the workspace tests against Postgres 18 (ARCHITECTURE.md §10, D39).
 # Network tests against real relays and trackers stay #[ignore]: run them locally with
-# scripts/test.sh --ignored. The Android app is not built here (plain Gradle since D79, but the
-# release key is local; scripts/build-android.sh).
+# scripts/test.sh --ignored. The web UI's Deno checks (docs/WEB.md) and the Android unit tests
+# with a debug build run here too; release APKs are not built here (the release key is local,
+# scripts/build-android.sh).
 name: ci
 
 on:
@@ -25,6 +26,8 @@ env:
   # CI checks is what ships: same version as the Dockerfile's builder image and release.yml.
   # Bump all three on purpose (the fmt job checks the Dockerfile agrees).
   RUST_TOOLCHAIN: "1.99.0"
+  # The official npm package of the deno binary, pinned like the Rust toolchain.
+  DENO_VERSION: "2.9.10"
 
 jobs:
   fmt:
@@ -42,6 +45,16 @@ jobs:
         run: |
           grep -Eq "^ARG RUST_IMAGE=rust:${RUST_TOOLCHAIN//./\\.}-" Dockerfile ||
             { echo "::error::Dockerfile RUST_IMAGE is not rust:$RUST_TOOLCHAIN (bump RUST_TOOLCHAIN in ci.yml and release.yml with it)"; exit 1; }
+
+  scripts:
+    # scripts/backup.sh with stub commands: no Docker, no database.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: TMPDIR="$RUNNER_TEMP" sh scripts/backup_test.sh
+      - run: TMPDIR="$RUNNER_TEMP" sh scripts/release_test.sh
 
   test:
     runs-on: ubuntu-24.04
@@ -80,6 +93,38 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: test
         run: cargo test --workspace --all-features
+
+  web:
+    # The browser client: lint, type check and unit tests. No Postgres, no server.
+    runs-on: ubuntu-24.04
+    env:
+      DENO_NO_UPDATE_CHECK: 1
+    defaults:
+      run:
+        working-directory: crates/server/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Deno
+        run: sudo npm install --global "deno@$DENO_VERSION"
+      - run: deno lint
+      - run: deno task check
+      - run: deno task test
+
+  android:
+    # Gradle directly, not scripts/build-android.sh: that one creates a release key and builds
+    # release APKs. The debug key is Gradle's own. The SDK and JDK come with the runner image.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests and debug build
+        working-directory: android
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
   docker:
     # Build the image for amd64 without pushing, so Dockerfile breakage shows up on PRs.

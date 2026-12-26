@@ -30,6 +30,18 @@ impl ClientError {
         matches!(self, ClientError::Fatal(_))
     }
 
+    /// Refused because of what the body holds: a smaller piece of it may pass. Any other
+    /// refusal (404, 405, …) comes from the route or a proxy in front of it.
+    pub fn refuses_body(&self) -> bool {
+        matches!(
+            self,
+            ClientError::Rejected {
+                status: 400 | 413 | 422,
+                ..
+            }
+        )
+    }
+
     /// Worth sending the same request again later.
     pub fn is_retryable(&self) -> bool {
         matches!(self, ClientError::Retry(_))
@@ -55,8 +67,9 @@ impl std::fmt::Debug for Client {
     }
 }
 
-/// Per request: large uploads may take a while on a slow uplink.
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// Per request: large uploads may take a while on a slow uplink. The server gives an upload longer
+/// (`fleet::UPLOAD_TIMEOUT`).
+pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Client {
     pub fn new(base: &str, token: &str) -> anyhow::Result<Self> {

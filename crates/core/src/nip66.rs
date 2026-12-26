@@ -315,12 +315,12 @@ pub async fn discover<S: Store + ?Sized>(
             open += 1;
             open <= cfg.max_new_open
         });
-    for c in fresh.take(cfg.max_new) {
-        if let Err(e) = store.upsert_relay(&c.url, SOURCE).await {
-            push_error(&mut report, &c.url, &e.to_string());
-            break;
-        }
-        report.inserted += 1;
+    let fresh: Vec<(&str, &str)> = (fresh.take(cfg.max_new))
+        .map(|c| (c.url.as_str(), SOURCE))
+        .collect();
+    match store.upsert_relays(&fresh).await {
+        Ok(()) => report.inserted += fresh.len() as u64,
+        Err(e) => push_error(&mut report, "new relays", &e.to_string()),
     }
     report.duration_ms = started.elapsed().as_millis() as u64;
     Ok(report)

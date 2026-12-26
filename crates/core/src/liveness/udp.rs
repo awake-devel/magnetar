@@ -6,6 +6,9 @@
 //! per minute per tracker instead of one per batch. Responses are positional; trackers silently
 //! truncate at 75 entries, so a missing tail entry is `None`.
 //!
+//! The destination budget ([`crate::netbudget`]) is asked before every datagram, not only when the
+//! socket is opened: the socket outlives the budget's window. Refused, it stays open.
+//!
 //! The tracker's host is resolved through the shared address policy (D112): a tracker whose
 //! name or literal points at loopback, the LAN, the tailnet or another non-public address gets
 //! [`Error::Refused`] and no datagram, and the socket is connected to the checked address.
@@ -17,6 +20,8 @@ use tokio::net::UdpSocket;
 
 use crate::error::{Error, Result};
 use crate::netaddr::AddrPolicy;
+use crate::netbudget;
+use crate::netledger::{self, Class};
 
 pub const UDP_SCRAPE_BATCH: usize = 74;
 
@@ -80,8 +85,8 @@ impl UdpTracker {
     }
 
     /// One scrape request for at most [`UDP_SCRAPE_BATCH`] hashes (a longer chunk is cut by
-    /// the tracker: its tail comes back `None`). On any error the socket and connection id are
-    /// dropped, so the next call starts over with a fresh lookup and connect.
+    /// the tracker: its tail comes back `None`). On any error but [`Error::Budget`] the socket
+    /// and connection id are dropped, so the next call starts over with a fresh lookup and connect.
     pub async fn scrape_chunk(
         &mut self,
         chunk: &[[u8; 20]],
@@ -91,7 +96,7 @@ impl UdpTracker {
             return Ok(Vec::new());
         }
         let res = self.try_scrape(chunk, timeout).await;
-        if res.is_err() {
+        if res.as_ref().is_err_and(|e| !matches!(e, Error::Budget(_))) {
             self.sock = None;
             self.conn = None;
         }
@@ -206,8 +211,12 @@ async fn request(
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 2048];
+    let from = sock.local_addr().map_err(net(tracker))?;
+    let to = sock.peer_addr().map_err(net(tracker))?;
     for _ in 0..ATTEMPTS {
+        netbudget::resend_until(tracker, to.ip(), netbudget::wait_share(timeout)).await?;
         sock.send(req).await.map_err(net(tracker))?;
+        netledger::global().udp(Class::Tracker, from.port(), to);
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let n = match tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await {

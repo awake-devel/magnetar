@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use magnetar_core::api::*;
 use magnetar_core::downloads::Downloader;
 use magnetar_core::error::Error;
+use magnetar_core::hash::InfoHash;
 use magnetar_core::ingest::{self, IngestOutcome};
 use magnetar_core::liveness;
 use magnetar_core::model::*;
@@ -24,11 +25,15 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::liveness::{LivenessService, PRIO_SEARCH, PRIO_VIEWED};
+use crate::db::liveness::Boost;
+use crate::db::nostr::detail;
+use crate::db::probes::{self, corrections};
+use crate::db::tmdb::Tmdb;
+use crate::db::user::json_u8;
+use crate::liveness::LivenessService;
 use crate::stats::StatsService;
-use crate::store::{PgStore, json_u8};
-use crate::tmdb::Tmdb;
-use crate::{graphs, stats};
+use crate::store::PgStore;
+use crate::{db, stats};
 
 /// Longest a poster request waits for a first download from TMDB.
 pub const POSTER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,9 +41,28 @@ pub const POSTER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 pub const POSTER_MAX_AGE: u32 = 7 * 86400;
 
 pub const BODY_LIMIT: usize = 8 << 20;
+/// Every request but the uploads of workers.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// A cached trust score older than this is recomputed on read.
 pub const TRUST_MAX_AGE: i64 = 6 * 3600;
+
+/// How long a request may take before it is answered with 408 and dropped.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadlines {
+    /// Every request but the uploads of workers; for those, until their body is read.
+    pub request: Duration,
+    /// An upload of a worker. What it writes goes on after that ([`crate::fleet::UPLOAD_TIMEOUT`]).
+    pub upload: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            request: REQUEST_TIMEOUT,
+            upload: crate::fleet::UPLOAD_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -64,6 +88,7 @@ pub struct AppState {
     pub web: Option<Arc<crate::web::WebState>>,
     /// Background loops that died before shutdown (D147); any makes `/health` "degraded".
     pub daemons: crate::supervise::DaemonHealth,
+    pub deadlines: Deadlines,
 }
 
 impl AppState {
@@ -83,7 +108,13 @@ impl AppState {
             crawlmap: Arc::default(),
             web: None,
             daemons: Default::default(),
+            deadlines: Deadlines::default(),
         }
+    }
+
+    pub fn with_deadlines(mut self, d: Deadlines) -> Self {
+        self.deadlines = d;
+        self
     }
 
     pub fn with_web(mut self, w: Option<Arc<crate::web::WebState>>) -> Self {
@@ -348,20 +379,23 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/downloads/{id}/{action}", post(download_action))
         .route("/relay", get(crate::relay::ws_handler))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
+    let deadline = |d| TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, d);
     // Worker endpoints (D96): their own token check and a larger body limit (info dicts).
-    let workers = crate::fleet::routes()
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::fleet::worker_auth,
-        ))
-        .layer(DefaultBodyLimit::max(crate::fleet::BODY_LIMIT))
-        .layer(RequestBodyLimitLayer::new(crate::fleet::BODY_LIMIT));
+    let of_workers = |routes: Router<AppState>| {
+        routes
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::fleet::worker_auth,
+            ))
+            .layer(DefaultBodyLimit::max(crate::fleet::BODY_LIMIT))
+            .layer(RequestBodyLimitLayer::new(crate::fleet::BODY_LIMIT))
+    };
     let mut app = Router::new()
         .route("/health", get(health))
         .merge(protected)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
-        .merge(workers);
+        .merge(of_workers(crate::fleet::routes()));
     // The web UI (D132) and its sign-in routes (D133), outside the bearer middleware; the
     // sign-in body has its own 1 KiB limit.
     if state.web.is_some() {
@@ -373,12 +407,11 @@ pub fn router(state: AppState) -> Router {
                 )),
         );
     }
+    let uploads = of_workers(crate::fleet::upload_routes());
     app.fallback(crate::web::fallback)
+        .layer(deadline(state.deadlines.request))
+        .merge(uploads.layer(deadline(state.deadlines.upload)))
         .layer(middleware::from_fn(security_headers))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
-        ))
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state)
 }
@@ -588,7 +621,7 @@ async fn search_post(
 async fn search_and_boost(st: &AppState, q: &SearchQuery) -> ApiResult<Json<SearchPage>> {
     let page = st.store.search(q, magnetar_core::now()).await?;
     st.liveness
-        .boost(page.hits.iter().map(|h| h.infohash.as_str()), PRIO_SEARCH);
+        .boost(page.hits.iter().map(|h| h.infohash.as_str()), Boost::Shown);
     Ok(Json(page))
 }
 
@@ -622,7 +655,7 @@ async fn facets(
     }
     let field = field.ok_or_else(|| ApiError::bad_request("field is required"))?;
     st.store
-        .facets(&q, &field, size, magnetar_core::now())
+        .facets(&q, &field, size)
         .await?
         .map(Json)
         .ok_or_else(index_unavailable)
@@ -632,7 +665,7 @@ fn index_unavailable() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "search_index_unavailable",
-        "the search index is disabled or still building",
+        "the search index is still being built",
     )
 }
 
@@ -648,7 +681,7 @@ async fn facet_set(
         n => n as usize,
     };
     st.store
-        .facet_set_sized(&r.query, &r.fields, size, &r.sizes, magnetar_core::now())
+        .facet_set_sized(&r.query, &r.fields, size, &r.sizes)
         .await?
         .map(Json)
         .ok_or_else(index_unavailable)
@@ -697,6 +730,11 @@ fn infohash_param(s: &str) -> ApiResult<String> {
     }
 }
 
+/// [`infohash_param`] as the bytes the store takes.
+fn hash_param(s: &str) -> ApiResult<InfoHash> {
+    Ok(infohash_param(s)?.parse()?)
+}
+
 fn pubkey_param(s: &str) -> ApiResult<String> {
     Ok(parse_pubkey(s)?)
 }
@@ -712,7 +750,7 @@ async fn torrent(
         .torrent_detail(&ih, now)
         .await?
         .ok_or_else(|| ApiError::not_found("unknown infohash"))?;
-    st.liveness.boost([ih.as_str()], PRIO_VIEWED);
+    st.liveness.boost([ih.as_str()], Boost::Opened);
     // Cached TMDB fields only; anything missing is fetched in the background (D42).
     if let (Some(t), Some(m)) = (&st.tmdb, d.media.as_mut()) {
         t.decorate(m, now).await;
@@ -732,14 +770,16 @@ fn probe_fix_error(e: crate::probe_fix::FixError) -> ApiError {
     }
 }
 
-/// The effective probe of a torrent after a correction write: the detail's `probe`.
-async fn probe_answer(st: &AppState, ih: &str, now: i64) -> ApiResult<Json<ProbeInfo>> {
-    st.store
-        .torrent_detail(ih, now)
-        .await?
-        .and_then(|d| d.probe)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found("no probe for this torrent"))
+/// The effective probe of a torrent after a correction write: what its detail shows as `probe`.
+async fn probe_answer(st: &AppState, hash: InfoHash) -> ApiResult<Json<ProbeInfo>> {
+    let pool = &st.store.pools().user;
+    let none = || ApiError::not_found("no probe for this torrent");
+    let shown = detail::torrent_detail(pool, &hash).await;
+    let d = (shown.map_err(store_error)?)
+        .filter(|d| d.has_dict)
+        .ok_or_else(none)?;
+    let probe = probes::probe_for(pool, hash, d.files()).await;
+    probe.map_err(store_error)?.map(Json).ok_or_else(none)
 }
 
 /// `POST /api/v1/torrents/{infohash}/probe/corrections` (D130, docs/API.md "Track
@@ -749,13 +789,14 @@ async fn probe_corrections(
     Path(infohash): Path<String>,
     body: Result<Json<ProbeCorrectionRequest>, JsonRejection>,
 ) -> ApiResult<Json<ProbeInfo>> {
-    let ih = infohash_param(&infohash)?;
+    let hash = hash_param(&infohash)?;
     let Json(req) = body?;
-    let now = magnetar_core::now();
-    crate::probe_fix::correct(st.store.pool(), &ih, &req, now)
+    corrections::correct(&st.store.pools().user, hash, &req)
         .await
         .map_err(probe_fix_error)?;
-    probe_answer(&st, &ih, now).await
+    let answer = probe_answer(&st, hash).await;
+    st.store.wake_search_index();
+    answer
 }
 
 /// `GET /api/v1/probe/file-kinds` (D137): the label catalogue of the file-kind filter, static
@@ -769,11 +810,13 @@ async fn probe_correction_delete(
     State(st): State<AppState>,
     Path((infohash, id)): Path<(String, i64)>,
 ) -> ApiResult<Json<ProbeInfo>> {
-    let ih = infohash_param(&infohash)?;
-    crate::probe_fix::remove(st.store.pool(), &ih, id)
+    let hash = hash_param(&infohash)?;
+    corrections::remove(&st.store.pools().user, hash, id)
         .await
         .map_err(probe_fix_error)?;
-    probe_answer(&st, &ih, magnetar_core::now()).await
+    let answer = probe_answer(&st, hash).await;
+    st.store.wake_search_index();
+    answer
 }
 
 /// `GET /api/v1/media/{id}/poster`: the cached TMDB poster (w342), never a redirect to TMDB.
@@ -851,7 +894,9 @@ async fn refresh_liveness(
     let checked = st.liveness.check_forced(&permit, &ih, trackers, now).await;
     drop(permit);
     if let Some(l) = &checked {
-        crate::liveness::put_one(st.store.pool(), l, crate::liveness::Expiry::Scheduled).await?;
+        let (pool, dht) = (&st.store.pools().crawl, st.liveness.config().use_dht);
+        let stored = db::liveness::record_forced(pool, dht, l).await;
+        stored.map_err(store_error)?;
     }
     // What is stored now: the next due time as `expires_at`, or the previous answer when this
     // check got none (D45).
@@ -860,7 +905,7 @@ async fn refresh_liveness(
         (None, None) => Err(ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "timeout",
-            "the seed check took too long",
+            "the seed check took too long, or the server had no room for it; try again later",
         )),
     }
 }
@@ -886,57 +931,60 @@ async fn liveness_history(
     Path(infohash): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> ApiResult<Json<LivenessHistory>> {
-    let ih = infohash_param(&infohash)?;
-    let mut days = crate::liveness::HISTORY_KEEP_DAYS;
+    let hash = hash_param(&infohash)?;
+    let mut days = db::liveness::HISTORY_DAYS;
     for (k, v) in url::form_urlencoded::parse(raw.as_deref().unwrap_or_default().as_bytes()) {
         if k == "days" {
             days = parse_num(&k, &v)?;
         }
     }
-    crate::liveness::history(st.store.pool(), &ih, days, magnetar_core::now())
-        .await?
+    let history = db::liveness::history(&st.store.pools().user, hash, days).await;
+    (history.map_err(store_error)?)
         .map(Json)
         .ok_or_else(|| ApiError::not_found("unknown infohash"))
 }
 
-/// One NIP-01 style verdict per event (shared with the relay endpoint).
-pub async fn ingest_one(store: &PgStore, raw: RawEvent, now: i64) -> BatchResult {
-    let id = raw.id.clone();
-    match ingest::ingest_into(store, raw, now).await {
-        Ok(IngestOutcome::Inserted) => BatchResult {
-            id,
-            accepted: true,
-            duplicate: false,
-            message: String::new(),
-        },
-        Ok(IngestOutcome::Duplicate) => BatchResult {
-            id,
-            accepted: true,
-            duplicate: true,
-            message: "duplicate: already have this event".into(),
-        },
-        Ok(IngestOutcome::Rejected(r)) => BatchResult {
-            id,
-            accepted: false,
-            duplicate: false,
-            message: r.ok_message().into(),
-        },
-        Err(Error::Rejected(r)) => BatchResult {
-            id,
-            accepted: false,
-            duplicate: false,
-            message: r.ok_message().into(),
-        },
+/// The NIP-01 style verdict on one event.
+fn verdict(id: &str, outcome: IngestOutcome) -> BatchResult {
+    let (accepted, duplicate, message) = match outcome {
+        IngestOutcome::Inserted => (true, false, String::new()),
+        IngestOutcome::Duplicate => (true, true, "duplicate: already have this event".into()),
+        IngestOutcome::Rejected(r) => (false, false, r.ok_message().into()),
+    };
+    BatchResult {
+        id: id.into(),
+        accepted,
+        duplicate,
+        message,
+    }
+}
+
+/// The verdicts on one page of events ([`ingest::pages`]), in their order. A page the store could
+/// not write is refused as a whole, each event with the error.
+async fn ingest_events(store: &PgStore, page: &[RawEvent], now: i64) -> Vec<BatchResult> {
+    match store.ingest_page(page, now).await {
+        Ok(outcomes) => (page.iter().zip(outcomes))
+            .map(|(e, o)| verdict(&e.id, o))
+            .collect(),
         Err(e) => {
-            tracing::warn!("ingest {id}: {e}");
-            BatchResult {
-                id,
-                accepted: false,
-                duplicate: false,
-                message: format!("error: {}", client_message(&e)),
-            }
+            tracing::warn!("ingest of {} events: {e}", page.len());
+            let message = format!("error: {}", client_message(&e));
+            (page.iter())
+                .map(|ev| BatchResult {
+                    id: ev.id.clone(),
+                    accepted: false,
+                    duplicate: false,
+                    message: message.clone(),
+                })
+                .collect()
         }
     }
+}
+
+/// One event (the relay endpoint).
+pub async fn ingest_one(store: &PgStore, raw: RawEvent, now: i64) -> BatchResult {
+    let mut results = ingest_events(store, std::slice::from_ref(&raw), now).await;
+    results.pop().expect("one verdict for one event")
 }
 
 async fn batch(
@@ -953,8 +1001,8 @@ async fn batch(
     }
     let now = magnetar_core::now();
     let mut results = Vec::with_capacity(req.events.len());
-    for raw in req.events {
-        results.push(ingest_one(&st.store, raw, now).await);
+    for page in ingest::pages(&req.events) {
+        results.extend(ingest_events(&st.store, page, now).await);
     }
     Ok(Json(BatchResponse { results }))
 }
@@ -963,27 +1011,24 @@ async fn stats(State(st): State<AppState>) -> ApiResult<Json<StatsResponse>> {
     let store = st.store.stats().await?;
     let crawler = st.crawler.lock().unwrap().clone();
     let search_index = st.store.search_index_status().await;
-    let liveness = match st.liveness.stats(&st.store, magnetar_core::now()).await {
+    let liveness = match st.liveness.stats(&st.store).await {
         Ok(l) => Some(l),
         Err(e) => {
             tracing::warn!("stats: liveness: {e}");
             None
         }
     };
-    let workers = st.fleet.stats(st.store.pool(), magnetar_core::now()).await;
-    let probe_backfill = st
-        .fleet
-        .backfill_stats(st.store.pool(), magnetar_core::now())
-        .await;
+    let (pool, now) = (&st.store.pools().user, magnetar_core::now());
+    let workers = st.fleet.stats(pool, now).await;
+    let probe_backfill = st.fleet.backfill_stats(pool, now).await;
     // D130: always Some on this server (zero counts included).
-    let probe_corrections =
-        match crate::probe_fix::stats(st.store.pool(), magnetar_core::now()).await {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::warn!("stats: probe corrections: {e}");
-                None
-            }
-        };
+    let probe_corrections = match corrections::stats(&st.store.pools().user).await {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("stats: probe corrections: {e}");
+            None
+        }
+    };
     Ok(Json(StatsResponse {
         store,
         crawler,
@@ -1051,8 +1096,8 @@ async fn timeseries(
             _ => {}
         }
     }
-    let s = stats::timeseries(
-        st.store.pool(),
+    let s = db::stats::timeseries(
+        &st.store.pools().user,
         &st.stats,
         &metrics,
         &bucket,
@@ -1065,14 +1110,20 @@ async fn timeseries(
 
 /// `GET /api/v1/stats/health` (D47): seed checks, index backlog, relays, crawler.
 async fn stats_health(State(st): State<AppState>) -> ApiResult<Json<StatsHealth>> {
-    let h = stats::health(
-        &st.store,
-        &st.stats,
-        &st.liveness,
-        &st.crawler,
-        magnetar_core::now(),
-    )
-    .await?;
+    // What the database does not know; asked only when the answer is not cached.
+    let rest = async {
+        let liveness = match st.liveness.stats(&st.store).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::warn!("stats health: liveness: {e}");
+                None
+            }
+        };
+        let index = st.store.search_index_status().await;
+        (liveness, index, st.crawler.lock().unwrap().clone())
+    };
+    let pool = &st.store.pools().user;
+    let h = db::stats::health(pool, &st.stats, magnetar_core::now(), rest).await?;
     Ok(Json((*h).clone()))
 }
 
@@ -1098,7 +1149,7 @@ fn store_error(e: sqlx::Error) -> ApiError {
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "store",
-        crate::dht::persist::error_class(&e),
+        crate::db::errors::error_class(&e),
     )
 }
 
@@ -1106,12 +1157,8 @@ fn store_error(e: sqlx::Error) -> ApiError {
 async fn stats_sources(State(st): State<AppState>) -> ApiResult<Json<CrawlSources>> {
     let now = magnetar_core::now();
     let machines = crawl_machines(&st.liveness, &st.fleet, now);
-    let s = st
-        .crawlmap
-        .sources(st.store.pool(), machines, now)
-        .await
-        .map_err(store_error)?;
-    Ok(Json(s))
+    let s = db::crawlmap::sources(&st.crawlmap, &st.store.pools().user, machines, now).await;
+    Ok(Json(s.map_err(store_error)?))
 }
 
 /// `GET /api/v1/stats/map?layer=dht|nostr&window=day|all` (D103).
@@ -1140,12 +1187,9 @@ async fn stats_map(
             _ => {}
         }
     }
-    let m = st
-        .crawlmap
-        .map(st.store.pool(), layer, day, magnetar_core::now())
-        .await
-        .map_err(store_error)?;
-    Ok(Json(m))
+    let pool = &st.store.pools().user;
+    let m = db::crawlmap::map(&st.crawlmap, pool, layer, day, magnetar_core::now()).await;
+    Ok(Json(m.map_err(store_error)?))
 }
 
 /// A graph through the shared cache; None (unknown media/infohash) answers 404.
@@ -1170,7 +1214,9 @@ where
 async fn graph_wot(State(st): State<AppState>) -> ApiResult<Json<Graph>> {
     let store = st.store.clone();
     cached_graph(&st.stats.graphs, "wot".into(), || async move {
-        graphs::wot(&store).await.map(Some)
+        let pool = &store.pools().user;
+        let g = db::graphs::wot(pool, store.ranked_publishers()).await;
+        g.map(Some)
     })
     .await
 }
@@ -1178,7 +1224,9 @@ async fn graph_wot(State(st): State<AppState>) -> ApiResult<Json<Graph>> {
 async fn graph_relays(State(st): State<AppState>) -> ApiResult<Json<Graph>> {
     let store = st.store.clone();
     cached_graph(&st.stats.graphs, "relays".into(), || async move {
-        graphs::relays(&store, magnetar_core::now()).await.map(Some)
+        let (pool, now) = (&store.pools().user, magnetar_core::now());
+        let g = db::graphs::relays(pool, store.ranked_publishers(), now).await;
+        g.map(Some)
     })
     .await
 }
@@ -1186,7 +1234,10 @@ async fn graph_relays(State(st): State<AppState>) -> ApiResult<Json<Graph>> {
 async fn graph_media(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Graph>> {
     let store = st.store.clone();
     cached_graph(&st.stats.graphs, format!("media/{id}"), || async move {
-        graphs::media(&store, id, magnetar_core::now()).await
+        // The releases come from the search: an unknown title has none, and is a 404.
+        let q = SearchQuery::default();
+        let releases = store.media_releases(id, &q, magnetar_core::now()).await?;
+        Ok(releases.map(|r| db::graphs::media(id, r)))
     })
     .await
 }
@@ -1198,13 +1249,26 @@ async fn graph_swarm(
     let ih = infohash_param(&infohash)?;
     let (store, live) = (st.store.clone(), st.liveness.clone());
     cached_graph(&st.stats.swarms, format!("swarm/{ih}"), || async move {
-        graphs::swarm(&store, &live, &ih, magnetar_core::now()).await
+        let now = magnetar_core::now();
+        let Some(d) = store.torrent_detail(&ih, now).await? else {
+            return Ok(None);
+        };
+        let (pool, publishers) = (&store.pools().user, store.ranked_publishers());
+        let tracker = |url: &str| live.tracker_state(url);
+        let g = db::graphs::swarm(pool, publishers, d, tracker, &ih, now).await;
+        g.map(Some)
     })
     .await
 }
 
+/// The relays as the owner sees and edits them: on the user pool, like every edit of the owner.
+async fn relay_list(st: &AppState) -> ApiResult<Json<Vec<RelayInfo>>> {
+    let list = db::nostr::relays::list(&st.store.pools().user).await;
+    Ok(Json(list.map_err(store_error)?))
+}
+
 async fn relays(State(st): State<AppState>) -> ApiResult<Json<Vec<RelayInfo>>> {
-    Ok(Json(st.store.list_relays().await?))
+    relay_list(&st).await
 }
 
 async fn set_relay(
@@ -1214,9 +1278,14 @@ async fn set_relay(
     let Json(u) = body?;
     let url = relayurl::normalize_relay(&u.url, true)
         .ok_or_else(|| ApiError::bad_request(format!("not a usable relay url: {}", u.url)))?;
-    st.store.upsert_relay(&url, "manual").await?;
+    let added = async {
+        let mut tx = db::pools::begin_write(&st.store.pools().user).await?;
+        db::nostr::relays::add_relays(&mut *tx, &[(&url, "manual")]).await?;
+        tx.commit().await
+    };
+    added.await.map_err(store_error)?;
     st.store.set_relay_enabled(&url, u.enabled).await?;
-    Ok(Json(st.store.list_relays().await?))
+    relay_list(&st).await
 }
 
 async fn trust_of(
@@ -1225,14 +1294,15 @@ async fn trust_of(
 ) -> ApiResult<Json<TrustScore>> {
     let pk = pubkey_param(&pubkey)?;
     let now = magnetar_core::now();
-    let gv = st.store.graph_version().await?;
-    if let Some(s) = st.store.get_trust(&pk).await?
+    let store = st.store.scoring_for_a_request();
+    let gv = store.graph_version().await?;
+    if let Some(s) = store.get_trust(&pk).await?
         && s.graph_version >= gv
         && now - s.computed_at < TRUST_MAX_AGE
     {
         return Ok(Json(s));
     }
-    Ok(Json(trust::score_publisher(&*st.store, &pk, now).await?))
+    Ok(Json(trust::score_publisher(&store, &pk, now).await?))
 }
 
 async fn read_trust_settings(store: &PgStore) -> ApiResult<TrustSettings> {
@@ -1285,8 +1355,6 @@ async fn set_override(
     let Json(req) = body?;
     let pk = pubkey_param(&pubkey)?;
     st.store.set_override(&pk, req.action).await?;
-    // Cached scores (and denormalised torrent trust) are refreshed by the trust daemon.
-    st.store.bump_graph_version().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1383,6 +1451,16 @@ async fn poll_saved_searches(
         .filter(|s| (all || s.notify) && (ids.is_empty() || ids.contains(&s.id)))
         .collect();
     let now = magnetar_core::now();
+    // A client keeps the watermark of the newest hit: it must not pass torrents the index does
+    // not hold yet. The next poll with the same one finds them.
+    if let Some(watermark) = since
+        && !st.store.search_covers_all()
+    {
+        return Ok(Json(SavedSearchPoll {
+            watermark,
+            results: Vec::new(),
+        }));
+    }
     let poll =
         magnetar_core::notify::new_hits_since(&*st.store, searches, since, adult, now).await?;
     Ok(Json(poll))

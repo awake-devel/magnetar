@@ -20,7 +20,7 @@ use crate::enrich::method;
 /// IDs found for one torrent. Season/episode come from a TMDB episode link.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StrongIds {
-    /// `tt` + at least 7 digits.
+    /// `tt` + at least 7 digits, a number [`imdb_num`] accepts.
     pub imdb: Option<String>,
     pub tmdb_movie: Option<u32>,
     pub tmdb_tv: Option<u32>,
@@ -174,6 +174,7 @@ pub fn imdb_id(s: &str) -> Option<String> {
                     .as_bytes()
                     .get(after)
                     .is_none_or(|b| !b.is_ascii_digit())
+                && imdb_in_range(n)
             {
                 return Some(format_imdb(n));
             }
@@ -188,9 +189,17 @@ pub fn format_imdb(n: u64) -> String {
     format!("tt{n:07}")
 }
 
-/// Numeric part of `tt0123456`.
+/// Numbers that can be an IMDb id: 1 to 2,147,483,647, what the database column holds. Tags carry
+/// `tt0000000` and `tt9999999999`; both count as no id.
+fn imdb_in_range(n: u64) -> bool {
+    (1..=i32::MAX as u64).contains(&n)
+}
+
+/// Numeric part of `tt0123456`; None outside 1 to 2,147,483,647.
 pub fn imdb_num(id: &str) -> Option<u32> {
-    id.strip_prefix("tt")?.parse().ok()
+    let d = id.strip_prefix("tt")?;
+    let (n, len) = digits(d)?;
+    (len == d.len() && imdb_in_range(n)).then_some(n as u32)
 }
 
 /// Leading ASCII digits as a number (and how many digit bytes were read).
@@ -316,6 +325,7 @@ pub fn from_description(description: &str) -> StrongIds {
         let rest = skip_locale(&d[at..]);
         if let Some(r) = rest.strip_prefix("title/tt")
             && let Some((n, _)) = digits(r)
+            && imdb_in_range(n)
         {
             first_at(
                 &mut ids.imdb,
@@ -456,12 +466,7 @@ pub fn media_ref(token: &str) -> Option<MediaRef> {
     let (scheme, rest) = t.split_once(':')?;
     let anime = |r: &str| r.strip_prefix("anime:").unwrap_or(r).parse::<u32>().ok();
     match scheme {
-        "imdb" => {
-            let r = rest.strip_prefix("tt")?;
-            (!r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| r.parse().ok().map(|n| MediaRef::Imdb(format_imdb(n))))
-                .flatten()
-        }
+        "imdb" => imdb_num(rest).map(|n| MediaRef::Imdb(format_imdb(u64::from(n)))),
         "tmdb" => {
             let (ty, n) = rest.split_once(':')?;
             let n: u32 = n.parse().ok()?;
@@ -543,6 +548,44 @@ mod tests {
         assert_eq!(imdb_id("tt133093").as_deref(), Some("tt0133093"));
         assert_eq!(imdb_id("nott123"), None);
         assert_eq!(imdb_num("tt0133093"), Some(133093));
+    }
+
+    /// One id outside the column's range would fail the whole batch it is written with.
+    #[test]
+    fn imdb_numbers_out_of_range_are_no_id() {
+        for bad in ["tt0000000", "tt9999999999", "tt2147483648", "tt0"] {
+            assert_eq!(imdb_id(bad), None, "{bad}");
+            assert_eq!(imdb_num(bad), None, "{bad}");
+            assert!(from_itags(&[kv("imdb", bad)]).is_empty(), "{bad}");
+            let link = format!("https://www.imdb.com/title/{bad}/");
+            let ids = from_description(&link);
+            assert!(ids.is_empty() && ids.lead.is_none(), "{bad}");
+            assert_eq!(media_ref(&format!("imdb:{bad}")), None, "{bad}");
+        }
+        for (good, n) in [("tt0000001", 1), ("tt2147483647", 2_147_483_647)] {
+            assert_eq!(imdb_id(good).as_deref(), Some(good));
+            assert_eq!(imdb_num(good), Some(n));
+            assert_eq!(
+                from_description(&format!("imdb.com/title/{good}"))
+                    .imdb
+                    .as_deref(),
+                Some(good)
+            );
+            assert_eq!(
+                media_ref(&format!("imdb:{good}")),
+                Some(MediaRef::Imdb(good.into()))
+            );
+        }
+        // The placeholder does not hide, or make ambiguous, the real id next to it.
+        assert_eq!(imdb_id("tt0000000 tt0133093").as_deref(), Some("tt0133093"));
+        let ids = from_itags(&[kv("imdb", "tt0000000"), kv("imdb", "tt0133093")]);
+        assert_eq!(ids.imdb.as_deref(), Some("tt0133093"));
+        assert!(!ids.ambiguous);
+        let ids = from_description("imdb.com/title/tt0000000 imdb.com/title/tt0133093");
+        assert_eq!(ids.imdb.as_deref(), Some("tt0133093"));
+        assert!(!ids.ambiguous);
+        assert_eq!(imdb_num("tt+5"), None);
+        assert_eq!(imdb_num("tt12x"), None);
     }
 
     #[test]

@@ -1,47 +1,102 @@
 # Seed checks (liveness) at scale
 
-How the server keeps seeders/leechers current for every torrent (ARCHITECTURE.md D45; the
-protocols are D16, the phone's one-shot check still uses the fixed TTLs of D17). Research
+How the server keeps the seeder and leecher counts of every torrent current (ARCHITECTURE.md D45;
+the protocols are D16). Crawl workers can take a share of these checks (docs/WORKERS.md). Research
 notes: docs/research/bittorrent.md.
+
+## Network load: read this first
+
+Seed checks are on by default. The server asks **trackers only**. For torrents that no tracker
+answers, a check can also walk the BitTorrent DHT, and every node asked can be a new entry in your
+router's tables. On one small router, 12 DHT queries per second filled the route cache in 15 minutes
+(README "Network load"). So the walks are off on the server (D162), and are left to the crawl workers,
+whose line has a budget (docs/WORKERS.md).
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `MAGNETAR_LIVENESS_LOCAL` | `true` | whether the server checks torrents itself. `false` leaves the checks to the workers |
+| `MAGNETAR_LIVENESS_DHT` | server `false`, worker `true` | whether the checks walk the DHT at all |
+| `MAGNETAR_LIVENESS_DHT_QPS` | `20` | walk queries and new tracker contacts per second, together. On a worker that crawls, both share `MAGNETAR_DHT_QPS` with the crawl, and the walks get at most this much of it |
+| `MAGNETAR_LIVENESS_DHT_CONCURRENCY` | `32` | walks at once. The pace allows fewer: 5 at 20 queries/s |
+| `MAGNETAR_LIVENESS_TRACKER_RPS` | `1` | requests per second to one tracker |
+| `MAGNETAR_LIVENESS_TRACKER_CONCURRENCY` | `16` | trackers scraped at once |
+| `MAGNETAR_LIVENESS_FALLBACK_TRACKERS` | `true` | whether torrents without a tracker are tried on three public ones |
+
+The tracker contacts of the server also count in its budget of addresses, `MAGNETAR_NET_DESTS` and
+`MAGNETAR_NET_FLOWS` (D150). On a small home line, `MAGNETAR_LIVENESS_DHT_QPS=1` paces them at 1 new
+contact per second (an estimate, **UNVERIFIED** on a small router).
+
+Turning the walks on for the server is possible (`MAGNETAR_LIVENESS_DHT=true`), but nothing then
+limits the number of DHT nodes it contacts, only their rate. Do not do it on a home line.
+
+A router health probe (`MAGNETAR_DHT_PROBE`) slows the pace down when connections become slow or
+fail. It reacts only once the router already suffers, so do not rely on it alone. What to watch:
+docs/WORKERS.md "Before you start".
+
+## Who checks (D177, D178)
+
+A **checker** is the server itself or a crawl worker. All of them take due torrents from the same
+schedule, and a torrent is with one checker at a time.
+
+- The server's own checks run when `MAGNETAR_LIVENESS_LOCAL` is true **and** the database
+  setting `liveness.enabled` (changed with SQL, docs/CONFIG.md "Settings stored in the database") is not
+  `false`. Both mean the same: they stop only the server's own batches. Workers, the "Check" button, the boosts, the pruning and the
+  totals go on.
+- A torrent that lists no tracker can only be answered by the DHT. A checker **without DHT** that gets
+  no answer for one has learned nothing: no miss is recorded. The torrent is marked `dht_only`, stays
+  due where it was, and is from then on only given to checkers with DHT. A listing that names a tracker
+  clears the mark, and so does an answer of a public tracker.
+- With the defaults and no worker, torrents that no tracker knows stay "unknown". That is on purpose.
 
 ## What a check does
 
 One batch (`MAGNETAR_LIVENESS_BATCH`, default 2000 infohashes):
 
-1. **Pick** the due infohashes from `liveness_schedule`, lane by lane: viewed (detail page) >
-   matches a saved search > shown in search results > the rest; in each lane the earliest
-   due first. A never-checked infohash is due at `-born` (born = first publication), so the
-   backlog drains newest first and ahead of every re-check. The query is one range scan of
-   the `(prio, due_at)` index per lane and stops at the batch size.
+1. **Claim** the due torrents from the `liveness` table, lane by lane: opened (detail page) > matches a
+   saved search > shown in search results > never checked (newest first) > the rest (earliest due
+   first). The query is one range scan of the index `(dht_only, lane, due_at)` per lane and stops at
+   the batch size. The claim writes one row in `liveness_leases` per batch, at most 5,000 torrents each,
+   and does not touch the torrents. A batch of the server is reserved for 30 minutes.
 2. **Trackers.** Hashes are grouped by tracker (`udp://host:port`, or the full http(s)
    announce URL). Each tracker gets full packets of 74 hashes (BEP 15; 50 per HTTP GET,
    BEP 48), at most `MAGNETAR_LIVENESS_TRACKER_RPS` requests per second (default 1), and up to
    `MAGNETAR_LIVENESS_TRACKER_CONCURRENCY` trackers are scraped at once. The scraper lives as
-   long as the server: per tracker one UDP socket, its address (looked up again after 1 h)
+   long as the process: per tracker one UDP socket, its address (looked up again after 1 h)
    and its connection id (reused for 60 s, as BEP 15 allows), so a busy tracker sees one
    connect a minute. A tracker that fails (timeout, error action, HTTP error, bad answer) is
    skipped for 2 min, doubling per failure in a row up to 6 h; while it backs off its hashes
    count as unanswered for it. An HTTP scrape answer is read in chunks up to 256 KiB and
    decoded only if it holds at most 4096 bencode values (D111); a larger one fails the tracker
    like any bad answer, without being buffered.
-3. **Torrents without a tracker** (two thirds of production) are scraped on the trackers
-   their magnet links get (`magnet::DEFAULT_TRACKERS`: opentrackr, stealth.si,
-   torrent.eu.org). Those answers only count when they report seeders: zero from a tracker
-   the torrent never named means "not registered there", not "dead".
+3. **Torrents without a tracker** (two thirds of the index when this was measured) are scraped
+   on the trackers their magnet links get (`magnet::DEFAULT_TRACKERS`: opentrackr, stealth.si,
+   torrent.eu.org), unless `MAGNETAR_LIVENESS_FALLBACK_TRACKERS=false`. Those answers only count
+   when they report seeders: zero from a tracker the torrent never named means "not registered
+   there", not "dead".
 4. **DHT** (`MAGNETAR_LIVENESS_DHT`, BEP 33) only for hashes no tracker answered usefully,
-   `MAGNETAR_LIVENESS_DHT_CONCURRENCY` walks at once (default 32), each at most 10 s. A hash
+   at most `MAGNETAR_LIVENESS_DHT_CONCURRENCY` walks at once (default 32), each at most 10 s.
+   Every query waits for the shared pace, and only as many walks run as the pace can feed
+   (rate × 10 s ÷ 40 queries, at least 1: 5 walks at 20 queries/s, D109). A hash
    goes to the DHT as soon as its last tracker is done, so walks overlap the scrapes. Walks
    start from a cache of 4096 nodes that answered earlier walks (the closest to the target
-   first); the bootstrap routers are only asked while the cache is small. A walk ends when
-   the 8 closest nodes answered (BEP 5's K).
-5. **Store**, in one transaction with rows in infohash order: the result, the next due time,
-   streaks, and a history point when one is due. A check that got no answer at all keeps the
-   previous result (so an outage of a big tracker does not wipe seeders from search results)
-   and only moves the schedule.
+   first). A node that does not answer leaves the cache. The bootstrap routers are asked too while the
+   cache holds fewer than 64 nodes; their names are looked up again after an hour, after 5 minutes when
+   none of the addresses answered, and 30 s after a lookup that failed (D157). A walk ends when the 8
+   closest nodes answered (BEP 5's K).
+5. **Store** (D180): one update per torrent, with the counts, the next due time, the streaks, and a
+   history point when one is due. A check that got no answer at all is a **miss** (D176): the counts
+   stay, so an outage of a big tracker does not wipe seeders from search results.
+
+A torrent that **nobody could be asked about** was not checked: the budget of addresses was used up, or
+there was no room for a DHT walk. No miss is recorded, and it stays due. A worker gives such torrents
+back and waits a minute before the next lease.
+
+Results count once, and only for torrents the checker holds. A worker whose lease ended may still
+answer, for an hour, unless somebody else has the torrent by then. A worker that already holds 10 times
+what it asks for, and at least 10,000 torrents, gets no more until it answers or its leases end.
 
 Batches run back to back while a full batch is due; otherwise the loop sleeps
-`MAGNETAR_LIVENESS_INTERVAL_SECS` (default 60). The `liveness.enabled` setting still turns
-the checker off.
+`MAGNETAR_LIVENESS_INTERVAL_SECS` (default 60).
 
 ### Which addresses are contacted (D112)
 
@@ -71,110 +126,132 @@ learns, and `MAGNETAR_OWN_ADDRS`. Any IPv4 spelling a resolver accepts (`127.1`,
 A refused tracker fails like an unreachable one (`Error::Refused`) and backs off. There is no
 setting to allow private targets; only in-process tests use a loopback seam.
 
-The server container on the Docker bridge has only private interface addresses and, since
-`serve` runs no DHT crawler (D156), neither a DHT vote nor a UPnP answer: it knows the line's
-WAN address only from `MAGNETAR_OWN_ADDRS` (set it to the WAN IPv4 to close the hairpin case).
-Workers learn it from their crawler's vote once it settles.
+The server container on the Docker bridge has only private interface addresses, and it runs no DHT
+crawler (D156), so it has no DHT vote: it knows the line's public address only from
+`MAGNETAR_OWN_ADDRS`. Set it to your public IPv4 address, so that no check can come back in through
+the router. Workers learn the address from their DHT crawler, if it runs.
 
 ### Node farms on the DHT
 
 The live DHT answers many lookups from nodes that do not hold the swarm: one IP answering
-from many ports with ids a few bits from every target (seen: three Hetzner addresses), and
+from many ports with ids a few bits from every target (three such addresses were seen), and
 ids that copy 15 bytes of the target (port 10240). Both answer every lookup with a made-up
 peer, which made torrents nobody seeds look alive. Nodes on an IP seen with 3 or more ports
 in one walk, and ids sharing 64 or more leading bits with the target (honest close nodes
 share about 23), are not walked through and their values and Bloom filters are ignored
-(`DhtScrape.ignored_answers`). On comparable random samples of the production copy the
+(`DhtScrape.ignored_answers`). On comparable random samples of a real index the
 share of "alive" results went from 69 % to 53 % with this filter; walks also stopped ending
 early on such nodes. BEP 42 (node id bound to the IP) was considered and rejected: Transmission
 nodes (port 51413) do not follow it and hold real swarm data.
 
 ## Schedule
 
-`core::liveness::next_check`:
+`db::liveness::schedule::next` (D176):
 
 | Result | Next check |
 |---|---|
-| Answered, torrent ≤ 7 days old | 6 h |
-| Answered, ≤ 90 days | 2 days |
+| Answered, torrent up to 2 days old | after its own age, at least 6 h: 7 checks in the first week |
+| Answered, up to 90 days | 2 days |
 | Answered, older | 4 days |
-| Dead (answered, nobody seeding) 3 times in a row | 7 days |
-| No answer at all | 1 h, doubling per check in a row, at most 1 day |
-| Hot (viewed, saved-search match, in search results; for 3 days) | at most 6 h |
+| Answered, nobody seeding, 3 times in a row | 7 days |
+| Opened, or matches a saved search (for 3 days) | at most 6 h |
+| No answer, never answered before | 1, 2, 4, 8, 16 h, then 2, 4, 7 days |
+| No answer, answered before | as after its last answer. From the 6th miss in a row, at least 2, 4, then 7 days |
 
-Every interval is spread by ±10 % so a backlog checked in one go does not come due in one
-go. The stored result's `expires_at` is its next check: it counts as fresh (for "hide dead"
-and the dead badge) until it is replaced.
+Every interval is spread by ±10 %, so a backlog checked in one go does not come due in one go. The
+age counts from the first time the torrent was seen.
 
-**Boosts.** A search boosts what its page shows, a detail view the torrent (lane 3), and once
-an hour the first 100 results of every saved search (lane 2). The API only records boosts in
+The answer's `expires_at` is its next check. It counts as current until then ("dead" badge); a miss does
+not move it. The search filter "hide dead" does not look at it: there, dead means that the last answer
+was zero (docs/SEARCH.md).
+
+**First check of a DHT torrent (D179).** When a worker fetches the metadata of a torrent, it has just
+been served by peers. Their number is stored as the first count, with the source `discovery`, and the
+first real check comes 7 days later (up to 10 % more). Before, the same torrent was checked at once,
+and again and again. The API shows `discovery` as what it is: peers known at that moment, not a check.
+
+**Boosts.** A search boosts what its page shows (lane 2), a detail view the torrent (lane 4), and once
+an hour the first 100 results of every saved search are boosted (lane 3). The API only records boosts in
 memory; the loop writes them before its next batch. A boost also makes the torrent due at
-once when its last check is older than 1 h (viewed), 6 h (saved search) or 12 h (search).
+once when its counts are older than 1 h (opened), 6 h (saved search) or 12 h (search). An opened torrent
+or a saved-search match stays in its lane for 3 days. One that was only shown in a search is brought
+forward **once** (D178): showing it again changes nothing before that check, and it does not stay hot.
 A forced check (`POST /api/v1/torrents/{ih}/liveness`, the app's "Check" button) runs at once
 and goes through the same schedule. Since D113 it uses the checker's own scraper (its
 per-tracker rate limits and backoff, UDP connections, DHT nodes and pace), so it may wait for a
 tracker the running batch is scraping (at most 30 s, then the stored answer); the same
 infohash is scraped at most once a minute (a repeat gets the stored answer); at most 20 forced
-checks a minute and 2 at once server-wide, past that `429` with `Retry-After`.
+checks a minute and 2 at once server-wide, past that `429` with `Retry-After`. When nobody could be
+asked and nothing is stored, the answer is `504` `timeout`.
 
 **Trackers per torrent (D113).** At most 30 distinct trackers are scraped for one torrent (its
 own first, then the extra trackers): events can list made-up trackers by the thousand, and each
-is a new flow through the router. Each tracker contact of a batch also waits for a permit of
-the process's shared pacer, so scrapes slow down with the router health brake like the walks.
-Every process that runs seed checks has that pacer and the probe, also with the DHT crawler off
-and `MAGNETAR_LIVENESS_DHT=false` (then at `MAGNETAR_LIVENESS_DHT_QPS`, D146): before D146 that
-configuration, the main server's here, scraped with no pace and no probe at all.
+is a new flow through the router. The first contact with each tracker in a batch also waits for
+the process's shared pace, so scrapes slow down with the router health brake like the walks.
+Further requests to the same tracker follow `MAGNETAR_LIVENESS_TRACKER_RPS` only. Every process
+that runs seed checks has this pace and the health probe, also with `MAGNETAR_LIVENESS_DHT=false`
+(D146). The probe of a server that sends nothing pauses after 30 s, and looks every 10 s instead of
+every 2 s while the line is calm.
 
 ## History
 
-`liveness_history (infohash, at, seeders, leechers, peers_est)`: a point when a check
-answered and the previous point is at least 5 h old (one per ~6 h at most), skipped while the
-values only wobble (±1 and ±10 %, dead ↔ alive always counts) unless the previous point is a
-week old. Kept 90 days, pruned hourly (BRIN index on `at`). The migration turns the existing
-results into the first points.
+`liveness_history (torrent_id, day, seeders, leechers, dht_peers_est)`: at most one point per torrent
+and UTC day, and only when the count **moved**: known or not, zero or not, or by more than 25 % and more
+than 5 peers. One partition per week; a week that ended more than 91 days ago is dropped as a whole,
+so nothing is deleted row by row. The chart adds the last answer as its last point, so a steady torrent
+still gets a line up to today. Peers seen at discovery are no check and give no point.
 
 `GET /api/v1/torrents/{infohash}/liveness-history?days=N` (default and max 90) →
 `LivenessHistory {infohash, points: [{at, seeders, leechers, peers_est}], keep_days}`, oldest
 first; draw it as a step line. 404 for an unknown infohash (and from servers older than D45;
-`Health.features` lists `liveness_history`). The app reaches it through
-`Magnetar::liveness_history` (None offline).
-
-Size: 171 bytes per point with its primary key (measured). A worst case of one point per
-check for every torrent (≈ 22 per 90 days at the 4-day interval) is ~11 M points, ~1.8 GB for
-0.5 M torrents; with dead and steady torrents writing weekly points the expected size is well
-under 1 GB. The schedule itself is ~100 MB for 0.5 M infohashes (heap + both indexes).
+`features` in `GET /health` lists `liveness_history`). The app and the web UI draw it on the detail
+page.
 
 ## Backlog stats
 
-`GET /api/v1/stats` → `liveness` (null from older servers): `enabled`, `torrents`,
-`never_checked`, `due_now`, `checked_24h`, `checks_per_hour` (infohashes checked in the last
-hour), `alive` / `dead` / `unknown` (latest result: seeded / answered with nobody seeding /
-no answer), `trackers` known to the scraper, `trackers_backed_off`, `dht_nodes` cached,
-`last_batch` (a `BatchReport`: hashes, trackers, requests, failures, DHT walks, alive, dead,
-unknown, ms) and `last_batch_at`. The counts are cached for 30 s (two scans of narrow
-tables). The app's Stats → Status section shows them, with the time the backlog needs at the current
-pace, when the server sends them.
+`GET /api/v1/stats` → `liveness` (null from older servers): `enabled` (the server's own checks),
+`torrents`, `never_checked`, `due_now`, `alive` / `dead` / `unknown` (last answer: seeded / nobody
+seeding / never answered), `checks_per_hour` and `checked_24h`, `trackers` known to the scraper,
+`trackers_backed_off`, `dht_nodes` cached, `last_batch` (a `BatchReport`: hashes, trackers, requests,
+failures, DHT walks, alive, dead, unknown, ms) and `last_batch_at`.
+
+- The totals are counted **once an hour**, over the whole table, and stored. They can be an hour old.
+- `checks_per_hour` and `checked_24h` count checks, not torrents: one checked twice counts twice. They
+  include the workers' checks.
+- `alive` includes torrents whose count is the one of their discovery.
+
+The app's Stats → Status section shows them, with the time the backlog needs at the current pace.
 
 `magnetar-server liveness --limit N` runs batches now (configured rates) and prints one JSON
 line per batch: the `BatchReport`, the time including the write, trackers and DHT nodes.
 
-## Measurements (2026-10-26)
+`magnetar-server recheck-worker <name>` is for a worker you no longer trust (D198): every torrent whose
+counts came from it is due now, and its counts no longer show as current. Remove its token and restart
+the server first, else the worker goes on reporting. The history points it added stay until their week
+is dropped. For the metadata it sent there is `forget-worker` (docs/WORKERS.md).
 
-Production copy in a test database (`scripts/bench-search-db.sh 1`: 497 773 infohashes,
-502 407 events, 49 579 results, read-only `COPY … TO STDOUT` from production), never-checked
-order shuffled to get a random sample, real trackers and the live DHT, home connection,
-default settings.
+## Measurements
 
-**Due query** (EXPLAIN ANALYZE): the old `WITH due AS (…)` (a parallel scan of `torrents`
-joined to `liveness`, grouped and sorted) took 534 ms for 500 rows on the copy and 1.2–2.4 s in
-production logs. The new one picks 2000 rows in 5.4 ms through `liveness_schedule_due`
-(index scans that stop at the limit); with the trackers and the result row the whole
-statement is 46–97 ms, and stays index-driven with 0.5 M result rows (nested loop on
-`liveness_pkey`). The migration takes 12 s on the copy. The old `liveness_expires` index
-served only the old query and is dropped (one index write less per check, and result
-updates can be HOT).
+### Database (2026-12-25)
 
-**Throughput**, three batches of 2000 random torrents:
+On the new schema, with 2 million torrents, generated data, on a laptop. **UNVERIFIED** on a real index.
+
+- A claim of 1,000 torrents: 32 ms. Results of 1,000 torrents: 38 ms (median), 62 ms at most.
+- Before the rebuild (D180), a claim wrote every torrent it handed out, and each result was written
+  in several tables.
+
+### Throughput of the scrapes (2026-10-26, old schema)
+
+**These numbers are older than the shared pace (D109).** At that time the DHT walks ran unpaced, 32 at
+once. With the default of 20 queries per second, the pace allows about 1,800 walks per hour (at 40
+queries per walk), so torrents without a tracker answer are checked far more slowly than below. The
+throughput has not been measured again.
+
+Set-up: a copy of a real index in a test database (497 773 infohashes, 502 407 events, 49 579 results),
+never-checked order shuffled to get a random sample, real trackers and the live DHT, home connection,
+default settings of that day.
+
+Three batches of 2000 random torrents:
 
 | | batch 1 | batch 2 | batch 3 |
 |---|---|---|---|
@@ -186,7 +263,7 @@ updates can be HOT).
 | alive / dead / no answer | 1064 / 872 / 64 | 1039 / 887 / 74 | 1014 / 907 / 79 |
 
 6000 torrents in 737 s: **29 k per hour**, CPU 23 s (user + system) = **3 % of one core**.
-Extrapolated, the 0.5 M production backlog is cleared in **~17 h**. The busiest trackers (the
+Extrapolated, a backlog of 0.5 M torrents would have been cleared in ~17 h. The busiest trackers (the
 three fallback ones, which most torrents that name trackers list too) get nearly every hash
 of a batch, 27 packets, one every ~9 s, far below the 1/s cap. DHT walks dominate (two thirds of the
 hashes, ~5.5 walks per second, each 25–50 answering nodes plus timeouts, so a few hundred
@@ -195,15 +272,17 @@ KB/s each way, is an estimate, not a measurement). The first version (16 walks a
 16 closest nodes answered, 2 s RPC timeout) needed 795 s per batch (9 k per hour, 54 h for
 the backlog).
 
-After the backlog the steady state is far lighter: with the intervals above (most torrents
-are older than 90 days), 0.5 M torrents need about 5–6 k checks per hour.
+After the backlog the steady state is far lighter: when most torrents are older than 90 days and
+answer, 0.5 M torrents need about 5–6 k checks per hour (computed from the intervals above).
 
-To slow it down on a weak line: `MAGNETAR_LIVENESS_DHT_CONCURRENCY=8` (about a quarter of
-the DHT traffic), `MAGNETAR_LIVENESS_TRACKER_RPS=0.5`.
+To slow the checks down, lower `MAGNETAR_LIVENESS_DHT_QPS` or turn the walks off ("Network load"
+above). Lowering `MAGNETAR_LIVENESS_DHT_CONCURRENCY` changes nothing until it is below the number
+of walks the pace allows.
 
 ## Search index
 
-Result writes go through the `liveness` table, whose statement triggers append to the
-search change log (D43), so seeders sorts and filters follow within about a second of a
-batch's commit (`tests/it/liveness_pg.rs`). A check without an answer writes nothing there, so
-it re-indexes nothing.
+The search index holds a seed count too, for the seeders sort and the filters. A new count is told to
+the index only when it moved as described under "History" (D190), so a torrent that goes from 40 to 41
+seeders does not rewrite its document. Search results show the exact count from the database all the
+same. A change shows in the sort and the filters within about a minute
+(`MAGNETAR_SEARCH_COMMIT_SECS`, docs/SEARCH.md). A miss changes nothing there.

@@ -27,6 +27,7 @@ export const SEARCH_DEBOUNCE_MS = 250;
  * @property {import("../types.js").TorrentSummary[]} hits
  * @property {number} total
  * @property {boolean} lowerBound
+ * @property {boolean} partial the search index is still being built: torrents are missing
  * @property {boolean} loading
  * @property {boolean} loadingMore
  * @property {boolean} moreFailed a next page failed: a Retry row, no automatic retry
@@ -50,6 +51,7 @@ export function createSearchController(ctx) {
     hits: [],
     total: 0,
     lowerBound: false,
+    partial: false,
     loading: false,
     loadingMore: false,
     moreFailed: false,
@@ -153,6 +155,7 @@ export function createSearchController(ctx) {
         hits: visible(cached.json.hits ?? [], features()),
         total: cached.json.total ?? 0,
         lowerBound: cached.json.total_is_lower_bound === true,
+        partial: cached.json.partial === true,
         cachedAt: cached.savedAt,
         endReached: true,
         generation: v.generation + 1,
@@ -171,6 +174,7 @@ export function createSearchController(ctx) {
         hits,
         total: page?.total ?? 0,
         lowerBound: page?.total_is_lower_bound === true,
+        partial: page?.partial === true,
         loading: false,
         error: null,
         offline: false,
@@ -190,6 +194,7 @@ export function createSearchController(ctx) {
         offline: isOffline(err),
         hits: keep ? v.hits : [],
         total: keep ? v.total : 0,
+        partial: keep && v.partial,
         cachedAt: keep ? v.cachedAt : null,
         endReached: true,
       });
@@ -224,6 +229,7 @@ export function createSearchController(ctx) {
           hits: merged,
           total,
           lowerBound: lb,
+          partial: page?.partial === true,
           loadingMore: false,
           endReached: (page?.hits ?? []).length < DEFAULT_LIMIT || (!lb && merged.length >= total) ||
             merged.length >= MAX_OFFSET,

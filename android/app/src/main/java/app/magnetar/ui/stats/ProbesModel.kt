@@ -6,7 +6,6 @@ import app.magnetar.api.WorkerStats
 import app.magnetar.api.named
 import app.magnetar.ui.common.formatAgo
 import app.magnetar.ui.common.formatNumber
-import app.magnetar.ui.common.formatPercent
 import app.magnetar.ui.detail.AUDIO_KIND_LABELS
 import app.magnetar.ui.detail.SUB_KIND_LABELS
 import java.util.Locale
@@ -17,27 +16,12 @@ import java.util.Locale
  */
 
 /**
- * Backfill progress: torrents with a probe against those still to try. Closed rows (given up
- * for good) are in neither: they are listed by outcome instead.
+ * Torrents in the probe queue. The server keeps only the best of the catalogue there (about
+ * 200,000 at most), so this is no measure of what is left to probe, and no percentage is shown.
+ * A `remaining` lower than its parts (counts taken a moment apart) uses the parts.
  */
-data class BackfillProgress(val probed: Long, val remaining: Long) {
-    val total: Long get() = probed + remaining
-
-    /** 0–1; 0 without anything to count. */
-    val fraction: Float get() = if (total > 0) (probed.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
-}
-
-fun backfillProgress(b: ProbeBackfillStats): BackfillProgress =
-    BackfillProgress(b.probed.coerceAtLeast(0), maxOf(b.remaining, b.waiting + b.leased + b.retrying).coerceAtLeast(0))
-
-/** "42% probed", "<1% probed", "100% probed", "nothing queued". */
-fun backfillPercent(p: BackfillProgress, locale: Locale = Locale.getDefault()): String = when {
-    p.total <= 0 -> "nothing queued"
-    p.remaining == 0L -> formatPercent(1.0, locale) + " probed"
-    p.probed > 0 && p.fraction < 0.005 -> "<" + formatPercent(0.01, locale) + " probed"
-    // Never round up to 100% while something is left.
-    else -> formatPercent(if (p.fraction >= 0.995f) 0.99 else p.fraction.toDouble(), locale) + " probed"
-}
+fun backfillQueued(b: ProbeBackfillStats): Long =
+    maxOf(b.remaining, b.waiting + b.leased + b.retrying).coerceAtLeast(0)
 
 /** Label of a closed outcome (`no_peers` → "no peers"). */
 fun outcomeLabel(outcome: String?): String = when (outcome) {
@@ -54,12 +38,11 @@ fun outcomeLabel(outcome: String?): String = when (outcome) {
     else -> outcome.trim().ifEmpty { "unknown" }.replace('_', ' ')
 }
 
-/** The backfill queue as label → value lines, under its progress bar. */
+/** The backfill queue as label → value lines. */
 fun backfillLines(b: ProbeBackfillStats, locale: Locale = Locale.getDefault(), nowSec: Long = System.currentTimeMillis() / 1000): List<Pair<String, String>> =
     buildList {
-        val p = backfillProgress(b)
-        add("Probed" to "${formatNumber(p.probed, locale)} of ${formatNumber(p.total, locale)}")
-        add("Remaining" to formatNumber(p.remaining, locale))
+        add("Probed" to formatNumber(b.probed.coerceAtLeast(0), locale))
+        add("In the queue" to formatNumber(backfillQueued(b), locale))
         add(
             "Waiting / leased / retrying" to
                 "${formatNumber(b.waiting, locale)} / ${formatNumber(b.leased, locale)} / ${formatNumber(b.retrying, locale)}",

@@ -1,13 +1,11 @@
-// Header probes (ProbesCard.kt, D117, D118, D131): the backfill queue's progress, its states and
-// closed outcomes, one block per worker, then "Your corrections". Counts only; worker names are
+// Header probes (ProbesCard.kt, D117, D118, D131): the backfill queue, its states and closed
+// outcomes, one block per worker, then "Your corrections". Counts only; worker names are
 // untrusted text with IP literals redacted.
 
 import { h, untrusted } from "../dom.js";
 import { cachedAgo } from "../format.js";
 import {
   backfillLines,
-  backfillPercent,
-  backfillProgress,
   correctionLines,
   hasCorrections,
   workerBackfillLines,
@@ -41,20 +39,7 @@ export function probesCard(fleet, colors, cachedAt) {
   if (cachedAt != null) body.push(h("p", { class: "muted small", text: cachedAgo(cachedAt) }));
   const b = fleet.probe_backfill;
   if (b) {
-    const p = backfillProgress(b);
-    const pct = backfillPercent(p);
-    const fill = h("span", { class: "bar-fill" });
-    fill.style.setProperty("--w", String(p.fraction));
-    fill.style.setProperty("background", colors.good);
-    body.push(h("div", { class: "route-head" }, h("span", { class: "muted small", text: "Backfill" }), h("span", { class: "small", text: pct })));
-    body.push(h("div", {
-      class: "progress-meter",
-      role: "progressbar",
-      "aria-label": `Backfill ${pct}`,
-      "aria-valuemin": "0",
-      "aria-valuemax": "100",
-      "aria-valuenow": String(Math.floor(p.fraction * 100)),
-    }, h("span", { class: "bar-track" }, fill)));
+    body.push(h("h4", { class: "section-title", text: "Backfill queue" }));
     body.push(kvLines(backfillLines(b)));
     const workers = [...(fleet.workers ?? [])].sort((x, y) => ((x.name ?? "") < (y.name ?? "") ? -1 : 1));
     if (workers.length > 0) {

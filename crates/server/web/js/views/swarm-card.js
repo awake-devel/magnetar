@@ -18,6 +18,18 @@ export function swarmStatus(l) {
 }
 
 /**
+ * Peers known when the crawler fetched the metadata: no check gave them, though one that nobody answered
+ * may have run since. Null for the answer of a check. The same words as `at_discovery` in graphs.rs.
+ * @param {import("../types-stats.js").Liveness | null | undefined} l
+ * @returns {string | null}
+ */
+export function atDiscovery(l) {
+  const n = l?.source === "discovery" ? l.dht_peers_est : null;
+  if (n == null) return null;
+  return `${n} ${n === 1 ? "peer" : "peers"} known when its metadata was fetched; no seed check has answered yet`;
+}
+
+/**
  * @param {{
  *   liveness: import("../types-stats.js").Liveness | null | undefined,
  *   bestPeers: number | null | undefined,
@@ -34,7 +46,10 @@ export function swarmCard(o) {
   /** @type {Node[]} */
   const body = [];
   if (o.checking) body.push(progressBar());
-  if (!l) {
+  const early = atDiscovery(l);
+  if (early != null) {
+    body.push(h("p", { class: "swarm-line", text: early }));
+  } else if (!l) {
     body.push(h("p", { class: "swarm-line", text: o.bestPeers != null ? `≈${o.bestPeers} peers (last check)` : "Not checked yet" }));
   } else {
     const status = swarmStatus(l);

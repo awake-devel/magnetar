@@ -25,14 +25,14 @@ pub const TTL_ALIVE: i64 = 6 * 3600;
 pub const TTL_DEAD: i64 = 24 * 3600;
 pub const TTL_ERROR: i64 = 3600;
 
-/// Scheduled re-checks (D45): torrents up to 7 days old (and hot ones: viewed, searched, saved
-/// search matches) every 6 h, up to 90 days every 2 days, older every 4 days; dead 3 times in a
-/// row every 7 days; no answer at all after 1 h, doubling up to 1 day.
+/// Scheduled re-checks, which the server computes (`db::liveness::schedule`, docs/LIVENESS.md): up
+/// to 7 days old after the torrent's own age, between 6 h and 2 days; up to 90 days every 2 days;
+/// older every 4 days; dead 3 times in a row every 7 days; hot ones (opened, or matching a saved
+/// search) at least every 6 h. Never answered: after 1 h, doubling, at most 7 days.
 pub const TTL_NEW: i64 = 6 * 3600;
 pub const TTL_RECENT: i64 = 2 * 86400;
 pub const TTL_OLD: i64 = 4 * 86400;
 pub const TTL_DEAD_LONG: i64 = 7 * 86400;
-pub const TTL_ERROR_MAX: i64 = 86400;
 pub const AGE_NEW: i64 = 7 * 86400;
 pub const AGE_RECENT: i64 = 90 * 86400;
 pub const DEAD_STREAK_LONG: u16 = 3;
@@ -73,6 +73,9 @@ pub struct LivenessConfig {
     /// `tracker_rps`). The server passes its shared DHT pacer, so scrapes follow the router
     /// health brake like the walks. None: unpaced (one-shot checks on the phone, tests).
     pub tracker_pacer: Option<Arc<dyn dht::WalkPacer>>,
+    /// How long the walks of one batch may wait for room on the line ([`crate::linebudget`]),
+    /// from its start. Those that got none by then are in [`BatchReport::no_room`].
+    pub dht_room_wait: Duration,
     /// Added to every torrent's own trackers.
     pub extra_trackers: Vec<String>,
     /// Scraped for torrents without any usable tracker of their own. Their answers only count
@@ -96,6 +99,7 @@ impl Default for LivenessConfig {
             dht_concurrency: 2,
             dht_pacer: None,
             tracker_pacer: None,
+            dht_room_wait: Duration::ZERO,
             extra_trackers: Vec::new(),
             fallback_trackers: Vec::new(),
             addr_policy: AddrPolicy::PUBLIC,
@@ -119,6 +123,11 @@ pub struct BatchReport {
     pub tracker_answered: u64,
     pub dht_walks: u64,
     pub dht_answered: u64,
+    /// Hashes nobody could be asked about, for want of room: the destination budget (D150) refused
+    /// their trackers and no walk was made, or no tracker answered and the line had no room for the
+    /// walk. Their (empty) results say nothing.
+    #[serde(skip)]
+    pub no_room: Vec<String>,
     pub alive: u64,
     pub dead: u64,
     pub unknown: u64,
@@ -171,6 +180,8 @@ struct GroupAnswer {
     hashes: Vec<usize>,
     source: LivenessSource,
     stats: Vec<Option<ScrapeStats>>,
+    /// The hashes from this position on were not asked for: the budget refused the request.
+    refused_from: usize,
     requests: u64,
     failed: bool,
     backed_off: bool,
@@ -256,6 +267,7 @@ impl Scraper {
         };
         let mut ans = GroupAnswer {
             stats: Vec::with_capacity(hashes.len()),
+            refused_from: hashes.len(),
             hashes,
             source,
             requests: 0,
@@ -303,6 +315,7 @@ impl Scraper {
                 // fault: unanswered this pass, no backoff, retried on the next one.
                 Err(crate::Error::Budget(e)) => {
                     tracing::debug!(tracker = t.url(), "scrape deferred: {e}");
+                    ans.refused_from = ans.stats.len();
                     ans.failed = true;
                     break;
                 }
@@ -421,8 +434,13 @@ impl Scraper {
                 report.tracker_requests += ans.requests;
                 report.tracker_failures += u64::from(ans.failed);
                 report.trackers_backed_off += u64::from(ans.backed_off);
-                for (&i, stats) in ans.hashes.iter().zip(&ans.stats) {
+                for (n, (&i, stats)) in ans.hashes.iter().zip(&ans.stats).enumerate() {
                     acc[i].add(stats.map(|s| (s, ans.source)));
+                    if n >= ans.refused_from {
+                        acc[i].refused = true;
+                    } else if !ans.backed_off {
+                        acc[i].asked = true;
+                    }
                     pending[i] -= 1;
                     if pending[i] == 0 && cfg.use_dht && !acc[i].answered() {
                         let _ = tx.send(i);
@@ -432,6 +450,7 @@ impl Scraper {
             drop(tx);
         };
         let dht_nodes = &self.dht_nodes;
+        let room_by = Instant::now() + cfg.dht_room_wait;
         // A paced checker runs only the walks its pace can feed (D109).
         let concurrency = match cfg.dht_pacer.as_ref().and_then(|p| p.rate()) {
             Some(rate) => cfg
@@ -444,12 +463,13 @@ impl Scraper {
                 .map(|i| async move {
                     (
                         i,
-                        dht::scrape_paced(
+                        dht::scrape_in_turn(
                             dht_nodes,
                             &raw_ref[i],
                             cfg.dht_budget,
                             cfg.dht_pacer.as_deref(),
                             cfg.addr_policy,
+                            room_by.saturating_duration_since(Instant::now()),
                         )
                         .await,
                     )
@@ -467,12 +487,21 @@ impl Scraper {
             .map(|(a, h)| a.liveness(&hex::encode(h), now))
             .collect();
         report.dht_walks = dht.len() as u64;
+        // With the DHT on, these got a walk: it says whether there was room.
+        if !cfg.use_dht {
+            let unasked = acc.iter().zip(&raw).filter(|(a, _)| a.refused && !a.asked);
+            report.no_room.extend(unasked.map(|(_, h)| hex::encode(h)));
+        }
         for (i, res) in dht {
             match res {
                 Ok(d) => {
                     if apply_dht(&mut per_hash[i], &d, now) {
                         report.dht_answered += 1;
                     }
+                }
+                Err(crate::error::Error::Budget(_)) => {
+                    report.dht_walks -= 1;
+                    report.no_room.push(hex::encode(raw[i]));
                 }
                 Err(e) => tracing::debug!(infohash = hex::encode(raw[i]), error = %e, "dht failed"),
             }
@@ -498,56 +527,6 @@ impl Scraper {
         report.ms = started.elapsed().as_millis() as u64;
         (out, report)
     }
-}
-
-/// Dead / error streaks carried from one check to the next (D45).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Streaks {
-    /// Answered checks in a row with nobody seeding.
-    pub dead: u16,
-    /// Checks in a row without any answer.
-    pub error: u16,
-}
-
-/// When to check again after result `l` (D45): by the torrent's age (`born` = first published),
-/// shortened to [`TTL_NEW`] while it is `hot`, [`TTL_DEAD_LONG`] once dead
-/// [`DEAD_STREAK_LONG`] times in a row, exponential from [`TTL_ERROR`] without an answer.
-/// `jitter` in −1..=1 spreads the interval by ±[`TTL_JITTER`].
-pub fn next_check(
-    l: &Liveness,
-    born: i64,
-    prev: Streaks,
-    hot: bool,
-    now: i64,
-    jitter: f64,
-) -> (i64, Streaks) {
-    let (ttl, streaks) = if l.source == LivenessSource::None {
-        let error = prev.error.saturating_add(1);
-        let ttl = (TTL_ERROR << (error - 1).min(16)).min(TTL_ERROR_MAX);
-        (ttl, Streaks { error, ..prev })
-    } else {
-        let age = now - born;
-        let by_age = if age <= AGE_NEW {
-            TTL_NEW
-        } else if age <= AGE_RECENT {
-            TTL_RECENT
-        } else {
-            TTL_OLD
-        };
-        let dead = match l.best_peers() {
-            Some(p) if p > 0 => 0,
-            _ => prev.dead.saturating_add(1),
-        };
-        let ttl = if dead >= DEAD_STREAK_LONG {
-            TTL_DEAD_LONG
-        } else {
-            by_age
-        };
-        let ttl = if hot { ttl.min(TTL_NEW) } else { ttl };
-        (ttl, Streaks { dead, error: 0 })
-    };
-    let spread = 1.0 + TTL_JITTER * jitter.clamp(-1.0, 1.0);
-    (now + (ttl as f64 * spread).round() as i64, streaks)
 }
 
 /// Below this many answering nodes an empty DHT walk proves nothing, so the result stays unknown.
@@ -587,6 +566,11 @@ impl Tracker {
     }
 }
 
+/// Can a check ask this tracker at all? Not `wss`, nor `http` without an `announce` segment.
+pub fn can_scrape(tracker: &str) -> bool {
+    normalize_tracker(tracker).is_some()
+}
+
 /// Group key for a tracker URL: `udp://host:port` (the path is irrelevant to BEP 15) or the full
 /// http(s) announce URL (lowercase scheme/host, no fragment, query kept for passkeys). Trackers we
 /// cannot scrape (wss, http without an `announce` segment, garbage) are dropped.
@@ -617,6 +601,9 @@ struct Acc {
     failed: u16,
     /// Only fallback trackers were asked: an answer without seeders does not count.
     fallback: bool,
+    /// A tracker was sent a request for it, and the budget kept one from being sent.
+    asked: bool,
+    refused: bool,
 }
 
 impl Acc {

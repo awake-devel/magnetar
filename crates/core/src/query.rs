@@ -7,9 +7,9 @@ use crate::model::{Category, MediaKind, TorrentSummary};
 pub const DEFAULT_LIMIT: u32 = 50;
 pub const MAX_LIMIT: u32 = 200;
 /// Deepest result offset a search accepts (D110): 50 pages of [`MAX_LIMIT`]. Every result up to
-/// `offset + limit` is kept while ranking (the index's top-k heaps, the SQL fallback's OFFSET
-/// scan), so an unbounded offset held every matching document in memory. Above it the server
-/// answers 400; nobody scrolls that far, narrower filters find the rest.
+/// `offset + limit` is kept while ranking (the top-k heaps of the index), so an unbounded offset
+/// held every matching document in memory. Above it the server answers 400; nobody scrolls that
+/// far, narrower filters find the rest.
 pub const MAX_OFFSET: u32 = 10_000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -215,12 +215,6 @@ impl SearchQuery {
             || self.min_year.is_some()
             || self.max_year.is_some()
     }
-
-    /// Needs a server with `api::features::FILTERS`: an older one would ignore the D44
-    /// filters (unfiltered results) and reject `Sort::Rating`.
-    pub fn needs_filter_feature(&self) -> bool {
-        self.has_attr_filters() || self.sort == Sort::Rating
-    }
 }
 
 impl SearchQuery {
@@ -241,13 +235,13 @@ impl SearchQuery {
     }
 
     /// The empty query's browse rule (D76): with no text (no words, no media token) and no
-    /// source filter, DHT-only torrents are listed only once a seed check found peers
-    /// (seeders, or DHT peers for a torrent without trackers, > 0). Fresh unchecked DHT
-    /// torrents would otherwise flood the newest-first list. Any sort; Nostr results and any
-    /// torrent with a Nostr event are unaffected; a text search or an explicit source filter
-    /// (`origins` = `dht` alone) returns every DHT result. So does a header-probe filter
-    /// (D122): only probed torrents match it, every one of them is a DHT find whose peers sent
-    /// pieces, and most were never seed-checked, so the rule would hide nearly all of them.
+    /// source filter, DHT-only torrents are listed only while their last known count is above
+    /// zero (seeders, or DHT peers). The peers known when the metadata was fetched are such a
+    /// count, so a new find is listed at once, before its first seed check (D179, confirmed by
+    /// the owner on 2026-12-26); one whose last answer was "nobody", or without any count, is not.
+    /// Any sort; any torrent with a Nostr event is unaffected; a text search or an explicit source
+    /// filter (`origins` = `dht` alone) returns every DHT result. So does a header-probe filter
+    /// (D122): only probed torrents match it, and peers sent pieces of every one of them.
     pub fn browse_hides_unchecked_dht(&self) -> bool {
         self.text.trim().is_empty()
             && self.origin_filter().is_empty()
@@ -299,6 +293,10 @@ pub struct SearchPage {
     /// servers never send it.
     #[serde(default)]
     pub total_is_lower_bound: bool,
+    /// The search index does not hold every torrent yet: it is being built, newest first, and
+    /// no older one can answer. More results may come. Older servers never send it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// Split user text into safe word tokens (letters/digits in any script), lowercased.
@@ -329,32 +327,8 @@ pub fn fts5_match(text: &str) -> Option<String> {
     )
 }
 
-/// Postgres `to_tsquery('simple', ..)` expression: tokens ANDed, last one prefix. None if no tokens.
 /// Shortest last word that is still matched as a prefix (typed-as-you-go search).
 pub const MIN_PREFIX_CHARS: usize = 3;
-
-pub fn pg_tsquery(text: &str) -> Option<String> {
-    let toks = tokens(text);
-    if toks.is_empty() {
-        return None;
-    }
-    let n = toks.len();
-    Some(
-        toks.iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let t = t.replace(['\'', '\\', ':', '&', '|', '!', '(', ')', '<', '>'], "");
-                // A 1–2 letter prefix matches most of the index (`'o':*` took 42 s on 400k rows).
-                if i + 1 == n && t.chars().count() >= MIN_PREFIX_CHARS {
-                    format!("'{t}':*")
-                } else {
-                    format!("'{t}'")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" & "),
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -367,10 +341,6 @@ mod tests {
             Some("\"big\" \"buck\" \"bun\"*".into())
         );
         assert_eq!(fts5_match("  ..  "), None);
-        assert_eq!(pg_tsquery("ubuntu 24"), Some("'ubuntu' & '24'".into()));
-        assert_eq!(pg_tsquery("ubuntu 240"), Some("'ubuntu' & '240':*".into()));
-        assert_eq!(pg_tsquery("o"), Some("'o'".into()));
-        assert_eq!(pg_tsquery("onl"), Some("'onl':*".into()));
         assert_eq!(tokens("Été 1080p"), vec!["été", "1080p"]);
     }
 

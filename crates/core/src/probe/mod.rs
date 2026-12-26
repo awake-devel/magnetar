@@ -38,13 +38,18 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::linebudget::{Kind, Unit};
 use crate::metainfo::{Fetcher, InfoFile, PeerConn};
+use crate::netledger;
 
 /// Version of the probe's results (wire and storage, D117).
 /// 2: track kinds and names (D123).
 pub const PROBE_VERSION: u16 = 2;
 /// Dicts larger than this are not probed (the probe decodes the dict again for the layout).
 pub const MAX_DICT: usize = 2 * 1024 * 1024;
+/// Unused turns of the per-minute pace a new find may still take ([`Prober::try_slot`]): finds
+/// come at random moments, and a turn that falls between two of them would be lost.
+pub const BURST: u32 = 4;
 
 /// Settings of the header probes. The `MAGNETAR_PROBE_*` settings fill the first fields; the
 /// rest are documented constants (docs/PROBES.md).
@@ -62,7 +67,8 @@ pub struct ProbeConfig {
     pub peers: usize,
     /// `MAGNETAR_PROBE_PARALLEL`: probes at once.
     pub parallel: usize,
-    /// `MAGNETAR_PROBE_PER_MIN`: probes started per minute (no burst).
+    /// `MAGNETAR_PROBE_PER_MIN`: probes started per minute. New finds may use up to
+    /// [`BURST`] turns that went by unused; backfill keeps one interval between two starts.
     pub per_min: u32,
     /// Target files per torrent (disc metadata files count as one).
     pub max_targets: usize,
@@ -77,8 +83,9 @@ pub struct ProbeConfig {
     /// A second peer is connected when the first one is still choked after this long, lacks
     /// a piece, or is gone.
     pub second_peer_after: Duration,
-    /// Connection attempts per probe for further peers. `usize::MAX` (default): every
-    /// candidate address is tried, until `peers` are alive or the session ends (D142).
+    /// `MAGNETAR_PROBE_CONNECT_ATTEMPTS`: connections one probe may try for further peers,
+    /// likeliest first. A candidate that is not dialled (refused address, silent lately) does
+    /// not count.
     pub connect_attempts: usize,
     /// Connection attempts in flight at once per probe (D142). Each still goes through
     /// [`Fetcher::connect_for_probe`] (address filter, pace, brake, connection cap).
@@ -130,7 +137,7 @@ impl Default for ProbeConfig {
             session: Duration::from_secs(45),
             pipeline: 64,
             second_peer_after: Duration::from_secs(3),
-            connect_attempts: usize::MAX,
+            connect_attempts: 8,
             connect_parallel: 4,
             pex_per_peer: 200,
             pex_msgs_per_peer: 16,
@@ -327,9 +334,11 @@ pub enum Skip {
     Pressure,
     BigDict,
     NoHandoff,
+    /// No room on the line for its further peers.
+    Line,
 }
 
-const SKIPS: [Skip; 8] = [
+const SKIPS: [Skip; 9] = [
     Skip::Rate,
     Skip::Busy,
     Skip::Blocklist,
@@ -338,6 +347,7 @@ const SKIPS: [Skip; 8] = [
     Skip::Pressure,
     Skip::BigDict,
     Skip::NoHandoff,
+    Skip::Line,
 ];
 
 impl Skip {
@@ -351,6 +361,7 @@ impl Skip {
             Skip::Pressure => "pressure",
             Skip::BigDict => "big_dict",
             Skip::NoHandoff => "no_handoff",
+            Skip::Line => "line",
         }
     }
 }
@@ -381,7 +392,7 @@ struct Counters {
     choked: AtomicU64,
     no_pieces: AtomicU64,
     failed: AtomicU64,
-    skipped: [AtomicU64; 8],
+    skipped: [AtomicU64; SKIPS.len()],
     bytes_in: AtomicU64,
     uploaded: AtomicU64,
     files: AtomicU64,
@@ -397,7 +408,7 @@ struct Inner {
     cfg: ProbeConfig,
     fetcher: Fetcher,
     slots: Arc<Semaphore>,
-    /// The next probe may start at this instant (`per_min`, no burst).
+    /// When the next turn of the `per_min` pace is due; ahead of now by the turns already taken.
     next_at: Mutex<Option<Instant>>,
     c: Counters,
 }
@@ -409,9 +420,13 @@ pub struct Prober {
     inner: Arc<Inner>,
 }
 
-/// A started probe's place in [`ProbeConfig::parallel`].
+/// One wait for room on the line ([`Prober::slot`] waits again).
+const ROOM_WAIT: Duration = Duration::from_secs(3600);
+
+/// A started probe's place in [`ProbeConfig::parallel`], and its room on the line.
 pub struct ProbeSlot {
     _permit: OwnedSemaphorePermit,
+    room: Arc<Unit>,
 }
 
 impl Prober {
@@ -441,27 +456,42 @@ impl Prober {
         }
     }
 
-    /// A slot when one is free and the per-minute pace allows a probe now (never waits).
+    fn interval(&self) -> Duration {
+        Duration::from_secs_f64(60.0 / f64::from(self.inner.cfg.per_min.max(1)))
+    }
+
+    /// A slot when one is free and the per-minute pace allows a probe now (never waits): at
+    /// most [`BURST`] at once (fewer at low rates: a tenth of `per_min`), and `per_min` a minute
+    /// over time.
     pub fn try_slot(&self) -> Option<ProbeSlot> {
         let now = Instant::now();
-        let interval = Duration::from_secs_f64(60.0 / f64::from(self.inner.cfg.per_min.max(1)));
-        {
-            let next = self.inner.next_at.lock().unwrap();
-            if next.is_some_and(|t| now < t) {
-                drop(next);
-                self.skip(Skip::Rate);
-                return None;
-            }
+        let ahead = self.interval()
+            * (self.inner.cfg.per_min / 10)
+                .clamp(1, BURST)
+                .saturating_sub(1);
+        let mut next = self.inner.next_at.lock().unwrap();
+        let due = next.map_or(now, |t| t.max(now));
+        if now + ahead < due {
+            self.skip(Skip::Rate);
+            return None;
         }
         let Ok(permit) = self.inner.slots.clone().try_acquire_owned() else {
             self.skip(Skip::Busy);
             return None;
         };
-        *self.inner.next_at.lock().unwrap() = Some(now + interval);
-        Some(ProbeSlot { _permit: permit })
+        let attempts = self.inner.cfg.connect_attempts;
+        let Some(room) = netledger::global().try_start(Kind::Probe, attempts) else {
+            self.skip(Skip::Line);
+            return None;
+        };
+        *next = Some(due + self.interval());
+        Some(ProbeSlot {
+            _permit: permit,
+            room: Arc::new(room),
+        })
     }
 
-    /// A slot, waiting for a free one and for the probe's turn of the per-minute pace (D118:
+    /// A slot, waiting for a free one, for room on the line and for the probe's turn of the per-minute pace (D118:
     /// backfill probes, whose torrents were leased for probing, wait instead of being skipped).
     /// Turns are handed out in call order, never two within one interval; nothing is counted
     /// as skipped. The caller bounds the wait (`tokio::time::timeout`); a waiter that gives up
@@ -474,16 +504,25 @@ impl Prober {
             .acquire_owned()
             .await
             .expect("the probe semaphore is never closed");
-        let interval = Duration::from_secs_f64(60.0 / f64::from(self.inner.cfg.per_min.max(1)));
+        let attempts = self.inner.cfg.connect_attempts;
+        let ledger = netledger::global();
+        let room = loop {
+            if let Some(r) = ledger.start(Kind::Probe, attempts, ROOM_WAIT).await {
+                break Arc::new(r);
+            }
+        };
         let at = {
             let mut next = self.inner.next_at.lock().unwrap();
             let now = Instant::now();
             let at = next.map_or(now, |t| t.max(now));
-            *next = Some(at + interval);
+            *next = Some(at + self.interval());
             at
         };
         tokio::time::sleep_until(at).await;
-        ProbeSlot { _permit: permit }
+        ProbeSlot {
+            _permit: permit,
+            room,
+        }
     }
 
     /// Run one probe (at most [`ProbeConfig::session`] plus a few seconds of grace).
@@ -494,7 +533,7 @@ impl Prober {
         let t0 = Instant::now();
         let mut r = tokio::time::timeout(
             cfg.session + Duration::from_secs(5),
-            drive::run(cfg, &self.inner.fetcher, job),
+            drive::run(cfg, &self.inner.fetcher, slot.room.clone(), job),
         )
         .await
         .unwrap_or_else(|_| ProbeResult::failed("timeout"));
@@ -607,11 +646,41 @@ mod tests {
             assert!(p.try_slot().is_none(), "one slot");
             drop(a);
             assert!(p.try_slot().is_some());
-            assert!(p.try_slot().is_none(), "paced: no burst");
             let s = p.stats();
             assert!(s.skipped.iter().any(|(k, n)| k == "busy" && *n == 1));
-            assert!(s.skipped.iter().any(|(k, n)| k == "rate" && *n >= 1));
         });
+    }
+
+    /// Finds that come together after a lull share the turns the lull left unused (3 at 30 a
+    /// minute); over time the rate holds, and a lull is worth no more than that.
+    #[tokio::test(start_paused = true)]
+    async fn unused_turns_are_kept_for_a_few_finds() {
+        let f = Fetcher::new(crate::metainfo::FetchConfig::default());
+        let p = Prober::new(ProbeConfig::default(), f);
+        let burst = || (0..10).filter(|_| p.try_slot().is_some()).count();
+        assert_eq!(burst(), 3);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(burst(), 1, "one turn every 2 s");
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(burst(), 3);
+        // Ten finds at once every 20 s for ten minutes: before, 1 of the 10 turns each time.
+        let mut n = 0;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            n += burst();
+        }
+        assert_eq!(n, 90);
+        // Always finds: the rate.
+        let mut n = 0;
+        for _ in 0..6000 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            n += usize::from(p.try_slot().is_some());
+        }
+        assert!(
+            (299..=303).contains(&n),
+            "{n} in ten minutes at 30 a minute"
+        );
+        assert!(p.stats().skipped.iter().any(|(k, n)| k == "rate" && *n > 0));
     }
 
     /// D118: the waiting slot keeps the pace (turns one interval apart, in order), waits for a

@@ -8,10 +8,10 @@ use crate::error::{Error, Result};
 use crate::query::SearchQuery;
 use crate::release::ReleaseAttrs;
 
-/// 64 lowercase hex chars (event id or pubkey).
+/// 64 lowercase hex chars (event id or pubkey). The bytes are [`crate::hash::Key32`].
 pub type Hex32 = String;
-/// 40 lowercase hex chars (BitTorrent v1 infohash).
-pub type InfoHash = String;
+/// 40 lowercase hex chars (BitTorrent v1 infohash). The bytes are [`crate::hash::InfoHash`].
+pub type Hex20 = String;
 
 pub const KIND_PROFILE: u16 = 0;
 pub const KIND_CONTACTS: u16 = 3;
@@ -65,13 +65,6 @@ impl RawEvent {
             .iter()
             .find(|t| t.first().map(String::as_str) == Some(name))
     }
-
-    /// Id as 32 raw bytes.
-    pub fn id_bytes(&self) -> Result<[u8; 32]> {
-        let mut out = [0u8; 32];
-        hex::decode_to_slice(&self.id, &mut out).map_err(|_| Error::Rejected(Rejection::BadId))?;
-        Ok(out)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -86,7 +79,7 @@ pub struct ParsedTorrent {
     pub event_id: Hex32,
     pub pubkey: Hex32,
     pub created_at: i64,
-    pub infohash: InfoHash,
+    pub infohash: Hex20,
     pub infohash_v2: Option<String>,
     pub title: String,
     pub description: String,
@@ -211,6 +204,8 @@ pub enum Rejection {
     /// The hard illegal-content blocklist matched (D53), or the infohash/event was blocked
     /// before. Never says which rule or term.
     Blocked,
+    /// The database refuses its values, and would again.
+    Unstorable,
 }
 
 impl Rejection {
@@ -226,6 +221,7 @@ impl Rejection {
             Rejection::OrphanComment => "blocked: comment references unknown torrent",
             Rejection::TooLarge => "invalid: event too large",
             Rejection::Blocked => "blocked: content policy",
+            Rejection::Unstorable => "invalid: event cannot be stored",
         }
     }
 }
@@ -237,12 +233,15 @@ pub enum LivenessSource {
     Http,
     Dht,
     DhtValues,
+    /// Not a check: peers served the info dict when the crawler fetched it. `dht_peers_est` is how
+    /// many were known then, `checked_at` when that was. The first check comes a week later.
+    Discovery,
     None,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Liveness {
-    pub infohash: InfoHash,
+    pub infohash: Hex20,
     pub seeders: Option<u32>,
     pub leechers: Option<u32>,
     pub completed: Option<u32>,
@@ -308,6 +307,18 @@ pub struct Cursor {
     pub newest_seen: Option<i64>,
     pub backfill_until: Option<i64>,
     pub backfill_done: bool,
+    /// The forward sweep that has not reached `newest_seen` yet.
+    #[serde(default)]
+    pub sweep: Option<Sweep>,
+}
+
+/// An unfinished forward sweep: `low..=top` was read, `newest_seen..low` was not. `low <= top`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sweep {
+    /// Where it started: `newest_seen` once it ends.
+    pub top: i64,
+    /// `until` of the next page (inclusive).
+    pub low: i64,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -358,10 +369,6 @@ impl Origin {
         }
     }
 
-    pub fn has_nostr(&self) -> bool {
-        matches!(self, Origin::Nostr | Origin::Both)
-    }
-
     pub fn has_dht(&self) -> bool {
         matches!(self, Origin::Dht | Origin::Both)
     }
@@ -401,7 +408,7 @@ pub struct DhtInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TorrentSummary {
-    pub infohash: InfoHash,
+    pub infohash: Hex20,
     pub event_id: Hex32,
     pub title: String,
     pub category: Category,
@@ -460,6 +467,11 @@ pub struct EventRef {
     pub trust: u8,
 }
 
+impl TorrentDetail {
+    /// Comments of one answer at most: anybody can write any number of them.
+    pub const COMMENTS_SHOWN: usize = 500;
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TorrentDetail {
     pub summary: TorrentSummary,
@@ -473,7 +485,12 @@ pub struct TorrentDetail {
     pub liveness: Option<Liveness>,
     pub trust: TrustScore,
     pub events: Vec<EventRef>,
+    /// The newest [`COMMENTS_SHOWN`](Self::COMMENTS_SHOWN) at most, oldest first.
     pub comments: Vec<Comment>,
+    /// All comments of the torrent, those left out of `comments` included. Older servers send
+    /// none, and every comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comments_total: Option<u64>,
     /// Identified film/series/anime (D40); None when unknown or below the display threshold.
     #[serde(default)]
     pub media: Option<MediaInfo>,
@@ -534,7 +551,7 @@ pub struct ProbeFileInfo {
     pub video: Option<ProbeVideo>,
 }
 
-/// One probed file as a worker uploads it and the server stores it (`probe_files.files`):
+/// One probed file as a worker uploads it and the server stores it (`probes.files`):
 /// `i` is the display index in the info dict. Paths never travel: the server has them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -648,11 +665,11 @@ pub struct ProbeAudioTrack {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Detail only (D128): the 0-based position in the file's detected list (VLC's "Track
-    /// pos+1"); None on a track the user added. Never in a worker report or `probe_files`.
+    /// pos+1"); None on a track the user added. Never in a worker report or `probes.files`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pos: Option<u16>,
     /// Detail only (D129): the user's correction applied to this track. Never in a worker
-    /// report or `probe_files`.
+    /// report or `probes.files`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<ProbeTrackFix>,
 }
@@ -900,7 +917,7 @@ pub struct StoreStats {
 pub struct DownloadInfo {
     pub id: u64,
     pub name: String,
-    pub infohash: InfoHash,
+    pub infohash: Hex20,
     /// "initializing" | "live" | "paused" | "error" | "finished"
     pub state: String,
     pub progress: f32,
@@ -942,7 +959,7 @@ mod tests {
 
     /// D128–D130: the correction fields are additive. A detail from an older server (none of
     /// them) parses; a track without a correction writes none of them, so worker reports and
-    /// `probe_files` keep their exact JSON.
+    /// `probes.files` keep their exact JSON.
     #[test]
     fn probe_track_fix_fields_skip_when_absent() {
         let old = r#"{"version":2,"probed_at":1,"status":"ok","verified":true,

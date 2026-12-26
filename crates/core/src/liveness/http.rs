@@ -148,6 +148,7 @@ pub async fn scrape_chunk(
             Some(tokio::time::Instant::now() + crate::netbudget::RESOLVER_WAIT),
         )
         .await?;
+        crate::netledger::global().tcp_unseen(crate::netledger::Class::Tracker, ip);
     }
     let resp = client
         .http

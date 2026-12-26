@@ -8,9 +8,11 @@
 //! the number; the server refuses a worker of another number (409 `worker_api_mismatch`) and
 //! the worker stops with that message. New optional fields with a default do not need a bump.
 
-use magnetar_core::api::WorkerDhtState;
+use magnetar_core::api::{WorkerDhtState, WorkerNetState};
 use magnetar_core::model::Liveness;
-use serde::{Deserialize, Serialize};
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 /// The worker API version this build speaks.
 pub const WORKER_API: u32 = 1;
@@ -83,15 +85,28 @@ pub struct Heartbeat {
     pub uptime_secs: u64,
     pub rss_mb: Option<f64>,
     pub mem_available_mb: Option<f64>,
-    /// Slowed down for memory or connection-tracking pressure.
+    /// Slowed down or paused for memory, connection-tracking or packet-loss pressure.
     pub pressure: bool,
     pub dht: Option<WorkerDhtState>,
+    /// What it costs its line. None from older workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<WorkerNetState>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LeaseRequest {
     pub max: u32,
+    /// The worker asks the DHT when no tracker answers. One that does not must send false: it is
+    /// then not handed the torrents only the DHT knows. Workers older than the field have DHT.
+    /// Not read by [`PROBE_LEASE`].
+    pub dht: bool,
+}
+
+impl Default for LeaseRequest {
+    fn default() -> Self {
+        Self { max: 0, dht: true }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -123,10 +138,22 @@ pub struct ProbeLease {
     pub filling: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LivenessResults {
     pub results: Vec<Liveness>,
+    /// As in [`LeaseRequest`]: without DHT, a miss on a torrent that names no tracker says nothing
+    /// and is left for a checker that has it.
+    pub dht: bool,
+}
+
+impl Default for LivenessResults {
+    fn default() -> Self {
+        Self {
+            results: Vec::new(),
+            dht: true,
+        }
+    }
 }
 
 /// Leased infohashes the worker gives back unchecked (it is stopping): due again at once.
@@ -164,6 +191,11 @@ pub struct TriageItem {
 #[serde(default)]
 pub struct TriageRequest {
     pub items: Vec<TriageItem>,
+    /// Sent before without an answer, which may have been lost after the server queued the
+    /// hashes for this worker: `fetch` then also lists those it already holds. Older servers
+    /// ignore it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
     /// DHT nodes the worker heard from (once per node and UTC day) since its last request, by
     /// country and network (D105). Aggregates only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -237,7 +269,8 @@ pub enum DhtOutcome {
     /// Every peer offered more than the worker's `metadata_max`.
     Oversize,
     /// No verified dict: `code` as `FetchFailure::code` (`no_peers`, `fake_peers`, `connect`,
-    /// `timeout`, …).
+    /// `timeout`, …). `not_tried`: no packet was sent, not an attempt; a server that does not
+    /// know the code rejects the item, and the hash comes due again when its lease ends.
     Failed {
         code: String,
     },
@@ -286,6 +319,104 @@ pub struct DhtResults {
     pub items: Vec<DhtResult>,
 }
 
+/// [`DhtResults`] as the server reads it, in memory that the size of the body bounds (D219). Three bytes
+/// of JSON (`{},`) can make a struct of 400, so the list ends one past [`MAX_RESULTS`](super::MAX_RESULTS),
+/// a probe stays text until its dict is verified, and unknown fields are skipped, not kept.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SentResults {
+    #[serde(deserialize_with = "items_to_one_past_the_limit")]
+    pub items: Vec<SentResult>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "SentFields")]
+pub struct SentResult {
+    pub sighted: String,
+    pub via: String,
+    pub peers_seen: u32,
+    pub outcome: DhtOutcome,
+    /// JSON of a [`ProbeReport`].
+    pub probe: Option<Box<RawValue>>,
+}
+
+/// The fields of [`DhtResult`] and of every [`DhtOutcome`]. A flattened enum would keep a copy of all
+/// that it does not know.
+#[derive(Deserialize)]
+struct SentFields {
+    sighted: String,
+    #[serde(default)]
+    via: String,
+    #[serde(default)]
+    peers_seen: u32,
+    kind: String,
+    raw: Option<String>,
+    v1: Option<String>,
+    #[serde(default)]
+    tier: String,
+    #[serde(default)]
+    rule_version: i16,
+    code: Option<String>,
+    probe: Option<Box<RawValue>>,
+}
+
+impl TryFrom<SentFields> for SentResult {
+    type Error = &'static str;
+
+    fn try_from(f: SentFields) -> Result<Self, Self::Error> {
+        let code = f.code.ok_or("missing field `code`");
+        let outcome = match f.kind.as_str() {
+            "metadata" => DhtOutcome::Metadata {
+                raw: f.raw.ok_or("missing field `raw`")?,
+            },
+            "blocked" => DhtOutcome::Blocked {
+                v1: f.v1,
+                tier: f.tier,
+                rule_version: f.rule_version,
+            },
+            "private" => DhtOutcome::Private,
+            "v2_only" => DhtOutcome::V2Only,
+            "invalid" => DhtOutcome::Invalid { code: code? },
+            "oversize" => DhtOutcome::Oversize,
+            "failed" => DhtOutcome::Failed { code: code? },
+            _ => return Err("unknown kind"),
+        };
+        Ok(Self {
+            sighted: f.sighted,
+            via: f.via,
+            peers_seen: f.peers_seen,
+            outcome,
+            probe: f.probe,
+        })
+    }
+}
+
+fn items_to_one_past_the_limit<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<SentResult>, D::Error> {
+    struct Items;
+    impl<'de> Visitor<'de> for Items {
+        type Value = Vec<SentResult>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of results")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while items.len() <= super::MAX_RESULTS {
+                let Some(item) = seq.next_element()? else {
+                    return Ok(items);
+                };
+                items.push(item);
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(items)
+        }
+    }
+    d.deserialize_seq(Items)
+}
+
 /// What the server did with an upload (counts per item).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -305,7 +436,7 @@ pub struct DhtAck {
     /// a non-metadata item). A refused probe never costs its dict. Absent from older servers.
     #[serde(skip_serializing_if = "is_zero")]
     pub probe_stored: u32,
-    /// D118: new `dht_torrents` rows from probe-backfill dicts (Nostr-only torrents); not in
+    /// D118: dicts stored for the probe backfill (Nostr-only torrents); not in
     /// `stored`, which counts discoveries. Absent from older servers.
     #[serde(skip_serializing_if = "is_zero")]
     pub backfill_stored: u32,
@@ -351,6 +482,85 @@ mod tests {
             }
         );
         assert!(serde_json::from_str::<DhtResult>(r#"{"sighted":"x","kind":"what"}"#).is_err());
+    }
+
+    /// The server reads with [`SentResults`] what a worker writes with [`DhtResults`].
+    #[test]
+    fn the_server_reads_every_outcome() {
+        let code = || "no_peers".to_string();
+        let outcomes = [
+            DhtOutcome::Metadata { raw: "ZA==".into() },
+            DhtOutcome::Blocked {
+                v1: Some("ab".repeat(20)),
+                tier: "hard".into(),
+                rule_version: 3,
+            },
+            DhtOutcome::Private,
+            DhtOutcome::V2Only,
+            DhtOutcome::Invalid { code: code() },
+            DhtOutcome::Oversize,
+            DhtOutcome::Failed { code: code() },
+        ];
+        let probe = ProbeReport {
+            v: 1,
+            status: "ok".into(),
+            ..Default::default()
+        };
+        let items = outcomes.map(|outcome| DhtResult {
+            sighted: "cd".repeat(20),
+            via: "sample".into(),
+            peers_seen: 3,
+            outcome,
+            probe: Some(probe.clone()),
+        });
+        let sent = DhtResults {
+            items: items.to_vec(),
+        };
+        let read: SentResults =
+            serde_json::from_slice(&serde_json::to_vec(&sent).unwrap()).unwrap();
+        let read: Vec<DhtResult> = read
+            .items
+            .into_iter()
+            .map(|r| DhtResult {
+                sighted: r.sighted,
+                via: r.via,
+                peers_seen: r.peers_seen,
+                outcome: r.outcome,
+                probe: r.probe.map(|p| serde_json::from_str(p.get()).unwrap()),
+            })
+            .collect();
+        assert_eq!(read, sent.items);
+
+        // As from an old worker or a newer one; and what no worker sends.
+        let parse = |s: &str| serde_json::from_str::<SentResult>(s);
+        let old = parse(r#"{"sighted":"x","kind":"blocked","more":[1]}"#).unwrap();
+        assert!(old.probe.is_none() && old.via.is_empty());
+        for bad in [
+            r#"{"sighted":"x","kind":"what"}"#,
+            r#"{"sighted":"x","kind":"metadata"}"#,
+            r#"{"sighted":"x","kind":"failed"}"#,
+            r#"{"kind":"private"}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A worker older than the field has DHT; one that says it has none is believed.
+    #[test]
+    fn a_seed_checker_without_dht_says_so() {
+        let old: LeaseRequest = serde_json::from_str(r#"{"max":5}"#).unwrap();
+        assert_eq!(old, LeaseRequest { max: 5, dht: true });
+        let old: LivenessResults = serde_json::from_str(r#"{"results":[]}"#).unwrap();
+        assert!(old.dht);
+        let none = LeaseRequest { max: 5, dht: false };
+        let j = serde_json::to_string(&none).unwrap();
+        assert_eq!(serde_json::from_str::<LeaseRequest>(&j).unwrap(), none);
+        let none = LivenessResults {
+            dht: false,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&none).unwrap();
+        assert!(!serde_json::from_str::<LivenessResults>(&j).unwrap().dht);
     }
 
     /// D117: the probe is optional both ways: an old worker's item has none, an item with one

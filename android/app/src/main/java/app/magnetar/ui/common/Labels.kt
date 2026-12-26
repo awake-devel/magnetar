@@ -1,6 +1,7 @@
 package app.magnetar.ui.common
 
 import app.magnetar.api.Category
+import app.magnetar.api.Liveness
 import app.magnetar.api.MediaKind
 import app.magnetar.api.Origin
 import app.magnetar.api.ReleaseAttrs
@@ -299,6 +300,15 @@ fun sourceLabel(origin: Origin): String = when (origin) {
     Origin.DHT -> "DHT (verified metadata, no publisher)"
     Origin.BOTH -> "Nostr and DHT"
     Origin.OTHER -> "Other source"
+}
+
+/**
+ * Peers known when the crawler fetched the metadata: no check gave them, though one that nobody
+ * answered may have run since. Null for the answer of a check. The same words as `at_discovery` in
+ * the server's graphs.rs.
+ */
+fun atDiscovery(l: Liveness): String? = l.dhtPeersEst?.takeIf { l.source == "discovery" }?.let {
+    "$it ${if (it == 1) "peer" else "peers"} known when its metadata was fetched; no seed check has answered yet"
 }
 
 /** "Title (2011)" or "Title (2011–2019)". */

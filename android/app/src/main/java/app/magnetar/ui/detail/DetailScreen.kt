@@ -66,12 +66,15 @@ import app.magnetar.ui.common.CenteredMessage
 import app.magnetar.ui.common.DhtChip
 import app.magnetar.ui.common.SectionTitle
 import app.magnetar.ui.common.TrustBadge
+import app.magnetar.ui.common.atDiscovery
 import app.magnetar.ui.common.attrDetails
 import app.magnetar.ui.common.cachedAgo
+import app.magnetar.ui.common.commentsLeftOut
 import app.magnetar.ui.common.copyToClipboard
 import app.magnetar.ui.common.formatAge
 import app.magnetar.ui.common.formatAgo
 import app.magnetar.ui.common.formatBytes
+import app.magnetar.ui.common.formatCount
 import app.magnetar.ui.common.formatTimestamp
 import app.magnetar.ui.common.openMagnetExternally
 import app.magnetar.ui.common.peersText
@@ -303,7 +306,12 @@ private fun DetailBody(
         }
 
         if (detail.comments.isNotEmpty()) {
-            item { SectionTitle("Comments (${detail.comments.size})") }
+            item {
+                SectionTitle("Comments (${formatCount(maxOf(detail.comments.size.toLong(), detail.commentsTotal ?: 0))})")
+                commentsLeftOut(detail.comments.size, detail.commentsTotal)?.let {
+                    Text(it, style = MaterialTheme.typography.labelMedium)
+                }
+            }
             items(detail.comments, key = { "c:" + it.eventId }) { c ->
                 Column(Modifier.padding(vertical = 6.dp)) {
                     Text("${shortKey(c.pubkey)} · ${formatAge(c.createdAt)}", style = MaterialTheme.typography.labelMedium)
@@ -421,7 +429,10 @@ private fun SwarmCard(
                 }
             }
             if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (l == null) {
+            val early = l?.let(::atDiscovery)
+            if (early != null) {
+                Text(early, style = MaterialTheme.typography.bodyMedium)
+            } else if (l == null) {
                 Text(bestPeers?.let { "≈$it peers (last check)" } ?: "Not checked yet", style = MaterialTheme.typography.bodyMedium)
             } else {
                 val status = when (l.bestPeers) {

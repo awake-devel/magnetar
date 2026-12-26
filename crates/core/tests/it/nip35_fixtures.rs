@@ -19,6 +19,30 @@ fn files(t: &ParsedTorrent) -> Vec<(&str, Option<u64>)> {
     t.files.iter().map(|f| (f.path.as_str(), f.size)).collect()
 }
 
+/// The byte types write the JSON the hex strings write today, for every id of the real events.
+#[test]
+fn hash_types_keep_the_json_of_the_fixtures() {
+    use magnetar_core::hash::{InfoHash, Key32};
+    fn same<T: serde::Serialize + serde::de::DeserializeOwned>(hex: &String) {
+        let json = serde_json::to_string(hex).unwrap();
+        let typed: T = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&typed).unwrap(), json);
+    }
+    let mut infohashes = 0;
+    for ev in torrents_fixture() {
+        same::<Key32>(&ev.id);
+        same::<Key32>(&ev.pubkey);
+        if let Ok(t) = parse_torrent(&ev) {
+            same::<InfoHash>(&t.infohash);
+            if let Some(v2) = &t.infohash_v2 {
+                same::<Key32>(v2);
+            }
+            infohashes += 1;
+        }
+    }
+    assert!(infohashes > 40, "{infohashes}");
+}
+
 #[test]
 fn every_torrent_fixture_verifies_and_parses() {
     let events = torrents_fixture();

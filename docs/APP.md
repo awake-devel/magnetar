@@ -1,6 +1,6 @@
 # The Android app: a pure server frontend (D79–D84)
 
-The app was rebuilt from scratch in 2026-10 (branch `app/rebuild`). It is a thin Kotlin client
+The app was rebuilt from scratch in 2026-10. It is a thin Kotlin client
 of the server's REST API (docs/API.md) and nothing else: no Rust, no uniffi, no JNA, no phone
 crawler, no local search engine, no downloads. It keeps the package name `app.magnetar` and
 the release key in `android/keystore/`, so it installs over the old app and keeps the user's
@@ -10,8 +10,8 @@ settings (§7).
 
 | Tab | Content |
 |---|---|
-| **Search** | Search box with instant results (search as you type); filter sheet with live facet counts (category, languages, subtitles, resolution, source, codec, HDR, audio, genre, movie/series/anime, rating, years, **Source Nostr / DHT**, and with `probe_filters` what header probes read from the files: audio/subtitle track languages, picture class, video codec, HDR, audio format incl. Atmos, D122; with `probe_kinds` also audio track kind, subtitle kind and subtitle format, D126), sort; result list (title, media line "Title (year) · rating", attributes, size, seeders, source badge Nostr / DHT / both); torrent detail (media card with poster, French overview, release attributes, files, swarm with **Check now** and the seeder history chart, trust, *Open magnet* / *Copy magnet*); title page grouping the releases of one movie/series |
-| **Saved** | Saved searches (stored on the server), run one, edit, delete, per-search "notify"; hourly notifications through the server's stateless poll |
+| **Search** | Search box with instant results (search as you type); filter sheet with live facet counts (category, languages, subtitles, resolution, source, codec, HDR, audio, genre, movie/series/anime, rating, years, **Source Nostr / DHT**, and with `probe_filters` what header probes read from the files: audio/subtitle track languages, picture class, video codec, HDR, audio format incl. Atmos, D122; with `probe_kinds` also audio track kind, subtitle kind and subtitle format, D126), sort; result list (title, media line "Title (year) · rating", attributes, size, seeders, source badge Nostr / DHT / both); torrent detail (media card with poster, overview in the server's preferred language (`MAGNETAR_TMDB_LANGS`), release attributes, files, swarm with **Check now** and the seeder history chart, trust, *Open magnet* / *Copy magnet*); title page grouping the releases of one movie/series |
+| **Saved** | Saved searches (stored on the server), run one, delete, per-search "notify" (to change a query, save the new search and delete the old one; the web UI can edit); hourly notifications through the server's stateless poll |
 | **Stats** | Health card, breakdown charts with cross-filtering, activity series, "Where discoveries come from" and the crawl map (§15), the four network graphs: web of trust, relays and publishers, title releases (from a title page), swarm (from a detail page) |
 | **Settings** | Server URL + API token + *Test connection*; trust root with **Get my key from Amber** (NIP-55 `get_public_key`) and nsec rejection; trust threshold (pushed to the server); *Show adult content*; saved-search notifications on/off; TMDB / IMDb attribution; version |
 
@@ -48,7 +48,7 @@ Not in the app, by decision (D79):
 - **Background: WorkManager** for the hourly saved-search poll (§8). No foreground service.
 - **Settings: `SharedPreferences`** file `settings` (the old app's file, §7), wrapped by
   `settings.SettingsStore` exposing a `StateFlow<AppSettings>`. No DataStore: it would need a
-  migration of its own and buys nothing for eight values.
+  migration of its own and buys nothing for six values.
 
 ### Libraries (D80) — versions and licences checked on Maven Central, 2026-10-27
 
@@ -79,11 +79,14 @@ android/app/src/main/java/app/magnetar/
   api/
     MagnetarApi.kt        one suspend fun per endpoint, auth, error mapping
     Models.kt             @Serializable mirrors of magnetar_core::{api,model,query} types
+    StatsModels.kt        the same for the Stats, graph and crawl-map answers
+    TimingListener.kt     request timing
     ApiException.kt       sealed error type the UI renders
     Http.kt               shared OkHttpClient, timeouts per request class, Call.await()
   settings/
     AppSettings.kt        the values + checks (nsec rejection, URL normalisation)
     SettingsStore.kt      SharedPreferences "settings" + migration from the old app
+    Nip19.kt SettingsChecks.kt  key decoding, checks of the URL, token and key fields
   cache/PageCache.kt      recent pages and details on disk (§5)
   data/Repository.kt      settings + service + /health features + cache, shared by the screens
   api/MagnetarService.kt  the interface the view models call (a fake in the unit tests)
@@ -120,7 +123,7 @@ Routes: `search`, `saved`, `stats`, `settings` (tabs); `torrent/{infohash}`, `ti
 | Seeder history chart | `GET /api/v1/torrents/{infohash}/liveness-history?days=90` | `liveness_history` |
 | Title page | `POST /api/v1/media/{id}/releases` (`SearchQuery` with the active filters) | `media_releases` |
 | Title releases graph / swarm graph | `GET /api/v1/graphs/media/{id}`, `GET /api/v1/graphs/swarm/{infohash}` | `graphs` |
-| Saved list / edit / delete | `GET /api/v1/saved-searches`, `POST`, `PUT /{id}`, `DELETE /{id}` | `PUT`/`GET /{id}`: `saved_search_poll` |
+| Saved list / create / notify switch / delete | `GET /api/v1/saved-searches`, `POST`, `PUT /{id}`, `DELETE /{id}` | `PUT /{id}`: `saved_search_poll` |
 | Notifications (worker) | `GET /api/v1/saved-searches/poll?since=…[&adult=1]` | `saved_search_poll` |
 | Stats health | `GET /api/v1/stats/health` | `stats` |
 | Stats breakdowns (cross-filter) | `POST /api/v1/stats/breakdown` `{query, fields, top}` | `stats` |
@@ -135,10 +138,8 @@ Routes: `search`, `saved`, `stats`, `settings` (tabs); `torrent/{infohash}`, `ti
 A query that uses a feature-gated field (release filters, rating sort, source chips) is never
 sent to a server that lacks the feature: it would ignore the field and answer unfiltered
 (docs/FILTERS.md). A feature the server does not list is hidden, with a one-line "needs a newer server" where a
-whole section disappears. Production on 2026-10-27 (v0.2.0 before stage 1) lists `filters,
-facet_set, media_releases, liveness_history, stats, graphs, adult_filter, origin, dht`, so
-until it is updated the Saved tab still lists/creates/deletes searches but notifications show
-"needs a newer server".
+whole section disappears. For example, on a server without `saved_search_poll` the Saved tab
+still lists, creates and deletes searches, but notifications show "needs a newer server".
 
 ### JSON rules
 
@@ -238,9 +239,9 @@ APK installs over the old app and Android keeps its data directory.
 
 File `ui`, key `asked_notifications` (one-time permission prompt) is kept as is.
 
-**Leftovers of the old app**, removed at start (skeleton): the unique WorkManager works
+**Leftovers of the old app**, removed at start: the unique WorkManager works
 `crawl-sync` and `crawl-sync-now` (their worker class no longer exists) and the notification
-channel `downloads`. In the Saved stage: the old app's saved searches lived only in its SQLite
+channel `downloads`. The old app's saved searches lived only in its SQLite
 file `databases/magnetar.db` (table `saved_searches(name, query JSON, notify)`); they are read
 once with the platform `android.database.sqlite` (no library) and created on the server
 (`POST /api/v1/saved-searches`, skipping a name + query already there); only after every one
@@ -273,7 +274,7 @@ downloaded (`Android/data/app.magnetar/files/Download/magnetar/`) are left alone
 
 ## 10. Build (D79)
 
-Plain Gradle: `scripts/build-android.sh` = `./gradlew assembleDebug assembleRelease` (or
+Plain Gradle: `scripts/build-android.sh` = `./gradlew testDebugUnitTest assembleDebug assembleRelease` (or
 `GRADLE_TASKS`), creating the release key on first run as before. No cargo-ndk, no NDK, no
 Rust. `android/app/build.gradle.kts` still reads `versionName` from `[workspace.package]
 version` in `Cargo.toml`. `crates/ffi` and `crates/uniffi-bindgen` are removed from the
@@ -309,11 +310,15 @@ Each run: the cached first page, if any, shown at once with "cached · N min ago
 server URL) → `POST /search` → the live page replaces it (scroll kept if the first hit
 is the same) and is written to the cache. Offline / timeout / index building keep the cached
 page with a banner; other errors clear it. The cache key is the query as asked (every filter,
-before dropping those the server lacks) with the date preset instead of the clock, so "7 days" hits the same entry tomorrow. Rows: media line
+before dropping those the server lacks) with the date preset instead of the clock, so "7 days" hits the same entry tomorrow. The list stops at the server's offset cap: after 10,000 hits it says
+"No more results can be listed: refine the search." (`SearchQuery.MAX_OFFSET`, D212; the footer is
+**UNVERIFIED** on a phone). Rows: media line
 "Title (year) · ★ 7.4 ›" (tap = title page), title, size · peers (tracker S/L, else "≈N peers"
 from `best_peers`) · dead · age, attribute badges (the old ffi `badges`, now `ui/common/Labels.kt`,
 checked against the Rust parser's output in `LabelsTest`), "matched in file: …", and the
-source badge (trust star / DHT / both). "1,000+" when `total_is_lower_bound`.
+source badge (trust star / DHT / both). "1,000+" when `total_is_lower_bound`. With `partial` a line above
+the list says "The search index is still being built: some torrents are missing." (D217, **UNVERIFIED** on a
+phone).
 
 **Filter sheet.** Opening it (and every draft change, 300 ms debounce) asks
 `POST /facets {query: draft, fields: category, origin?, language…media_kind?, probe_*?, size: 40}`. Chip
@@ -390,7 +395,9 @@ a device (`uitest/uitest.py` was moved to the dropdown tags but not run).
 asked once more after 4 s when the poster or overview is still missing, D42), attributes line,
 *Open magnet* / *Copy magnet*, swarm card (*Check now* = `POST …/liveness`, then the history is
 reloaded; seeders step chart drawn with Canvas from `liveness-history?days=90`, seeders =
-max(tracker, DHT estimate), unanswered points skipped), DHT card or trust card, *Detected*
+max(tracker, DHT estimate), unanswered points skipped; when only the number of peers met while the
+metadata was fetched is known, it says "3 peers known when its metadata was fetched; no seed check
+has answered yet", D179), DHT card or trust card, *Detected*
 card (D121: `TorrentDetail.probe`, hidden when absent; one block per probed file, named from
 the shown file list by `index`: sniff description, confidence, verified / unverified, container,
 duration, bitrate, video codec and profile, resolution, fps, bit depth, HDR10 / HDR10+ / HLG /
@@ -407,7 +414,7 @@ probes carry no kinds (tests: `ProbeFormatTest`, `SearchModelTest`,
 `SearchViewModelTest`, `ScreensViewModelTest`; UNVERIFIED on a device); console platform, title, title / content id, region, version, warnings for
 `suspicious_executable` and `extension_mismatch`; then status, hash-check and probe age;
 ISO 639-2 names from a built-in table, `ui/detail/ProbeFormat.kt`), file tree, trackers, tags,
-description, comments, other publishers. Cached for offline viewing.
+description, comments (the newest 500, with the number of older ones that are not shown, D216), other publishers. Cached for offline viewing.
 
 **Track corrections** (D128–D131, docs/PROBES.md §12, docs/API.md; `ui/detail/ProbeCorrection.kt`
 pure, `ProbeCard.kt` UI). Only with `probe_corrections` in `/health`; without it the card is the
@@ -507,9 +514,9 @@ bundled `fake_server.py`; `--production URL` adds read-only flows and the timing
   counts in flight. The adult switch goes into every breakdown body. Activity: one metric at a
   time (`GET /stats/timeseries`), days or hours, the DHT metrics (`dht_torrents_added`,
   `dht_hashes_seen`, `dht_fetch_ok`, `dht_fetch_fail`, `dht_blocked` as a count) when the server
-  lists feature `dht`. Since D156 the server never crawls the DHT and never lists it, so the
-  DHT metrics and the health card's DHT crawler lines are not shown (known limitation,
-  docs/ROADMAP.md "DHT activity charts from worker data").
+  lists feature `dht`. No current server lists it, because the server itself never crawls the DHT
+  (D156), so the DHT metrics and the health card's DHT crawler lines are not shown (docs/ROADMAP.md
+  "DHT activity charts from worker data").
   **File kinds** (D139, with `probe_file_kinds`; tag `breakdown_file_group`): one more
   `POST /stats/breakdown {query, fields: ["file_group"], top: 50}` in a flow of its own (cached
   like the others, a newer request cancels it), bars per group (`bar_file_group_{g}`, catalogue
@@ -653,12 +660,12 @@ offline cache per request, 404.
 **"Header probes"** (D117, D118, docs/PROBES.md §10; `GET /api/v1/stats`, asked only when
 `/health` lists `workers`): a card at the end of the Status tab (`ui/stats/ProbesCard.kt`,
 helpers in `ProbesModel.kt`), left out when the answer has no `probe_backfill` (older server,
-no workers) or the request fails. It shows the backfill progress as a bar and a percent, probed
-against what is left to try (`probed / (probed + remaining)`, never "100 %" while something is
-left, "<1 %" once something is probed); then *Probed*, *Remaining*, *Waiting / leased /
-retrying*, *Closed* with one line per outcome (`closed` pairs, most first; the blank outcome the server
+no workers) or the request fails. It shows *Probed*, *In the queue*, *Waiting / leased /
+retrying* and *Closed* with one line per outcome (`closed` pairs, most first; the blank outcome the server
 sends for rows closed without one shows as *unknown*), when the queue was
-last filled and when the counts were taken. One block per worker follows: connected or not,
+last filled and when the counts were taken. There is no percentage: the server keeps only the best
+200,000 or so candidates in the queue (D181), which says nothing about how much is left to probe.
+One block per worker follows: connected or not,
 badges *discovery off* (`dht.discover: false`; an older worker sends none and discovers),
 *backfill on* (`dht.backfill` present), *probes on* (`dht.probe`), the server's
 `backfill_*_total` counters and the heartbeat's in-worker / fetched / no peers / failed / lease

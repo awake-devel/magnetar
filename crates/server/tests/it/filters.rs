@@ -1,21 +1,17 @@
-//! Release/media filters (D44): attributes parsed at ingest and by the backfill, the same
-//! filter semantics on the Tantivy index and the Postgres fallback, disjunctive facet counts,
-//! the per-title release view, the saved-search notifier, the API forms.
-//! Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED).
+//! Release/media filters (D44): attributes parsed at ingest and by the backfill, the filter
+//! semantics, disjunctive facet counts, the per-title release view, the saved-search notifier, the
+//! API forms. Needs MAGNETAR_TEST_DATABASE_URL (else SKIPPED).
 
 use crate::common;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
+use common::fixtures::{checked, listing};
 use common::*;
 use magnetar_core::api::{FacetSet, FacetsRequest, Health, MediaReleases};
 use magnetar_core::model::*;
 use magnetar_core::query::{SearchPage, SearchQuery, Sort};
-use magnetar_core::release::{PARSER_VERSION, ReleaseAttrs};
+use magnetar_core::release::ReleaseAttrs;
 use magnetar_core::store::Store;
 use magnetar_server::PgStore;
-use magnetar_server::search_index::{self, SearchIndex, load};
 
 fn q() -> SearchQuery {
     SearchQuery {
@@ -32,34 +28,6 @@ fn infohashes(p: &SearchPage) -> Vec<String> {
     v
 }
 
-struct Ix {
-    idx: Arc<SearchIndex>,
-    dir: PathBuf,
-}
-
-impl Drop for Ix {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-async fn index_for(store: &PgStore) -> Ix {
-    let dir = std::env::temp_dir().join(format!("magnetar-fx-{:016x}", rand::random::<u64>()));
-    let id = load::database_id(store.pool()).await.unwrap();
-    let idx = SearchIndex::open_async(dir.clone(), id).await.unwrap();
-    search_index::build(store.pool(), &idx).await.unwrap();
-    store.attach_search_index(idx.clone());
-    Ix { idx, dir }
-}
-
-async fn sync(store: &PgStore, ix: &Ix) {
-    while search_index::apply_changes(store.pool(), &ix.idx)
-        .await
-        .unwrap()
-        > 0
-    {}
-}
-
 async fn media(
     store: &PgStore,
     kind: &str,
@@ -69,33 +37,38 @@ async fn media(
     rating: f32,
 ) -> i64 {
     sqlx::query_scalar(
-        "INSERT INTO media (kind, title, year, genres, rating, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 0) RETURNING id",
+        "INSERT INTO media (kind, title, year, genres, rating)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
     .bind(kind)
     .bind(title)
     .bind(year)
     .bind(genres.iter().map(|g| g.to_string()).collect::<Vec<_>>())
     .bind(rating)
-    .fetch_one(store.pool())
+    .fetch_one(&store.pools().crawl)
     .await
     .unwrap()
 }
 
-async fn link(store: &PgStore, infohash: u64, media_id: i64) {
+async fn link(store: &PgStore, torrent_id: i64, media_id: i64) {
     sqlx::query(
-        "INSERT INTO torrent_media (infohash, media_id, method, confidence, matcher_version, matched_at)
-         VALUES ($1, $2, 'manual', 1.0, 1, 0)",
+        "INSERT INTO torrent_media (torrent_id, media_id, method, confidence, matcher_version)
+         VALUES ($1, $2, 'manual', 1.0, 1)",
     )
-    .bind(ih(infohash))
+    .bind(torrent_id)
     .bind(media_id)
-    .execute(store.pool())
+    .execute(&store.pools().crawl)
     .await
     .unwrap();
 }
 
+/// A listing with its event; returns the torrent's id.
+async fn put(s: &PgStore, t: T) -> i64 {
+    listing(&s.pools().crawl, t).await.torrent_id
+}
+
 /// A small mixed corpus: French scene films and series, anime, a DHT-style torrent.
-async fn corpus(s: &PgStore) -> (i64, i64) {
+async fn corpus(s: &PgStore) -> (i64, i64, Vec<i64>) {
     let film = media(
         s,
         "movie",
@@ -136,17 +109,19 @@ async fn corpus(s: &PgStore) -> (i64, i64) {
         ),
         (8, "Old.Film.1999.ENGLISH.DVDRip.XviD-OLD", Category::Video),
     ];
+    let mut ids = Vec::new();
     for (n, title, cat) in rows {
-        put(
+        let id = put(
             s,
             torrent(*n, 1, NOW - *n as i64 * 10, *n, title)
                 .cat(*cat)
                 .size(1 << 30),
         )
         .await;
+        ids.push(id);
     }
     // DHT-style: the name says nothing, the files do.
-    put(
+    let id = put(
         s,
         torrent(9, 1, NOW - 90, 9, "Some Folder")
             .cat(Category::Video)
@@ -156,27 +131,30 @@ async fn corpus(s: &PgStore) -> (i64, i64) {
             ]),
     )
     .await;
+    ids.push(id);
     for n in [1, 2, 3] {
-        link(s, n, film).await;
+        link(s, ids[n - 1], film).await;
     }
     for n in [4, 5, 6] {
-        link(s, n, show).await;
+        link(s, ids[n - 1], show).await;
     }
-    (film, show)
+    (film, show, ids)
 }
 
 async fn attrs_of(s: &PgStore, n: u64) -> ReleaseAttrs {
     let a: sqlx::types::Json<ReleaseAttrs> =
-        sqlx::query_scalar("SELECT attrs FROM torrent_attrs WHERE infohash = $1")
-            .bind(ih(n))
-            .fetch_one(s.pool())
+        sqlx::query_scalar("SELECT attrs FROM torrents WHERE infohash = $1")
+            .bind(common::fixtures::hash(n))
+            .fetch_one(&s.pools().crawl)
             .await
             .unwrap();
     a.0
 }
 
+/// Attributes are written with the torrent; the walk that parses old rows again is tested in
+/// `db_jobs::attrs_*`.
 #[tokio::test]
-async fn parsed_at_ingest_and_backfilled() {
+async fn parsed_at_ingest() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
     corpus(s).await;
@@ -190,55 +168,21 @@ async fn parsed_at_ingest_and_backfilled() {
         "from the largest video file"
     );
     assert_eq!(a.subtitles, ["fr"]);
-    // Generated filter columns follow the JSON.
-    let (langs, res): (Vec<String>, Option<String>) =
-        sqlx::query_as("SELECT languages, resolution FROM torrent_attrs WHERE infohash = $1")
-            .bind(ih(2))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
+    let a = attrs_of(s, 2).await;
     assert_eq!(
-        (langs, res.as_deref()),
+        (a.languages, a.resolution.as_deref()),
         (vec!["fr".into(), "fr-ca".into()], Some("720p"))
     );
-    assert!(!magnetar_server::attrs::pending(s.pool()).await.unwrap());
-
-    // Rows lost or written by an older parser are parsed again.
-    sqlx::query("DELETE FROM torrent_attrs WHERE infohash = $1")
-        .bind(ih(3))
-        .execute(s.pool())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE torrent_attrs SET parser_version = 0, attrs = '{}' WHERE infohash = $1")
-        .bind(ih(4))
-        .execute(s.pool())
-        .await
-        .unwrap();
-    assert!(magnetar_server::attrs::pending(s.pool()).await.unwrap());
-    let r = magnetar_server::attrs::backfill(s.pool(), false, None)
-        .await
-        .unwrap();
-    assert_eq!((r.scanned, r.parsed), (9, 2));
     assert_eq!(attrs_of(s, 3).await.source.as_deref(), Some("remux"));
     assert_eq!(attrs_of(s, 4).await.episode, Some(9));
-    let v: i16 = sqlx::query_scalar("SELECT min(parser_version) FROM torrent_attrs")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(v, PARSER_VERSION);
-    let r = magnetar_server::attrs::backfill(s.pool(), true, None)
-        .await
-        .unwrap();
-    assert_eq!(r.parsed, 9, "--force re-parses everything");
 }
 
 #[tokio::test]
-async fn filters_match_on_index_and_postgres() {
+async fn filters_match() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
     corpus(s).await;
-    let sql = PgStore::from_pool(s.pool().clone());
-    let ix = index_for(s).await;
+    let ix = TestIndex::of(s).await;
     let cases: Vec<(&str, SearchQuery, Vec<u64>)> = vec![
         (
             "fr-ca",
@@ -393,33 +337,29 @@ async fn filters_match_on_index_and_postgres() {
     for (name, query, want) in cases {
         let want: Vec<String> = want.into_iter().map(ih).collect();
         let a = s.search(&query, NOW).await.unwrap();
-        let b = sql.search(&query, NOW).await.unwrap();
-        assert_eq!(infohashes(&a), want, "index: {name}");
-        assert_eq!(infohashes(&b), want, "postgres: {name}");
+        assert_eq!(infohashes(&a), want, "{name}");
         assert_eq!(a.total, want.len() as u64, "{name}");
     }
-    // Rating sort: rated first (best first), unrated last, on both paths.
+    // Rating sort: rated first (best first), unrated last.
     let rated = SearchQuery {
         sort: Sort::Rating,
         ..q()
     };
-    for store in [s, &sql] {
-        let p = store.search(&rated, NOW).await.unwrap();
-        let top: Vec<Option<f32>> = p.hits.iter().take(6).map(|h| h.media_rating).collect();
-        assert_eq!(top[..3], [Some(8.9); 3]);
-        assert_eq!(top[3..6], [Some(6.1); 3]);
-        assert!(p.hits[6..].iter().all(|h| h.media_rating.is_none()));
-        assert!(p.hits.iter().all(|h| h.attrs.is_some()));
-    }
+    let p = s.search(&rated, NOW).await.unwrap();
+    let top: Vec<Option<f32>> = p.hits.iter().take(6).map(|h| h.media_rating).collect();
+    assert_eq!(top[..3], [Some(8.9); 3]);
+    assert_eq!(top[3..6], [Some(6.1); 3]);
+    assert!(p.hits[6..].iter().all(|h| h.media_rating.is_none()));
+    assert!(p.hits.iter().all(|h| h.attrs.is_some()));
     // A changed attribute reaches the index through the change log.
     sqlx::query(
-        "UPDATE torrent_attrs SET attrs = jsonb_set(attrs, '{resolution}', '\"480p\"') WHERE infohash = $1",
+        "UPDATE torrents SET attrs = jsonb_set(attrs, '{resolution}', '\"480p\"') WHERE infohash = $1",
     )
-    .bind(ih(8))
-    .execute(s.pool())
+    .bind(common::fixtures::hash(8))
+    .execute(&s.pools().crawl)
     .await
     .unwrap();
-    sync(s, &ix).await;
+    ix.sync().await;
     let p = s
         .search(
             &SearchQuery {
@@ -442,20 +382,16 @@ async fn facet_counts_leave_out_their_own_filter() {
         .map(String::from)
         .to_vec();
     assert!(
-        s.facet_set(&q(), &fields, 20, NOW).await.unwrap().is_none(),
+        s.facet_set(&q(), &fields, 20).await.unwrap().is_none(),
         "503 before the build"
     );
-    let _ix = index_for(s).await;
+    let _ix = TestIndex::of(s).await;
     let query = SearchQuery {
         languages: vec!["fr-ca".into()],
         resolutions: vec!["1080p".into()],
         ..q()
     };
-    let set: FacetSet = s
-        .facet_set(&query, &fields, 20, NOW)
-        .await
-        .unwrap()
-        .unwrap();
+    let set: FacetSet = s.facet_set(&query, &fields, 20).await.unwrap().unwrap();
     assert_eq!(set.total, 1, "only #1 is fr-ca and 1080p");
     let count = |f: &str, v: &str| {
         set.facets
@@ -474,7 +410,7 @@ async fn facet_counts_leave_out_their_own_filter() {
     // Unfiltered facets apply every filter.
     assert_eq!(count("source", "web-dl"), 1);
     assert_eq!(count("genre", "comedy"), 1);
-    let bad = s.facet_set(&q(), &["nope".to_string()], 20, NOW).await;
+    let bad = s.facet_set(&q(), &["nope".to_string()], 20).await;
     assert!(matches!(bad, Err(magnetar_core::Error::Invalid(_))));
 }
 
@@ -485,77 +421,57 @@ type GroupKey<'a> = (Option<i32>, Option<i32>, Option<&'a str>, &'a str);
 async fn releases_grouped_per_title() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    let (film, show) = corpus(s).await;
+    let (film, show, ids) = corpus(s).await;
     for (n, seeders) in [(4, 50), (5, 3), (6, 7), (1, 9), (2, 1)] {
-        s.put_liveness(&Liveness {
-            infohash: ih(n),
-            seeders: Some(seeders),
-            leechers: Some(0),
-            completed: None,
-            dht_peers_est: None,
-            source: LivenessSource::Udp,
-            trackers_ok: 1,
-            trackers_failed: 0,
-            checked_at: NOW,
-            expires_at: NOW + 3600,
+        checked(&s.pools().crawl, ids[n - 1], seeders).await;
+    }
+    let _ix = TestIndex::of(s).await;
+    let r = s.media_releases(show, &q(), NOW).await.unwrap().unwrap();
+    assert_eq!(r.total, 3);
+    let keys: Vec<GroupKey> = r
+        .groups
+        .iter()
+        .map(|g| {
+            (
+                g.season,
+                g.episode,
+                g.resolution.as_deref(),
+                g.language.as_str(),
+            )
         })
-        .await
-        .unwrap();
-    }
-    for indexed in [false, true] {
-        let _ix = if indexed {
-            Some(index_for(s).await)
-        } else {
-            None
-        };
-        let r = s.media_releases(show, &q(), NOW).await.unwrap().unwrap();
-        assert_eq!(r.total, 3);
-        let keys: Vec<GroupKey> = r
-            .groups
-            .iter()
-            .map(|g| {
-                (
-                    g.season,
-                    g.episode,
-                    g.resolution.as_deref(),
-                    g.language.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                (Some(5), None, Some("1080p"), "multi"),
-                (Some(5), Some(9), Some("1080p"), "multi"),
-                (Some(5), Some(9), Some("720p"), "vostfr"),
-            ],
-            "indexed: {indexed}"
-        );
-        assert_eq!(r.groups[1].language_label, "MULTi");
-        assert_eq!(r.media.as_ref().unwrap().title, "Fargo");
-        // Films: one group per quality/language, no seasons.
-        let r = s.media_releases(film, &q(), NOW).await.unwrap().unwrap();
-        let keys: Vec<(Option<&str>, &str)> = r
-            .groups
-            .iter()
-            .map(|g| (g.resolution.as_deref(), g.language.as_str()))
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                (Some("2160p"), "vff"),
-                (Some("1080p"), "multi-vf2"),
-                (Some("720p"), "vfq")
-            ]
-        );
-        // Filters apply.
-        let fr_ca = SearchQuery {
-            languages: vec!["fr-ca".into()],
-            ..q()
-        };
-        let r = s.media_releases(film, &fr_ca, NOW).await.unwrap().unwrap();
-        assert_eq!(r.total, 2);
-    }
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            (Some(5), None, Some("1080p"), "multi"),
+            (Some(5), Some(9), Some("1080p"), "multi"),
+            (Some(5), Some(9), Some("720p"), "vostfr"),
+        ]
+    );
+    assert_eq!(r.groups[1].language_label, "MULTi");
+    assert_eq!(r.media.as_ref().unwrap().title, "Fargo");
+    // Films: one group per quality/language, no seasons.
+    let r = s.media_releases(film, &q(), NOW).await.unwrap().unwrap();
+    let keys: Vec<(Option<&str>, &str)> = r
+        .groups
+        .iter()
+        .map(|g| (g.resolution.as_deref(), g.language.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            (Some("2160p"), "vff"),
+            (Some("1080p"), "multi-vf2"),
+            (Some("720p"), "vfq")
+        ]
+    );
+    // Filters apply.
+    let fr_ca = SearchQuery {
+        languages: vec!["fr-ca".into()],
+        ..q()
+    };
+    let r = s.media_releases(film, &fr_ca, NOW).await.unwrap().unwrap();
+    assert_eq!(r.total, 2);
     assert!(
         s.media_releases(999_999, &q(), NOW)
             .await
@@ -568,74 +484,52 @@ async fn releases_grouped_per_title() {
 async fn saved_searches_honour_filters() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    for indexed in [false, true] {
-        let base = if indexed { 100 } else { 0 };
-        let _ix = if indexed {
-            Some(index_for(s).await)
-        } else {
-            None
-        };
-        let saved = SavedSearch {
-            id: 0,
-            name: format!("quebec {indexed}"),
-            query: SearchQuery {
-                text: format!("film{base}"),
-                languages: vec!["fr-ca".into()],
-                ..q()
-            },
-            notify: true,
-            last_checked: None,
-            last_seen_created_at: None,
-        };
-        let id = s.put_saved_search(&saved).await.unwrap();
-        // First poll records the watermark.
-        magnetar_core::notify::poll_saved_searches(s, NOW)
-            .await
-            .unwrap();
-        put(
-            s,
-            torrent(
-                base + 1,
-                1,
-                NOW + 10,
-                base + 1,
-                &format!("Film{base}.2024.VFQ.1080p.WEB.H264-X"),
-            ),
-        )
-        .await;
-        put(
-            s,
-            torrent(
-                base + 2,
-                1,
-                NOW + 11,
-                base + 2,
-                &format!("Film{base}.2024.VFF.1080p.WEB.H264-X"),
-            ),
-        )
-        .await;
-        if let Some(ix) = &_ix {
-            sync(s, ix).await;
-        }
-        let hits = magnetar_core::notify::poll_saved_searches(s, NOW + 20)
-            .await
-            .unwrap();
-        let mine: Vec<&String> = hits
-            .iter()
-            .filter(|(x, _)| x.id == id)
-            .flat_map(|(_, h)| h.iter().map(|h| &h.infohash))
-            .collect();
-        assert_eq!(mine, vec![&ih(base + 1)], "indexed: {indexed}");
-        s.delete_saved_search(id).await.unwrap();
-    }
+    let ix = TestIndex::of(s).await;
+    let saved = SavedSearch {
+        id: 0,
+        name: "quebec".into(),
+        query: SearchQuery {
+            text: "film".into(),
+            languages: vec!["fr-ca".into()],
+            ..q()
+        },
+        notify: true,
+        last_checked: None,
+        last_seen_created_at: None,
+    };
+    let id = s.put_saved_search(&saved).await.unwrap();
+    // First poll records the watermark.
+    magnetar_core::notify::poll_saved_searches(s, NOW)
+        .await
+        .unwrap();
+    put(
+        s,
+        torrent(1, 1, NOW + 10, 1, "Film.2024.VFQ.1080p.WEB.H264-X"),
+    )
+    .await;
+    put(
+        s,
+        torrent(2, 1, NOW + 11, 2, "Film.2024.VFF.1080p.WEB.H264-X"),
+    )
+    .await;
+    ix.sync().await;
+    let hits = magnetar_core::notify::poll_saved_searches(s, NOW + 20)
+        .await
+        .unwrap();
+    let mine: Vec<&String> = hits
+        .iter()
+        .filter(|(x, _)| x.id == id)
+        .flat_map(|(_, h)| h.iter().map(|h| &h.infohash))
+        .collect();
+    assert_eq!(mine, vec![&ih(1)]);
 }
 
 #[tokio::test]
 async fn api_forms() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    let (film, _) = corpus(s).await;
-    let _ix = index_for(s).await;
+    let (film, _, _) = corpus(s).await;
+    let _ix = TestIndex::of(s).await;
     let base = spawn_server(s).await;
     let http = reqwest::Client::new();
     let health: Health = http

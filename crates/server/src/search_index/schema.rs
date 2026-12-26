@@ -3,8 +3,8 @@
 //! Text fields share one analyzer (split on anything but letters/digits, lowercase, ASCII
 //! folding: `Été` == `ete`); no stop words, no stemming. Numbers are stored and fast (filters and
 //! sorts read the fast columns). `FACETS` lists the keyword fields the facet API counts and the
-//! release/media filters of D44 test; adding one means a new entry here and a `SCHEMA_VERSION`
-//! bump, which rebuilds the index on the next start.
+//! release/media filters of D44 test; adding one means a new entry here and a higher
+//! [`VERSION`], which rebuilds the index on the next start.
 
 use magnetar_core::model::{Category, MediaKind, Origin};
 use magnetar_core::release::ReleaseAttrs;
@@ -17,20 +17,27 @@ use tantivy::tokenizer::{
 };
 use tantivy::{TantivyDocument, Term};
 
-/// Bump on any change to fields, analyzer or document contents: the index is rebuilt.
+pub const TOKENIZER: &str = "magnetar";
+
+/// Raise it on any change to fields, analyzer or document contents: a new index is built. The old
+/// one answers meanwhile when [`Fields::of`] can read it, so a changed analyzer also needs
+/// another name in `TOKENIZER`: queries on the old index would be split in the new way.
 /// 2: release attributes (D44): `attrs`, `year`, the attribute facets, `year` facet = media
 /// year else parsed year.
 /// 3: `adult` (D52): canonical category `porn` or a DHT row classified `porn`.
 /// 4: DHT documents (D51): stored `origin`, facet `origin` (`nostr` / `dht`), DHT titles and
 /// file names searchable, `eligible_trust` lifted to `TRUSTED` when a DHT row exists.
 /// 5: header-probe facets (D122): `probe_language probe_subtitles probe_resolution probe_codec
-/// probe_hdr probe_audio` from `probe_attrs.tags`.
+/// probe_hdr probe_audio` from the tags of the probe.
 /// 6: probe kinds (D125): `probe_sub_kind probe_audio_kind probe_sub_format`, and the internal
 /// pair facets `probe_sub_pair probe_audio_pair`.
 /// 7: file kinds (D137): `probe_file_kind`, the groups (`fg:`) and labels (`fk:`) of every
 /// probed file.
-pub const SCHEMA_VERSION: u32 = 7;
-pub const TOKENIZER: &str = "magnetar";
+/// 8: the database of `crate::db`: a document is known by `torrents.id`, and of the seed check it
+/// holds `liveness.indexed_peers` alone. A page takes the counts it shows from Postgres, so a
+/// check that moves them little rewrites no document.
+pub const VERSION: u32 = 8;
+
 /// Descriptions are indexed up to this many characters (lower weight, mostly boilerplate).
 pub const DESCRIPTION_CHARS: i32 = 2000;
 /// File names are indexed up to this many characters of `files_text` per torrent.
@@ -142,7 +149,7 @@ pub const FACETS: &[FacetDef] = &[
         name: "origin",
         values: |d| d.origin.sources().into_iter().map(str::to_string).collect(),
     },
-    // Header probes (D122): what the files hold, from `probe_attrs.tags`
+    // Header probes (D122): what the files hold, from `probes.tags`
     // (`probes::facet_values`); empty for a torrent never probed.
     FacetDef {
         name: "probe_language",
@@ -240,10 +247,14 @@ pub struct DocMedia {
     pub genres: Vec<String>,
 }
 
-/// Everything one document holds, assembled from Postgres (`load::load_docs`).
+/// Everything one document holds, assembled from Postgres (`source::Source::load`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexDoc {
     pub infohash: String,
+    /// `torrents.id`: what the document is deleted and replaced by. It never leaves the server.
+    pub torrent_id: i64,
+    /// The file list of the names shown, None without files.
+    pub files_variant: Option<i16>,
     /// Canonical event (highest trust, then oldest, then lowest id; D6).
     pub event_id: String,
     pub pubkey: String,
@@ -264,19 +275,17 @@ pub struct IndexDoc {
     pub trust: u8,
     pub pow_bits: u8,
     pub source_url: Option<String>,
-    pub seeders: Option<u32>,
-    pub leechers: Option<u32>,
+    /// What filters and sorts read: the most peers the last answer found.
     pub best_peers: Option<u32>,
-    pub expires_at: Option<i64>,
     pub media: Option<DocMedia>,
-    /// Parsed release attributes (`torrent_attrs`, D44); None before the backfill reached it.
+    /// Parsed release attributes (`torrents.attrs`, D44); None before they were computed.
     pub attrs: Option<ReleaseAttrs>,
     /// A DHT row of this infohash is classified `porn` (D52).
     pub dht_adult: bool,
     /// Nostr events, a DHT row, or both (D51). A DHT-only document has no event, publisher or
     /// trust (`event_id`, `pubkey` empty).
     pub origin: Origin,
-    /// `probe_attrs.tags` (D117, D122): `r:2160p`, `a:fre`, …; empty when never probed.
+    /// `probes.tags` (D117, D122): `r:2160p`, `a:fre`, …; empty when never probed.
     pub probe_tags: Vec<String>,
 }
 
@@ -316,6 +325,8 @@ impl IndexDoc {
 pub struct Fields {
     pub schema: Schema,
     pub infohash: Field,
+    pub torrent_id: Field,
+    pub files_variant: Field,
     pub event_id: Field,
     pub pubkey: Field,
     pub publishers: Field,
@@ -335,10 +346,7 @@ pub struct Fields {
     /// Stored, one per publisher: publisher_count under a threshold = values reaching it.
     pub publisher_trust: Field,
     pub pow_bits: Field,
-    pub seeders: Field,
-    pub leechers: Field,
     pub best_peers: Field,
-    pub expires_at: Field,
     pub media_id: Field,
     pub media_year: Field,
     /// IMDb-style rating × 10 (NONE when unknown).
@@ -351,16 +359,16 @@ pub struct Fields {
     pub adult: Field,
     /// `nostr` | `dht` | `both` (D51), stored.
     pub origin: Field,
-    /// One keyword field per `FACETS` entry, same order.
-    pub facets: Vec<Field>,
+    /// One keyword field per `FACETS` entry, same order; None in an index older than the facet.
+    pub facets: Vec<Option<Field>>,
 }
 
 pub fn facet_field_name(name: &str) -> String {
     format!("f_{name}")
 }
 
-impl Fields {
-    pub fn new() -> Self {
+impl Default for Fields {
+    fn default() -> Self {
         let mut b = Schema::builder();
         let text = |stored: bool| {
             let o = TextOptions::default().set_indexing_options(
@@ -372,6 +380,12 @@ impl Fields {
         };
         let num: NumericOptions = NumericOptions::default().set_fast().set_stored();
         let infohash = b.add_text_field("infohash", STRING | STORED);
+        let torrent_id = b.add_i64_field(
+            "torrent_id",
+            NumericOptions::default().set_indexed().set_stored(),
+        );
+        let files_variant =
+            b.add_i64_field("files_variant", NumericOptions::default().set_stored());
         let event_id = b.add_text_field("event_id", STORED);
         let pubkey = b.add_text_field("pubkey", STORED);
         let publishers = b.add_text_field("publishers", STRING);
@@ -391,10 +405,7 @@ impl Fields {
         let publisher_trust =
             b.add_i64_field("publisher_trust", NumericOptions::default().set_stored());
         let pow_bits = b.add_i64_field("pow_bits", num.clone());
-        let seeders = b.add_i64_field("seeders", num.clone());
-        let leechers = b.add_i64_field("leechers", num.clone());
         let best_peers = b.add_i64_field("best_peers", num.clone());
-        let expires_at = b.add_i64_field("expires_at", num.clone());
         let media_id = b.add_i64_field("media_id", num.clone());
         let media_year = b.add_i64_field("media_year", num.clone());
         let media_rating = b.add_i64_field("media_rating", num.clone());
@@ -404,11 +415,13 @@ impl Fields {
         let origin = b.add_text_field("origin", STORED);
         let facets = FACETS
             .iter()
-            .map(|f| b.add_text_field(&facet_field_name(f.name), STRING | FAST))
+            .map(|f| Some(b.add_text_field(&facet_field_name(f.name), STRING | FAST)))
             .collect();
         Fields {
             schema: b.build(),
             infohash,
+            torrent_id,
+            files_variant,
             event_id,
             pubkey,
             publishers,
@@ -426,10 +439,7 @@ impl Fields {
             eligible_trust,
             publisher_trust,
             pow_bits,
-            seeders,
-            leechers,
             best_peers,
-            expires_at,
             media_id,
             media_year,
             media_rating,
@@ -440,22 +450,84 @@ impl Fields {
             facets,
         }
     }
+}
+
+impl Fields {
+    /// The fields of an index built with another version: every field of this one, by name
+    /// and with the same options, except facets, which it may lack. None = it cannot be read.
+    pub fn of(schema: Schema) -> Option<Self> {
+        let want = Fields::default();
+        if schema == want.schema {
+            return Some(want);
+        }
+        let find = |f: Field| {
+            let entry = want.schema.get_field_entry(f);
+            let found = schema.get_field(entry.name()).ok()?;
+            (schema.get_field_entry(found) == entry).then_some(found)
+        };
+        // A facet of the same name with other options is not one it lacks.
+        let facets = want.facets.iter().flatten().map(|f| {
+            let name = want.schema.get_field_name(*f);
+            match schema.get_field(name) {
+                Ok(_) => find(*f).map(Some),
+                Err(_) => Some(None),
+            }
+        });
+        Some(Fields {
+            infohash: find(want.infohash)?,
+            torrent_id: find(want.torrent_id)?,
+            files_variant: find(want.files_variant)?,
+            event_id: find(want.event_id)?,
+            pubkey: find(want.pubkey)?,
+            publishers: find(want.publishers)?,
+            title: find(want.title)?,
+            files: find(want.files)?,
+            description: find(want.description)?,
+            source_url: find(want.source_url)?,
+            media_title: find(want.media_title)?,
+            media_kind: find(want.media_kind)?,
+            category: find(want.category)?,
+            created_at: find(want.created_at)?,
+            total_size: find(want.total_size)?,
+            file_count: find(want.file_count)?,
+            trust: find(want.trust)?,
+            eligible_trust: find(want.eligible_trust)?,
+            publisher_trust: find(want.publisher_trust)?,
+            pow_bits: find(want.pow_bits)?,
+            best_peers: find(want.best_peers)?,
+            media_id: find(want.media_id)?,
+            media_year: find(want.media_year)?,
+            media_rating: find(want.media_rating)?,
+            year: find(want.year)?,
+            attrs: find(want.attrs)?,
+            adult: find(want.adult)?,
+            origin: find(want.origin)?,
+            facets: facets.collect::<Option<_>>()?,
+            schema,
+        })
+    }
 
     pub fn infohash_term(&self, infohash: &str) -> Term {
         Term::from_field_text(self.infohash, infohash)
     }
 
-    pub fn facet(&self, name: &str) -> Option<Field> {
-        FACETS
-            .iter()
-            .position(|f| f.name == name)
-            .map(|i| self.facets[i])
+    /// The document of the torrent with this id.
+    pub fn id_term(&self, torrent_id: i64) -> Term {
+        Term::from_field_i64(self.torrent_id, torrent_id)
+    }
+
+    /// Every document with an event of `pubkey`.
+    pub fn publisher_term(&self, pubkey: &str) -> Term {
+        Term::from_field_text(self.publishers, pubkey)
     }
 
     pub fn document(&self, d: &IndexDoc) -> TantivyDocument {
-        let opt = |v: Option<u32>| v.map_or(NONE, i64::from);
         let mut doc = TantivyDocument::new();
         doc.add_text(self.infohash, &d.infohash);
+        doc.add_i64(self.torrent_id, d.torrent_id);
+        if let Some(v) = d.files_variant {
+            doc.add_i64(self.files_variant, i64::from(v));
+        }
         doc.add_text(self.event_id, &d.event_id);
         doc.add_text(self.pubkey, &d.pubkey);
         for p in &d.publishers {
@@ -489,10 +561,7 @@ impl Fields {
             doc.add_i64(self.publisher_trust, *t);
         }
         doc.add_i64(self.pow_bits, i64::from(d.pow_bits));
-        doc.add_i64(self.seeders, opt(d.seeders));
-        doc.add_i64(self.leechers, opt(d.leechers));
-        doc.add_i64(self.best_peers, opt(d.best_peers));
-        doc.add_i64(self.expires_at, d.expires_at.unwrap_or(0));
+        doc.add_i64(self.best_peers, d.best_peers.map_or(NONE, i64::from));
         match &d.media {
             Some(m) => {
                 doc.add_text(self.media_title, &m.title);
@@ -518,16 +587,69 @@ impl Fields {
             doc.add_text(self.attrs, j);
         }
         for (def, field) in FACETS.iter().zip(&self.facets) {
+            let Some(field) = *field else { continue };
             for v in (def.values)(d) {
-                doc.add_text(*field, v);
+                doc.add_text(field, v);
             }
         }
         doc
     }
 }
 
-impl Default for Fields {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn with(change: impl FnOnce(&mut Vec<Value>)) -> Option<Fields> {
+        let mut v = serde_json::to_value(&Fields::default().schema).unwrap();
+        change(v.as_array_mut().unwrap());
+        Fields::of(serde_json::from_value(v).unwrap())
+    }
+
+    fn at(v: &mut [Value], name: &str) -> usize {
+        v.iter().position(|e| e["name"] == name).unwrap()
+    }
+
+    /// What an index of another version may lack: a facet, nothing else.
+    #[test]
+    fn fields_of_another_version() {
+        let now = Fields::default();
+        assert_eq!(with(|_| {}).unwrap().title, now.title);
+        // Other places, one facet less, a field this version does not know.
+        let f = with(|v| {
+            let (title, facet) = (at(v, "title"), at(v, "f_category"));
+            let last = v.len() - 1;
+            v.swap(title, last);
+            let gone = v.iter().position(|e| e["name"] == "f_category").unwrap();
+            assert_eq!(gone, facet);
+            let mut extra = v[facet].clone();
+            extra["name"] = "f_later".into();
+            v[facet] = extra;
+        })
+        .unwrap();
+        assert_ne!(f.title, now.title);
+        assert_eq!(f.schema.get_field_name(f.title), "title");
+        assert_eq!(f.facets.iter().filter(|f| f.is_none()).count(), 1);
+        assert_eq!(f.facets.len(), FACETS.len());
+        // Without `torrent_id`: an index of the database before `crate::db` (version 7), whose
+        // documents are known by their infohash.
+        for missing in ["title", "infohash", "publishers", "torrent_id"] {
+            let f = with(|v| {
+                let i = at(v, missing);
+                v.remove(i);
+            });
+            assert!(f.is_none(), "without {missing}");
+        }
+        // The same name with other options would be read wrongly.
+        for changed in ["title", "f_category"] {
+            let f = with(|v| {
+                let (from, to) = (at(v, "infohash"), at(v, changed));
+                v[to]["options"] = v[from]["options"].clone();
+                v[to]["options"]["fast"] = false.into();
+                v[to]["options"]["stored"] = true.into();
+            });
+            assert!(f.is_none(), "{changed} with other options");
+        }
     }
 }

@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
-magnetar-core = { workspace = true, features = ["downloads", "enrich", "dht-crawl", "probe"] }
+magnetar-core = { workspace = true, features = ["downloads", "enrich", "dht-crawl", "probe", "pg"] }
 # Label registry and id checks for uploaded header-probe results (D117).
 sniff.workspace = true
 sqlx.workspace = true
@@ -30,7 +30,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 async-trait.workspace = true
 futures.workspace = true
@@ -53,6 +53,7 @@ igd-next = { workspace = true, optional = true }
 maxminddb.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 sha1_smol.workspace = true
 nostr-sdk = "0.45.4"

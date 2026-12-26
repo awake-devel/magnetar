@@ -1,6 +1,7 @@
 //! Storage abstraction implemented by `PgStore` (server). ARCHITECTURE.md §4.
 
 use crate::error::Result;
+use crate::ingest::{IngestOutcome, ingest_into};
 use crate::model::*;
 use crate::query::{SearchPage, SearchQuery};
 
@@ -25,6 +26,15 @@ pub trait Store: Send + Sync {
     /// and rebuild derived rows (profiles / follows / mutes / relay_lists) in one transaction.
     async fn put_replaceable(&self, raw: &RawEvent) -> Result<bool>;
     async fn put_report(&self, raw: &RawEvent) -> Result<bool>;
+    /// Verify, screen and store a page of events ([`crate::ingest::pages`] cuts it); one outcome per
+    /// event, in order. An error means that the whole page has to come again. Default: one by one.
+    async fn ingest_page(&self, events: &[RawEvent], now: i64) -> Result<Vec<IngestOutcome>> {
+        let mut out = Vec::with_capacity(events.len());
+        for ev in events {
+            out.push(ingest_into(self, ev.clone(), now).await?);
+        }
+        Ok(out)
+    }
     async fn has_event(&self, id: &str) -> Result<bool>;
     async fn known_torrent_event(&self, id: &str) -> Result<bool>;
     async fn get_raw_events(&self, ids: &[String]) -> Result<Vec<RawEvent>>;
@@ -46,6 +56,14 @@ pub trait Store: Send + Sync {
     // ---- relays + cursors
     /// Insert if missing. Never changes `enabled` or a "manual" source of an existing row.
     async fn upsert_relay(&self, url: &str, source: &str) -> Result<()>;
+    /// [`Self::upsert_relay`] for several (url, source); the first of two for one relay counts,
+    /// a "manual" one before the others. Default: one by one.
+    async fn upsert_relays(&self, relays: &[(&str, &str)]) -> Result<()> {
+        for (url, source) in relays {
+            self.upsert_relay(url, source).await?;
+        }
+        Ok(())
+    }
     async fn list_relays(&self) -> Result<Vec<RelayInfo>>;
     /// ok: reset failures, last_ok = next_try_at = now; !ok: failures+1,
     /// next_try_at = now + backoff(failures) (max 24 h). `select_relays` rotates on next_try_at (D30, D31).

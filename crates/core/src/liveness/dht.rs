@@ -6,7 +6,9 @@
 //!
 //! A long-lived checker keeps a [`NodeCache`] of nodes that answered earlier walks and starts
 //! each walk from the cached nodes closest to the target (D45): walks are a few hops shorter and
-//! the public bootstrap routers are only asked while the cache is nearly empty.
+//! the public bootstrap routers are only asked while the cache is nearly empty, or when none of
+//! its nodes answered. Their addresses are kept for an hour, and nodes that did not answer leave
+//! the cache even when the whole walk failed.
 //!
 //! A server checker passes the process's shared DHT pacer as a [`WalkPacer`] (D109): every
 //! `get_peers` of every walk then waits for a permit, so walks count against `MAGNETAR_DHT_QPS`
@@ -26,7 +28,9 @@ use tokio::time::Instant;
 
 use super::bencode::{self, Value};
 use crate::error::{Error, Result};
+use crate::linebudget::{Kind, LOOKUP_NODES, Unit};
 use crate::netaddr::AddrPolicy;
+use crate::netledger::{self, Class};
 
 /// Send permits for walk queries (D109). The server implements it with the DHT crawler's
 /// global pacer (`dht::limiter::Pacer`, a feature the phone library does not build).
@@ -137,9 +141,17 @@ pub async fn scrape(infohash: &[u8; 20], budget: std::time::Duration) -> crate::
     let deadline = Instant::now() + budget;
     let bootstrap = resolve_bootstrap().await?;
     let seeds = bootstrap.into_iter().map(|a| (a, None)).collect();
-    Ok(walk(seeds, infohash, deadline, None, AddrPolicy::PUBLIC)
-        .await?
-        .0)
+    walk(
+        seeds,
+        infohash,
+        deadline,
+        deadline,
+        None,
+        AddrPolicy::PUBLIC,
+        &Unit::free(),
+    )
+    .await?
+    .scrape()
 }
 
 async fn resolve_bootstrap() -> Result<Vec<SocketAddr>> {
@@ -171,35 +183,110 @@ pub async fn scrape_from(
     policy: AddrPolicy,
 ) -> Result<DhtScrape> {
     let seeds = bootstrap.iter().map(|a| (*a, None)).collect();
-    Ok(walk(seeds, infohash, Instant::now() + budget, None, policy)
-        .await?
-        .0)
+    let deadline = Instant::now() + budget;
+    walk(
+        seeds,
+        infohash,
+        deadline,
+        deadline,
+        None,
+        policy,
+        &Unit::free(),
+    )
+    .await?
+    .scrape()
 }
 
 /// Nodes a walk starts from when the cache has them.
 const CACHE_SEEDS: usize = 24;
 /// Below this many cached nodes a walk also asks the bootstrap routers.
 const CACHE_MIN: usize = 64;
+/// Resolved bootstrap addresses are used this long.
+const BOOTSTRAP_TTL: Duration = Duration::from_secs(3600);
+/// Resolved addresses none of which answered are looked up again once they are this old.
+const BOOTSTRAP_RECHECK: Duration = Duration::from_secs(300);
+/// Pause after a failed lookup of the bootstrap names.
+const BOOTSTRAP_RETRY: Duration = Duration::from_secs(30);
+
+type Resolving = futures::future::BoxFuture<'static, Result<Vec<SocketAddr>>>;
+
+/// The bootstrap routers' addresses, resolved at most once per [`BOOTSTRAP_TTL`] for all the
+/// walks of a checker (one lookup at a time: walks that start together wait for the same one).
+struct Bootstrap {
+    resolve: Box<dyn Fn() -> Resolving + Send + Sync>,
+    known: tokio::sync::Mutex<Option<Resolved>>,
+}
+
+struct Resolved {
+    /// Empty: the lookup failed and no earlier one had succeeded.
+    addrs: Vec<SocketAddr>,
+    at: Instant,
+    until: Instant,
+}
+
+impl Bootstrap {
+    async fn addrs(&self) -> Result<Vec<SocketAddr>> {
+        let mut known = self.known.lock().await;
+        if known.as_ref().is_none_or(|r| r.until <= Instant::now()) {
+            let found = (self.resolve)().await;
+            let at = Instant::now();
+            *known = Some(match (found, known.take()) {
+                (Ok(addrs), _) => Resolved {
+                    addrs,
+                    at,
+                    until: at + BOOTSTRAP_TTL,
+                },
+                // The old addresses are better than none.
+                (Err(_), old) => Resolved {
+                    addrs: old.map(|r| r.addrs).unwrap_or_default(),
+                    at,
+                    until: at + BOOTSTRAP_RETRY,
+                },
+            });
+        }
+        match known.as_ref() {
+            Some(r) if !r.addrs.is_empty() => Ok(r.addrs.clone()),
+            _ => Err(Error::Network("DHT: no bootstrap node resolved".into())),
+        }
+    }
+
+    /// No bootstrap router answered a walk: look the names up again soon.
+    async fn unanswered(&self) {
+        if let Some(r) = self.known.lock().await.as_mut() {
+            r.until = r.until.min(r.at + BOOTSTRAP_RECHECK);
+        }
+    }
+}
 
 /// Nodes that answered earlier walks, by address, with their id and when they last answered.
 /// Bounded: the longest-silent entries go first. Nodes that time out are dropped.
 pub struct NodeCache {
     cap: usize,
     nodes: Mutex<HashMap<SocketAddr, ([u8; 20], Instant)>>,
-    bootstrap: Vec<SocketAddr>,
+    bootstrap: Bootstrap,
 }
 
 impl NodeCache {
     pub fn new(cap: usize) -> Self {
-        Self::with_bootstrap(cap, Vec::new())
+        Self::with_resolver(cap, Box::new(|| Box::pin(resolve_bootstrap())))
     }
 
     /// A cache that falls back to these addresses instead of resolving [`BOOTSTRAP`] (tests).
     pub fn with_bootstrap(cap: usize, bootstrap: Vec<SocketAddr>) -> Self {
+        Self::with_resolver(
+            cap,
+            Box::new(move || Box::pin(std::future::ready(Ok(bootstrap.clone())))),
+        )
+    }
+
+    fn with_resolver(cap: usize, resolve: Box<dyn Fn() -> Resolving + Send + Sync>) -> Self {
         Self {
             cap: cap.max(CACHE_SEEDS),
             nodes: Mutex::new(HashMap::new()),
-            bootstrap,
+            bootstrap: Bootstrap {
+                resolve,
+                known: tokio::sync::Mutex::new(None),
+            },
         }
     }
 
@@ -247,7 +334,8 @@ impl NodeCache {
 }
 
 /// DHT scrape starting from the cached nodes closest to `infohash` (plus the bootstrap routers
-/// while the cache is small); every node that answered goes back into the cache.
+/// while the cache is small or when no cached node answers); every node that answered goes back
+/// into the cache, those that did not leave it.
 pub async fn scrape_cached(
     cache: &NodeCache,
     infohash: &[u8; 20],
@@ -258,7 +346,8 @@ pub async fn scrape_cached(
 
 /// [`scrape_cached`] with every query waiting for a permit of `pacer` (D109). The wait counts
 /// against `budget`: a walk starved by a busy or braked pacer ends early, unanswered. Only
-/// addresses `policy` allows are asked (D112).
+/// addresses `policy` allows are asked (D112). [`Error::Budget`]: the line had no room for the walk
+/// ([`crate::linebudget`]), or not enough for it to find something: it says nothing about the hash.
 pub async fn scrape_paced(
     cache: &NodeCache,
     infohash: &[u8; 20],
@@ -266,35 +355,111 @@ pub async fn scrape_paced(
     pacer: Option<&dyn WalkPacer>,
     policy: AddrPolicy,
 ) -> Result<DhtScrape> {
+    scrape_in_turn(cache, infohash, budget, pacer, policy, Duration::ZERO).await
+}
+
+/// [`scrape_paced`], waiting up to `wait` for the line's room before `budget` starts.
+pub(super) async fn scrape_in_turn(
+    cache: &NodeCache,
+    infohash: &[u8; 20],
+    budget: Duration,
+    pacer: Option<&dyn WalkPacer>,
+    policy: AddrPolicy,
+    wait: Duration,
+) -> Result<DhtScrape> {
+    let unit = netledger::global()
+        .start(Kind::Walk, LOOKUP_NODES, wait)
+        .await
+        .ok_or_else(no_room)?;
+    scrape_with(cache, infohash, budget, pacer, policy, &unit).await
+}
+
+/// [`scrape_paced`] out of `unit`.
+async fn scrape_with(
+    cache: &NodeCache,
+    infohash: &[u8; 20],
+    budget: Duration,
+    pacer: Option<&dyn WalkPacer>,
+    policy: AddrPolicy,
+    unit: &Unit,
+) -> Result<DhtScrape> {
+    let r = scrape_within(cache, infohash, budget, pacer, policy, unit).await;
+    match r {
+        Ok(s) if s.nodes_queried >= super::DHT_MIN_NODES_FOR_DEAD || s.total_est > 0 => Ok(s),
+        _ if unit.cut_short() => Err(no_room()),
+        r => r,
+    }
+}
+
+fn no_room() -> Error {
+    Error::Budget("DHT: no room on the line for a walk".into())
+}
+
+async fn scrape_within(
+    cache: &NodeCache,
+    infohash: &[u8; 20],
+    budget: Duration,
+    pacer: Option<&dyn WalkPacer>,
+    policy: AddrPolicy,
+    unit: &Unit,
+) -> Result<DhtScrape> {
     let deadline = Instant::now() + budget;
-    let mut seeds: Vec<(SocketAddr, Option<[u8; 20]>)> = cache
+    let seeds: Vec<(SocketAddr, Option<[u8; 20]>)> = cache
         .closest(infohash, CACHE_SEEDS)
         .into_iter()
         .map(|(a, id)| (a, Some(id)))
         .collect();
-    if seeds.len() < CACHE_MIN.min(cache.cap) {
-        let bootstrap = if cache.bootstrap.is_empty() {
-            resolve_bootstrap().await
-        } else {
-            Ok(cache.bootstrap.clone())
-        };
-        match bootstrap {
-            Ok(b) => seeds.extend(b.into_iter().map(|a| (a, None))),
-            Err(e) if seeds.is_empty() => return Err(e),
-            Err(_) => {}
+    if cache.len() >= CACHE_MIN.min(cache.cap) {
+        // Cached nodes only. After an outage or a line change they may all be dead: half the
+        // budget without one answer, and the bootstrap routers get the other half.
+        let half = deadline - budget / 2;
+        let w = walk(seeds, infohash, deadline, half, pacer, policy, unit).await?;
+        cache.update(&w.answered, &w.failed);
+        if w.scrape.nodes_queried > 0 {
+            return w.scrape();
         }
+        return walk_bootstrap(cache, Vec::new(), infohash, deadline, pacer, policy, unit).await;
     }
-    let (scrape, answered, failed) = walk(seeds, infohash, deadline, pacer, policy).await?;
-    cache.update(&answered, &failed);
-    Ok(scrape)
+    walk_bootstrap(cache, seeds, infohash, deadline, pacer, policy, unit).await
+}
+
+/// A walk from `seeds` and the bootstrap routers, for a small or dead cache.
+async fn walk_bootstrap(
+    cache: &NodeCache,
+    mut seeds: Vec<(SocketAddr, Option<[u8; 20]>)>,
+    infohash: &[u8; 20],
+    deadline: Instant,
+    pacer: Option<&dyn WalkPacer>,
+    policy: AddrPolicy,
+    unit: &Unit,
+) -> Result<DhtScrape> {
+    let addrs = tokio::time::timeout_at(deadline, cache.bootstrap.addrs())
+        .await
+        .unwrap_or_else(|_| Err(Error::Timeout("DHT: bootstrap lookup".into())));
+    match addrs {
+        Ok(b) => seeds.extend(b.into_iter().map(|a| (a, None))),
+        Err(e) if seeds.is_empty() => return Err(e),
+        Err(_) => {}
+    }
+    let w = walk(seeds, infohash, deadline, deadline, pacer, policy, unit).await?;
+    cache.update(&w.answered, &w.failed);
+    if w.scrape.nodes_queried == 0 {
+        cache.bootstrap.unanswered().await;
+    }
+    w.scrape()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     New,
-    InFlight { tid: [u8; 2], until: Instant },
+    InFlight {
+        tid: [u8; 2],
+        until: Instant,
+    },
     Answered,
     Failed,
+    /// Not asked: no room on the line. Nothing is known against it.
+    Skipped,
 }
 
 struct Node {
@@ -342,7 +507,10 @@ impl Walk {
         let mut live: Vec<_> = self
             .nodes
             .iter()
-            .filter(|(a, n)| n.state != State::Failed && !self.suspicious(a, n.id, &ports))
+            .filter(|(a, n)| {
+                !matches!(n.state, State::Failed | State::Skipped)
+                    && !self.suspicious(a, n.id, &ports)
+            })
             .map(|(a, n)| (self.distance(n), *a))
             .collect();
         live.sort_unstable();
@@ -501,19 +669,38 @@ impl Walk {
     }
 }
 
-/// Walk from `seeds` (address, id if known). Also returns the nodes that answered (with their
-/// ids) and those that timed out, for the [`NodeCache`]. With a `pacer`, each query first waits
-/// for one of its permits (never past `deadline`).
+/// What a walk found, and which nodes answered (with their ids) or timed out, for the
+/// [`NodeCache`]. A walk nobody answered is a `Walked` too: its dead nodes must leave the cache.
+struct Walked {
+    scrape: DhtScrape,
+    answered: Vec<(SocketAddr, [u8; 20])>,
+    failed: Vec<SocketAddr>,
+}
+
+impl Walked {
+    fn scrape(self) -> Result<DhtScrape> {
+        if self.scrape.nodes_queried == 0 {
+            return Err(Error::Timeout("DHT: no node answered".into()));
+        }
+        Ok(self.scrape)
+    }
+}
+
+/// Walk from `seeds` (address, id if known) until `deadline`, or `first_answer_by` while no node
+/// has answered. With a `pacer`, each query first waits for one of its permits (never past that).
 async fn walk(
     seeds: Vec<(SocketAddr, Option<[u8; 20]>)>,
     infohash: &[u8; 20],
     deadline: Instant,
+    first_answer_by: Instant,
     pacer: Option<&dyn WalkPacer>,
     policy: AddrPolicy,
-) -> Result<(DhtScrape, Vec<(SocketAddr, [u8; 20])>, Vec<SocketAddr>)> {
+    unit: &Unit,
+) -> Result<Walked> {
     let sock = UdpSocket::bind(SocketAddr::from(([0u8; 4], 0)))
         .await
         .map_err(|e| Error::Network(format!("DHT bind: {e}")))?;
+    let port = sock.local_addr().map_or(0, |a| a.port());
     let my_id: [u8; 20] = rand::random();
     let mut next_tid: u16 = rand::random();
     let mut w = Walk {
@@ -543,14 +730,19 @@ async fn walk(
         while let Ok((n, src)) = sock.try_recv_from(&mut buf) {
             w.handle(src, &buf[..n]);
         }
+        let deadline = if w.answered == 0 {
+            first_answer_by
+        } else {
+            deadline
+        };
         let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
         for n in w.nodes.values_mut() {
             if matches!(n.state, State::InFlight { until, .. } if until <= now) {
                 n.state = State::Failed;
             }
+        }
+        if now >= deadline {
+            break;
         }
         let window = w.window();
         if !window.is_empty()
@@ -605,10 +797,15 @@ async fn walk(
         }
         let sent = to_send.len();
         for addr in to_send {
+            if !unit.take(addr.ip()) {
+                w.nodes.get_mut(&addr).expect("in window").state = State::Skipped;
+                continue;
+            }
             let tid = next_tid.to_be_bytes();
             next_tid = next_tid.wrapping_add(1);
             let state = match sock.send_to(&get_peers(&my_id, infohash, &tid), addr).await {
                 Ok(_) => {
+                    netledger::global().udp(Class::Walk, port, addr);
                     in_flight += 1;
                     State::InFlight {
                         tid,
@@ -620,6 +817,9 @@ async fn walk(
             w.nodes.get_mut(&addr).expect("in window").state = state;
         }
         if in_flight == 0 {
+            if sent > 0 && unit.cut_short() {
+                continue; // the next candidates may be free
+            }
             break;
         }
         if pacer.is_some() && in_flight < MAX_IN_FLIGHT && fresh.len() > sent {
@@ -631,9 +831,6 @@ async fn walk(
         }
     }
 
-    if w.answered == 0 {
-        return Err(Error::Timeout("DHT: no node answered".into()));
-    }
     let mut answered = Vec::new();
     let mut failed = Vec::new();
     // Node farms stay out of the cache, or later walks would start from them.
@@ -646,7 +843,11 @@ async fn walk(
             _ => {}
         }
     }
-    Ok((w.result(), answered, failed))
+    Ok(Walked {
+        scrape: w.result(),
+        answered,
+        failed,
+    })
 }
 
 /// When the walk next has to look at its queries: the earliest in-flight timeout, or `deadline`.
@@ -753,5 +954,210 @@ mod tests {
         addrs.sort();
         let want: Vec<SocketAddr> = vec![src, "87.98.162.88:6881".parse().unwrap()];
         assert_eq!(addrs, want);
+    }
+
+    type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+    /// A resolver that counts its lookups and answers what `answer` gives for the n-th (1…).
+    fn counting(
+        answer: impl Fn(usize) -> Option<Vec<SocketAddr>> + Send + Sync + 'static,
+    ) -> (Counter, Box<dyn Fn() -> Resolving + Send + Sync>) {
+        let n = Counter::default();
+        let c = n.clone();
+        let resolve = Box::new(move || {
+            let got = answer(c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                got.ok_or_else(|| Error::Network("test: no DNS".into()))
+            }) as Resolving
+        });
+        (n, resolve)
+    }
+
+    fn lookups(n: &Counter) -> usize {
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A DHT node on `ip` that answers every query with its id and no other node.
+    async fn node(ip: std::net::Ipv4Addr, id: [u8; 20]) -> SocketAddr {
+        let sock = UdpSocket::bind((ip, 0)).await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+                let q = bencode::decode(&buf[..n]).unwrap();
+                let reply = Value::Dict(vec![
+                    (
+                        b"r".to_vec(),
+                        Value::Dict(vec![(b"id".to_vec(), Value::Bytes(id.to_vec()))]),
+                    ),
+                    (b"t".to_vec(), q.get(b"t").unwrap().clone()),
+                    (b"y".to_vec(), Value::Bytes(b"r".to_vec())),
+                ]);
+                let _ = sock.send_to(&bencode::encode(&reply), src).await;
+            }
+        });
+        addr
+    }
+
+    const LOCAL: AddrPolicy = AddrPolicy::loopback_for_tests();
+
+    /// DHT-UDP-3 / NET-4: a cache with enough nodes needs no bootstrap router, so its walks look
+    /// no name up (the old test compared the at most 24 seeds with 64: always "small").
+    #[tokio::test]
+    async fn a_full_cache_resolves_no_bootstrap_name() {
+        let (n, resolve) = counting(|_| None);
+        let cache = NodeCache::with_resolver(4096, resolve);
+        let mut nodes = Vec::new();
+        for i in 0..100u8 {
+            let id = [i; 20];
+            nodes.push((node([127, 0, 50, i + 1].into(), id).await, id));
+        }
+        cache.update(&nodes, &[]);
+        for i in 0..5u8 {
+            let s = scrape_paced(&cache, &[i; 20], Duration::from_secs(5), None, LOCAL)
+                .await
+                .unwrap();
+            assert!(s.nodes_queried >= 8, "{s:?}");
+        }
+        assert_eq!(lookups(&n), 0);
+        assert_eq!(cache.len(), 100, "nobody evicted");
+    }
+
+    /// A walk asks no more nodes than the line has room for, and one that found nothing because of
+    /// that says so: it is not a check without an answer. The nodes it did not ask stay cached.
+    #[tokio::test]
+    async fn a_walk_short_of_room_proves_nothing() {
+        let (_, resolve) = counting(|_| None);
+        let cache = NodeCache::with_resolver(4096, resolve);
+        let mut nodes = Vec::new();
+        for i in 0..100u8 {
+            let id = [i; 20];
+            nodes.push((node([127, 0, 55, i + 1].into(), id).await, id));
+        }
+        cache.update(&nodes, &[]);
+        let walk = async |dests| {
+            let l = std::sync::Arc::new(netledger::Ledger::new());
+            l.count_local(true);
+            l.set_limits(Some(crate::linebudget::Limits {
+                dests: Some(dests),
+                ..Default::default()
+            }));
+            let unit = l.try_start(Kind::Walk, LOOKUP_NODES).unwrap();
+            let long = Duration::from_secs(5);
+            let r = scrape_with(&cache, &[0; 20], long, None, LOCAL, &unit).await;
+            (r, l.line_state().unwrap().dests)
+        };
+        // A fifth of 25 is for walks.
+        let (r, asked) = walk(25).await;
+        assert!(matches!(r, Err(Error::Budget(_))), "{r:?}");
+        assert_eq!((asked, cache.len()), (5, 100));
+        let (r, asked) = walk(1000).await;
+        assert!(r.unwrap().nodes_queried >= 8);
+        assert!(asked >= 8);
+    }
+
+    /// A cache smaller than [`CACHE_MIN`] is full at its own cap.
+    #[tokio::test]
+    async fn a_small_capped_cache_resolves_nothing_once_full() {
+        let (n, resolve) = counting(|_| None);
+        let cache = NodeCache::with_resolver(1, resolve);
+        let mut nodes = Vec::new();
+        for i in 0..CACHE_SEEDS as u8 {
+            let id = [i; 20];
+            nodes.push((node([127, 0, 51, i + 1].into(), id).await, id));
+        }
+        cache.update(&nodes, &[]);
+        scrape_paced(&cache, &[3; 20], Duration::from_secs(5), None, LOCAL)
+            .await
+            .unwrap();
+        assert_eq!(lookups(&n), 0);
+    }
+
+    /// After an outage every cached node may be dead: the walk still answers through the
+    /// bootstrap routers, and the dead nodes it asked leave the cache.
+    #[tokio::test]
+    async fn a_cache_of_dead_nodes_recovers() {
+        let boot = node([127, 0, 52, 1].into(), [0xee; 20]).await;
+        let (n, resolve) = counting(move |_| Some(vec![boot]));
+        let cache = NodeCache::with_resolver(4096, resolve);
+        // Bound, never read: they stay silent.
+        let mut silent = Vec::new();
+        for i in 0..100u8 {
+            let s = std::net::UdpSocket::bind((std::net::Ipv4Addr::new(127, 0, 53, i + 1), 0));
+            let s = s.unwrap();
+            cache.update(&[(s.local_addr().unwrap(), [i + 1; 20])], &[]);
+            silent.push(s);
+        }
+        let s = scrape_paced(&cache, &[0; 20], Duration::from_secs(10), None, LOCAL)
+            .await
+            .expect("the bootstrap router answers");
+        assert_eq!(s.nodes_queried, 1);
+        assert_eq!(lookups(&n), 1);
+        assert_eq!(
+            cache.len(),
+            100 - CACHE_SEEDS + 1,
+            "24 dead out, 1 alive in"
+        );
+        let left = cache.closest(&[0; 20], CACHE_SEEDS);
+        assert!(
+            left.iter().all(|(_, id)| id[0] > CACHE_SEEDS as u8),
+            "the next walk does not start from the dead ones"
+        );
+    }
+
+    /// A walk nobody answers at all still cleans the cache.
+    #[tokio::test]
+    async fn a_failed_walk_drops_its_dead_nodes() {
+        let (n, resolve) = counting(|_| None);
+        let cache = NodeCache::with_resolver(4096, resolve);
+        let quiet = std::net::UdpSocket::bind("127.0.54.1:0").unwrap();
+        cache.update(&[(quiet.local_addr().unwrap(), [1; 20])], &[]);
+        let r = scrape_paced(&cache, &[0; 20], Duration::from_secs(3), None, LOCAL).await;
+        assert!(r.is_err());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(lookups(&n), 1);
+    }
+
+    /// 32 walks start at once with an empty cache: one lookup, reused for an hour.
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_addresses_are_shared_for_an_hour() {
+        let a: SocketAddr = "87.98.162.88:6881".parse().unwrap();
+        let (n, resolve) = counting(move |_| Some(vec![a]));
+        let cache = NodeCache::with_resolver(4096, resolve);
+        let all = futures::future::join_all((0..32).map(|_| cache.bootstrap.addrs())).await;
+        assert!(all.into_iter().all(|r| r.unwrap() == [a]));
+        assert_eq!(lookups(&n), 1);
+        tokio::time::advance(Duration::from_secs(3500)).await;
+        cache.bootstrap.addrs().await.unwrap();
+        assert_eq!(lookups(&n), 1);
+        tokio::time::advance(Duration::from_secs(200)).await;
+        cache.bootstrap.addrs().await.unwrap();
+        assert_eq!(lookups(&n), 2);
+        // Nobody behind the addresses answered: asked again after 5 min, not after an hour, and
+        // not at once (an outage must not turn into a lookup per walk).
+        cache.bootstrap.unanswered().await;
+        cache.bootstrap.addrs().await.unwrap();
+        assert_eq!(lookups(&n), 2);
+        tokio::time::advance(BOOTSTRAP_RECHECK).await;
+        cache.bootstrap.addrs().await.unwrap();
+        assert_eq!(lookups(&n), 3);
+    }
+
+    /// A failed lookup is not repeated by every walk, and never loses known addresses.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_bootstrap_lookup_is_retried_later() {
+        let a: SocketAddr = "87.98.162.88:6881".parse().unwrap();
+        let (n, resolve) = counting(move |i| (i == 2).then(|| vec![a]));
+        let cache = NodeCache::with_resolver(4096, resolve);
+        for _ in 0..10 {
+            assert!(cache.bootstrap.addrs().await.is_err());
+        }
+        assert_eq!(lookups(&n), 1);
+        tokio::time::advance(BOOTSTRAP_RETRY).await;
+        assert_eq!(cache.bootstrap.addrs().await.unwrap(), [a]);
+        tokio::time::advance(BOOTSTRAP_TTL).await;
+        assert_eq!(cache.bootstrap.addrs().await.unwrap(), [a], "the old ones");
+        assert_eq!(lookups(&n), 3);
     }
 }

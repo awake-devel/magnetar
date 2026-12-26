@@ -4,12 +4,15 @@ use crate::common;
 
 use std::time::Duration;
 
+use common::fixtures::listing;
 use common::*;
 use futures::{SinkExt, StreamExt};
 use magnetar_core::api::*;
+use magnetar_core::ingest::IngestOutcome;
 use magnetar_core::model::*;
 use magnetar_core::query::SearchPage;
 use magnetar_core::store::Store;
+use magnetar_server::PgStore;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -26,6 +29,42 @@ async fn get(base: &str, path: &str) -> reqwest::Response {
         .send()
         .await
         .unwrap()
+}
+
+/// A listing with its event, in the database only: no live subscriber hears of it.
+async fn put(s: &PgStore, t: T) {
+    listing(&s.pools().crawl, t).await;
+}
+
+/// A signed torrent event of `created_at`.
+fn torrent_event(
+    keys: &nostr::prelude::Keys,
+    created_at: i64,
+    infohash: u64,
+    title: &str,
+    hashtag: Option<&str>,
+) -> RawEvent {
+    use nostr::prelude::*;
+    let mut tags = vec![
+        vec!["title".into(), title.into()],
+        vec!["x".into(), ih(infohash)],
+    ];
+    tags.extend(hashtag.map(|t| vec!["t".to_string(), t.to_string()]));
+    let ev = EventBuilder::new(Kind::Torrent, "")
+        .tags(
+            tags.into_iter()
+                .map(|t: Vec<String>| Tag::parse(t).unwrap()),
+        )
+        .custom_created_at(Timestamp::from(created_at as u64))
+        .finalize(keys)
+        .unwrap();
+    RawEvent::from_json(&ev.as_json()).unwrap()
+}
+
+/// Store new events as a relay crawl does: live subscribers hear of them.
+async fn publish(s: &PgStore, events: &[RawEvent]) {
+    let out = s.ingest_page(events, magnetar_core::now()).await.unwrap();
+    assert!(out.iter().all(|o| *o == IngestOutcome::Inserted), "{out:?}");
 }
 
 async fn error_code(resp: reqwest::Response) -> (StatusCode, String) {
@@ -109,6 +148,7 @@ async fn search_offset_has_a_maximum() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
     put(s, torrent(1, 1, NOW - 10, 1, "Some.Title.2020")).await;
+    let _ix = TestIndex::of(s).await;
     let base = spawn_server(s).await;
 
     let ok = get(
@@ -154,6 +194,7 @@ async fn search_and_errors() {
         torrent(2, 1, NOW - 5, 2, "Ubuntu 24.04").cat(Category::Application),
     )
     .await;
+    let _ix = TestIndex::of(s).await;
     let base = spawn_server(s).await;
 
     let page: SearchPage = get(&base, "/api/v1/search?q=bunny+1080p&min_trust=0")
@@ -477,8 +518,10 @@ async fn relay_req_filter_caps() {
 async fn relay_req_eose_live_close() {
     let Some(db) = test_db().await else { return };
     let s = &db.store;
-    let (_, a) = put(s, torrent(1, 1, NOW - 30, 1, "a").hashtag("movie")).await;
-    let (_, b) = put(s, torrent(2, 2, NOW - 20, 2, "b")).await;
+    let keys = nostr::prelude::Keys::generate();
+    let a = torrent_event(&keys, NOW - 30, 1, "a", Some("movie"));
+    let b = torrent_event(&keys, NOW - 20, 2, "b", None);
+    publish(s, &[a.clone(), b.clone()]).await;
     let base = spawn_server(s).await;
 
     // Header auth works too.
@@ -518,14 +561,16 @@ async fn relay_req_eose_live_close() {
     assert_eq!(recv(&mut ws).await, json!(["EOSE", "only-movies"]));
 
     // Live: stored after EOSE, delivered to matching subscriptions only.
-    let (_, c) = put(s, torrent(3, 3, NOW, 3, "c")).await;
+    let c = torrent_event(&keys, NOW, 3, "c", None);
+    publish(s, std::slice::from_ref(&c)).await;
     let live = recv(&mut ws).await;
     assert_eq!(
         (live[0].as_str(), live[1].as_str()),
         (Some("EVENT"), Some("s1"))
     );
     assert_eq!(live[2]["id"], c.id);
-    let (_, d) = put(s, torrent(4, 3, NOW, 4, "d").hashtag("movie")).await;
+    let d = torrent_event(&keys, NOW, 4, "d", Some("movie"));
+    publish(s, std::slice::from_ref(&d)).await;
     let mut subs = [recv(&mut ws).await, recv(&mut ws).await];
     subs.sort_by_key(|m| m[1].as_str().unwrap().to_string());
     assert_eq!(subs[0][1], "only-movies");
@@ -538,7 +583,7 @@ async fn relay_req_eose_live_close() {
     // Round trip so the CLOSEs are processed before the next store write.
     send(&mut ws, json!(["REQ", "sync", {"ids": [hex64(0xbeef)]}])).await;
     assert_eq!(recv(&mut ws).await, json!(["EOSE", "sync"]));
-    put(s, torrent(5, 3, NOW, 5, "e").hashtag("movie")).await;
+    publish(s, &[torrent_event(&keys, NOW, 5, "e", Some("movie"))]).await;
     send(&mut ws, json!(["REQ", "probe", {"ids": [hex64(0xdead)]}])).await;
     assert_eq!(
         recv(&mut ws).await,
@@ -638,20 +683,33 @@ async fn batch_ingest_fixtures() {
             assert_eq!(a, b);
         }
     }
-    // Tampered event is refused.
-    let mut bad = events[0].clone();
+    // A changed copy of a stored event is not looked at: its id is known.
+    let answer = |ev: RawEvent| async {
+        http()
+            .post(format!("{base}/api/v1/events/batch"))
+            .bearer_auth(TOKEN)
+            .json(&BatchRequest { events: vec![ev] })
+            .send()
+            .await
+            .unwrap()
+            .json::<BatchResponse>()
+            .await
+            .unwrap()
+            .results
+            .remove(0)
+    };
+    let mut changed = events[0].clone();
+    changed.content.push('!');
+    let r = answer(changed).await;
+    assert!(r.accepted && r.duplicate, "{r:?}");
+    let kept = db.store.get_raw_events(&[events[0].id.clone()]).await;
+    assert_eq!(kept.unwrap(), [events[0].clone()]);
+    // A tampered event nobody stored is refused.
+    let keys = nostr::prelude::Keys::generate();
+    let mut bad = torrent_event(&keys, NOW, 7, "new", None);
     bad.content.push('!');
-    let r = http()
-        .post(format!("{base}/api/v1/events/batch"))
-        .bearer_auth(TOKEN)
-        .json(&BatchRequest { events: vec![bad] })
-        .send()
-        .await
-        .unwrap()
-        .json::<BatchResponse>()
-        .await
-        .unwrap();
-    assert!(!r.results[0].accepted && r.results[0].message.starts_with("invalid:"));
+    let r = answer(bad).await;
+    assert!(!r.accepted && r.message.starts_with("invalid:"), "{r:?}");
 }
 
 #[tokio::test]
@@ -680,7 +738,14 @@ async fn relay_event_ok_prefixes() {
     let dup = recv(&mut ws).await;
     assert_eq!(dup[2], true);
     assert!(dup[3].as_str().unwrap().starts_with("duplicate:"));
-    let mut bad = ev.clone();
+    // A changed copy of a stored event is answered by its id; of an unknown one, checked.
+    let mut changed = ev.clone();
+    changed.content = "tampered".into();
+    send(&mut ws, json!(["EVENT", changed])).await;
+    let r = recv(&mut ws).await;
+    assert_eq!(r[2], true);
+    assert!(r[3].as_str().unwrap().starts_with("duplicate:"));
+    let mut bad = torrent_event(&keys, NOW, 43, "new", None);
     bad.content = "tampered".into();
     send(&mut ws, json!(["EVENT", bad])).await;
     let r = recv(&mut ws).await;
@@ -759,25 +824,20 @@ async fn negentropy_interop_nostr_sdk() {
     let base = spawn_server(s).await;
     let relay_url = format!("{}/relay?token={TOKEN}", base.replacen("http", "ws", 1));
 
-    // Server-side events: real signatures, stored directly (no ingest needed for Down).
+    // Server-side events: real signatures, one page.
     let keys = Keys::generate();
-    let mut server_ids = Vec::new();
-    for i in 0..40u64 {
-        let raw = signed(
-            &keys,
-            2003,
-            vec![
-                vec!["title".into(), format!("srv {i}")],
-                vec!["x".into(), ih(1000 + i)],
-            ],
-            "",
-        );
-        let mut t = torrent(0, 0, raw.created_at, 1000 + i, &format!("srv {i}"));
-        t.p.event_id = raw.id.clone();
-        t.p.pubkey = raw.pubkey.clone();
-        assert!(s.put_torrent(&t.p, &raw).await.unwrap());
-        server_ids.push(raw.id);
-    }
+    let events: Vec<RawEvent> = (0..40u64)
+        .map(|i| {
+            torrent_event(
+                &keys,
+                magnetar_core::now() - 5,
+                1000 + i,
+                &format!("srv {i}"),
+                None,
+            )
+        })
+        .collect();
+    publish(s, &events).await;
 
     let client = Client::builder()
         .database(nostr_memory::MemoryDatabase::unbounded())
@@ -839,6 +899,7 @@ async fn saved_searches_for_a_thin_client() {
     use magnetar_core::query::SearchQuery;
     let Some(db) = test_db().await else { return };
     let s = &db.store;
+    let ix = TestIndex::of(s).await;
     let base = spawn_server(s).await;
     let api = ApiClient::new(&base, Some(TOKEN.into())).unwrap();
     let health = api.health().await.unwrap();
@@ -850,6 +911,7 @@ async fn saved_searches_for_a_thin_client() {
     );
     put(s, torrent(1, 1, NOW - 100, 1, "ubuntu desktop")).await;
     put(s, torrent(2, 1, NOW - 90, 2, "fedora workstation")).await;
+    ix.sync().await;
     let query = |text: &str| SearchQuery {
         text: text.into(),
         min_trust: Some(0),
@@ -899,6 +961,7 @@ async fn saved_searches_for_a_thin_client() {
     assert_eq!(p.watermark, NOW - 100);
     // Something newer arrives: only it is new; polling again with the new watermark is empty.
     put(s, torrent(3, 1, NOW - 50, 3, "ubuntu server")).await;
+    ix.sync().await;
     let p = api
         .poll_saved_searches(Some(p.watermark), false)
         .await
@@ -917,6 +980,7 @@ async fn saved_searches_for_a_thin_client() {
         torrent(4, 1, NOW - 40, 4, "ubuntu xxx clip").cat(Category::Porn),
     )
     .await;
+    ix.sync().await;
     let hidden = api
         .poll_saved_searches(Some(NOW - 50), false)
         .await

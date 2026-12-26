@@ -1,8 +1,9 @@
 // Port of android/.../ui/stats/ProbesModel.kt: the "Header probes" card of the Status tab (D117,
-// D118, docs/PROBES.md §10) and "Your corrections" (D130, D131). Counts only. Pure.
+// D118, docs/PROBES.md §10) and "Your corrections" (D130, D131). Counts only. Pure. As in the
+// app, no percentage of the backfill: the server reports its queue, not the whole catalogue.
 
 import { formatAgo, nowSec } from "./format.js";
-import { defaultLocale, formatNumber, formatPercent } from "./numfmt.js";
+import { defaultLocale, formatNumber } from "./numfmt.js";
 import { AUDIO_KIND_LABELS, SUB_KIND_LABELS } from "./probe-format.js";
 import { redactIpHost } from "./sources-model.js";
 
@@ -31,27 +32,12 @@ export function named(pairs) {
 }
 
 /**
- * Backfill progress: torrents with a probe against those still to try.
+ * Torrents in the probe queue. The server keeps only the best of the catalogue there (about
+ * 200,000 at most), so this is no measure of what is left to probe, and no percentage is shown.
  * @param {ProbeBackfillStats} b
  */
-export function backfillProgress(b) {
-  const probed = Math.max(0, b.probed ?? 0);
-  const remaining = Math.max(0, Math.max(b.remaining ?? 0, (b.waiting ?? 0) + (b.leased ?? 0) + (b.retrying ?? 0)));
-  const total = probed + remaining;
-  return { probed, remaining, total, fraction: total > 0 ? Math.min(1, Math.max(0, probed / total)) : 0 };
-}
-
-/**
- * "42% probed", "<1% probed", "100% probed", "nothing queued".
- * @param {ReturnType<typeof backfillProgress>} p
- * @param {string} [locale]
- */
-export function backfillPercent(p, locale = defaultLocale()) {
-  if (p.total <= 0) return "nothing queued";
-  if (p.remaining === 0) return formatPercent(1, locale) + " probed";
-  if (p.probed > 0 && p.fraction < 0.005) return "<" + formatPercent(0.01, locale) + " probed";
-  // Never round up to 100% while something is left.
-  return formatPercent(p.fraction >= 0.995 ? 0.99 : p.fraction, locale) + " probed";
+export function backfillQueued(b) {
+  return Math.max(0, b.remaining ?? 0, (b.waiting ?? 0) + (b.leased ?? 0) + (b.retrying ?? 0));
 }
 
 /**
@@ -78,7 +64,7 @@ export function outcomeLabel(outcome) {
 }
 
 /**
- * The backfill queue as label → value lines, under its progress bar.
+ * The backfill queue as label → value lines.
  * @param {ProbeBackfillStats} b
  * @param {string} [locale]
  * @param {number} [now]
@@ -86,11 +72,10 @@ export function outcomeLabel(outcome) {
  */
 export function backfillLines(b, locale = defaultLocale(), now = nowSec()) {
   const n = (/** @type {number | undefined} */ v) => formatNumber(v ?? 0, locale);
-  const p = backfillProgress(b);
   /** @type {Line[]} */
   const out = [
-    ["Probed", `${n(p.probed)} of ${n(p.total)}`],
-    ["Remaining", n(p.remaining)],
+    ["Probed", n(Math.max(0, b.probed ?? 0))],
+    ["In the queue", n(backfillQueued(b))],
     ["Waiting / leased / retrying", `${n(b.waiting)} / ${n(b.leased)} / ${n(b.retrying)}`],
   ];
   const closed = named(b.closed);

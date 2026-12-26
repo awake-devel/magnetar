@@ -64,6 +64,7 @@
  * @property {number} [total]
  * @property {string} [source]
  * @property {boolean} [total_is_lower_bound]
+ * @property {boolean} [partial] the search index is still being built
  */
 
 /**

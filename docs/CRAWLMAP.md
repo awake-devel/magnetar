@@ -40,10 +40,8 @@ negatives.
 
 **Not covered by this rule (older, operational state):** the DHT crawler saves its node
 identity and up to 1000 routing contacts (addresses) so it can rejoin the network after a
-restart (`dht.json` in a worker's state dir, D55/D100; the server's own crawler, which kept
-them in `settings` rows, was removed in D156 and those rows are no longer read or written), and the seed checker
-talks to trackers by address. These are needed for the crawler to work, predate D101 and are
-not part of the crawl map; whether to drop or shorten them is the user's call.
+restart (`dht.json` in a worker's state dir, D55/D100), and the seed checker talks to trackers by
+address. These are needed for the crawler to work, predate D101 and are not part of the crawl map.
 
 ## Data source: DB-IP Lite (CC BY 4.0)
 
@@ -81,17 +79,17 @@ yet / offline) or `invalid`, keeps serving the counts gathered earlier, and noth
 
 ### DHT (`layer=dht`)
 
-The core DHT engine now says which node told us about each hash (`Sighting.from`): the node
+The DHT engine says which node told us about each hash (`Sighting.from`): the node
 whose BEP 51 sample held it, the node whose `get_peers` query reached us, or the announcer.
 
 | Metric | Counted when | By |
 |---|---|---|
-| `hashes` | a sighting passes the seen filter (distinct hashes, as `dht_hashes_seen`) | the telling node's country / network |
+| `hashes` | a worker sends the hash to triage and the server answers (a failed triage counts nothing) | the telling node's country / network |
 | `stored` | a DHT torrent is stored | the node its hash was first heard from (`dht_seen.src_*`, set at triage; a re-queued row keeps its first one) |
 | `nodes` | a node tells us about any hash, once per node and UTC day | that node |
 
-Hashes triaged before D101 or with geo off have `src_cc` NULL and are not counted as stored
-(no "unknown" inflation). Peers that delivered metadata are **not** counted (the fetcher does
+Hashes triaged with geo off have `src_cc` NULL and are not counted as stored (no "unknown"
+inflation). AS numbers above 2,147,483,647 count as an unknown network. Peers that delivered metadata are **not** counted (the fetcher does
 not report which peer answered; not done).
 
 ### Nostr (`layer=nostr`)
@@ -103,12 +101,13 @@ there; with `window=day` only those that answered in the last 24 h), `events` (n
 delivered by those relays, `relays.events_found`) and `torrents` (new kind-2003 events,
 `relays.torrents_found`, counted from D102 on). `window=all` uses the relays' lifetime counters
 by their current location; `window=day` uses hourly counts from a snapshot of those counters
-every 10 minutes (the first snapshot after a start is the baseline).
+every 10 minutes (the first snapshot after a start is the baseline). With
+`MAGNETAR_NOSTR_CRAWL=false` no relay is looked up (D162); the places known before stay.
 
 ### Windows and storage
 
 The tally lives in memory and is written every minute (and at stop) into `geo_counts_hourly`
-(hour of the flush; kept 49 h) and `geo_counts_total` (since `meta.crawl_map_since`). `day` =
+(hour of the flush; kept 49 h) and `geo_counts_total` (since `crawl_map_since` in `app_state`). `day` =
 the last 24 hourly buckets, `all` = the totals. A crash loses at most a minute of counts.
 Answers are cached 60 s.
 
@@ -120,9 +119,8 @@ request carries `geo_nodes` (its node counts since the last request) and `as_nam
 it has not sent yet). The server counts `hashes` and `nodes` from those, stores the codes in
 `dht_seen`, and counts `stored` when the worker's upload is stored. New optional fields with
 defaults: **the worker API stays 1** (an older server ignores them; an older worker sends
-none, its hashes are simply not located). Memory: +~18 MB with `on`, +~8 MB with `country`;
-the RPI (200 MB RSS budget) should use `MAGNETAR_GEOIP=country` (or `off`) — not measured on
-the Pi itself.
+none, its hashes are simply not located). Memory: about 18 MB more with `on`, 8 MB with
+`country`: use that, or `off`, on a machine with little memory (**UNVERIFIED** there).
 
 ## API
 
@@ -148,16 +146,14 @@ the Pi itself.
  "computed_at": 1793100000}
 ```
 
-- `routes[].seen` = distinct hashes first triaged through the route: rows still in `dht_seen`
-  plus stored ones (which leave it); `stored` = `dht_torrents.discovered_via`. Whole-table counts
-  (≈1 s on production's 6.4 M rows), cached 10 minutes, 20 s statement timeout. (The reference
-  numbers of 2026-10-27 counted `dht_seen` only: sampled 4.0 M → 941 k, 23 %; this definition
-  adds the stored rows back to `seen`.)
-- `hourly`: the last 48 hours of the new `stats_series` counters `dht_seen_<via>` (new
-  `dht_seen` rows, statement trigger) and `dht_stored_<via>` (new `dht_torrents` rows), also
-  available from `/stats/timeseries`. They start at the migration (`hourly_since`).
+- `routes[]`: totals of the counters `dht_seen_<via>` (hashes that were new to triage) and
+  `dht_stored_<via>` (torrents stored), by the route the hash was first heard through (D183). They
+  only go up: a torrent that is removed later stays counted, and a hash that was forgotten
+  (docs/DHT.md §3.7) and is seen again counts a second time. Cached 60 s.
+- `hourly`: the last 48 hours of the same counters, also available from `/stats/timeseries`.
+  `hourly_since`: when counting began.
 - `machines`: the server first (seed checks of its own batches only: it does not crawl the
-  DHT since D156, so its DHT counters stay 0), then every configured worker (the server's per-worker counters, D99).
+  DHT, so its DHT counters stay 0), then every configured worker (the server's per-worker counters, D99).
   `stored_per_min` over the last ~10 minutes. Counters reset when the server restarts.
 
 ### `GET /api/v1/stats/map?layer=dht|nostr&window=day|all` → `CrawlMap`
@@ -169,11 +165,10 @@ parallel to `metrics`, ordered by the first), `networks` (top 50 by the first me
 `as_org` and the country most of its counts came from), `unknown`, `totals`, `since`,
 `computed_at`. `/health` lists `crawl_sources` and `crawl_map`.
 
-## Live check (2026-10-27, branch build on a scratch database)
+## Live check (2026-10-27, older schema, crawler still inside the server)
 
-`serve` (debug build) on an empty scratch database, DHT aggressive on UDP 37891–37894, 4 nodes,
-800 q/s, no UPnP, direct fiber line (`ip route get 1.1.1.1` → public source address; connect
-time to 1.1.1.1 stayed at 14–15 ms), 630 s:
+`serve` (debug build) on an empty scratch database, DHT aggressive, 4 nodes, 800 q/s, no UPnP, a
+line without a small router (connect time to 1.1.1.1 stayed at 14–15 ms), 630 s:
 
 - Both databases downloaded on start (8 348 509 + 9 566 363 bytes, October 2026 builds) and
   loaded 1.8 s after start; the ~2 000 hashes triaged before that have no codes (not counted).

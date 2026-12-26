@@ -1,10 +1,10 @@
 //! magnetar-server library: PgStore, API, relay endpoint, daemons.
 
 pub mod api;
-pub mod attrs;
 pub mod config;
 pub mod crawlmap;
 pub mod daemons;
+pub mod db;
 pub mod dht;
 pub mod discovery;
 pub mod enrich;
@@ -13,14 +13,15 @@ pub mod filter;
 pub mod fleet;
 pub mod geo;
 pub mod graphs;
+pub mod line;
 pub mod liveness;
 pub mod media_lock;
 pub mod netbudget;
-pub mod probe_backfill;
 pub mod probe_fix;
 pub mod probes;
 pub mod relay;
-pub mod search;
+#[cfg(test)]
+mod schema_build;
 pub mod search_index;
 pub mod selftest;
 pub mod server;

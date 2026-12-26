@@ -6,9 +6,8 @@
 //!   files are display indexes into the info dict the server stores;
 //! - **server**: [`validate`] checks an uploaded report against the server's own file list
 //!   and sniff's label registry (nothing a worker says is trusted beyond what is checkable,
-//!   D113), [`store`] writes it to `probe_attrs` / `probe_files` (one savepoint per row, D110)
-//!   only for a stored DHT row whose hash is not blocked (adult rows included since D119), and
-//!   [`probe_for`] reads it back for the detail API with paths from the server's file list.
+//!   D113), and [`summary_of`] makes the search tags of a probe. Storing a report and reading
+//!   it back for the detail API is `crate::db::probes`.
 //!
 //! The server never runs a probe: [`magnetar_core::probe::Prober`] is built only by the
 //! worker's crawler (`worker::crawl`), and only with `MAGNETAR_PROBE=true`.
@@ -17,11 +16,9 @@ use std::collections::HashSet;
 
 use magnetar_core::model::{
     PROBE_AUDIO_KINDS, PROBE_MAX_TRACK_NAME, PROBE_SUB_KINDS, ProbeAudioTrack, ProbeFile,
-    ProbeFileInfo, ProbeGame, ProbeInfo, ProbeSubTrack, ProbeVideo, ProbeVideoTrack, TorrentFile,
+    ProbeGame, ProbeSubTrack, ProbeVideo, ProbeVideoTrack, TorrentFile,
 };
 use magnetar_core::probe::{PROBE_VERSION, ProbeResult, ProbeStatus};
-use sqlx::PgPool;
-use sqlx::types::Json;
 
 use crate::fleet::proto::ProbeReport;
 
@@ -751,7 +748,7 @@ fn check_video(v: &ProbeVideo) -> Result<(), &'static str> {
 }
 
 /// Check an uploaded report against the server's own file list of that torrent (`files`,
-/// the first `FILES_MAX` display files of `dht_torrents.files`). The error is a short code
+/// the first `FILES_MAX` display files stored). The error is a short code
 /// for logs and counts (never a value from the report).
 pub fn validate(r: &ProbeReport, files: &[TorrentFile]) -> Result<(), &'static str> {
     if r.v == 0 || r.v > PROBE_VERSION {
@@ -800,7 +797,7 @@ pub fn validate(r: &ProbeReport, files: &[TorrentFile]) -> Result<(), &'static s
     Ok(())
 }
 
-/// The summary columns of `probe_attrs`, from the main payload (the largest probed file).
+/// The summary columns of `probes`, from the main payload (the largest probed file).
 #[derive(Debug, Default, PartialEq)]
 pub struct Summary {
     pub files_verified: i16,
@@ -947,26 +944,47 @@ pub fn file_kind_catalogue() -> &'static magnetar_core::api::FileKindCatalogue {
     })
 }
 
-/// Most values of the file-kind filter (D137): 348 labels and 15 groups fit.
-pub const MAX_FILE_KIND_VALUES: usize = 400;
+/// Most distinct values of one filter. The longest list there is, the file kinds (D137), has 348
+/// labels and 15 groups.
+pub const MAX_FILTER_VALUES: usize = 400;
 
-/// Refuse a query whose probe filters are out of bounds (400 `invalid`): more than
-/// [`MAX_FILE_KIND_VALUES`] distinct file kinds.
+/// Refuse a query with more than [`MAX_FILTER_VALUES`] distinct values in one filter (400 `invalid`).
 pub fn check_query(q: &magnetar_core::query::SearchQuery) -> magnetar_core::error::Result<()> {
-    let n = q
-        .probe_filters()
-        .into_iter()
-        .find(|(n, _)| *n == "probe_file_kind")
-        .map_or(0, |(_, v)| v.len());
-    if n > MAX_FILE_KIND_VALUES {
-        return Err(magnetar_core::error::Error::Invalid(format!(
-            "probe_file_kind: at most {MAX_FILE_KIND_VALUES} values"
-        )));
+    // By their names in a query string.
+    let lists = [
+        ("lang", &q.languages),
+        ("sub", &q.subtitles),
+        ("res", &q.resolutions),
+        ("source", &q.sources),
+        ("codec", &q.video_codecs),
+        ("hdr", &q.hdr),
+        ("audio", &q.audio),
+        ("genre", &q.genres),
+        ("origin", &q.origins),
+        ("probe_lang", &q.probe_languages),
+        ("probe_sub", &q.probe_subtitles),
+        ("probe_res", &q.probe_resolutions),
+        ("probe_codec", &q.probe_video_codecs),
+        ("probe_hdr", &q.probe_hdr),
+        ("probe_audio", &q.probe_audio),
+        ("probe_sub_kind", &q.probe_sub_kinds),
+        ("probe_audio_kind", &q.probe_audio_kinds),
+        ("probe_sub_format", &q.probe_sub_formats),
+        ("probe_file_kind", &q.probe_file_kinds),
+    ];
+    let too_long = lists.into_iter().find(|(_, values)| {
+        let distinct: HashSet<String> = values.iter().map(|v| v.trim().to_lowercase()).collect();
+        distinct.len() > MAX_FILTER_VALUES
+    });
+    match too_long {
+        Some((name, _)) => Err(magnetar_core::error::Error::Invalid(format!(
+            "{name}: at most {MAX_FILTER_VALUES} values"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// The `probe_attrs.tags` prefixes a header-probe facet (D122) reads; none for another name.
+/// The `probes.tags` prefixes a header-probe facet (D122) reads; none for another name.
 pub fn tag_prefixes(name: &str) -> &'static [&'static str] {
     match name {
         "probe_language" => &["a:"],
@@ -987,7 +1005,7 @@ pub fn tag_prefixes(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Search facet values (D122) of the stored `probe_attrs.tags` for facet `name`: the tag
+/// Search facet values (D122) of the stored `probes.tags` for facet `name`: the tag
 /// suffixes of its prefixes, plus `any` on `probe_hdr` when the picture has an HDR format.
 pub fn facet_values(name: &str, tags: &[String]) -> Vec<String> {
     let prefixes = tag_prefixes(name);
@@ -1016,8 +1034,7 @@ pub fn summary(r: &ProbeReport) -> Summary {
 /// (no codec) gives no `ac:` tag and no audio codec.
 ///
 /// D137: every file, verified or not, gives `fk:{label}` and `fg:{group}` (the label before its
-/// first `.`). The migration `20261111000000_probe_file_kinds.sql` applies the same rule in SQL
-/// to the stored rows (`it::probe_search::file_kind_migration_matches_summary_of`).
+/// first `.`).
 pub fn summary_of(files: &[ProbeFile]) -> Summary {
     let mut s = Summary {
         files_verified: files.iter().filter(|f| f.verified).count() as i16,
@@ -1123,180 +1140,6 @@ pub fn summary_of(files: &[ProbeFile]) -> Summary {
     s
 }
 
-/// One report to store: the stored row's v1 infohash (hex) and what the worker sent.
-pub struct Upload {
-    pub infohash: String,
-    pub report: ProbeReport,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct StoreOutcome {
-    pub stored: u32,
-    /// Refused by [`validate`], or no storable row (none, blocked), or a weaker
-    /// result than the one already stored.
-    pub rejected: u32,
-}
-
-/// Validate and write reports a worker uploaded with dicts the server just verified and
-/// persisted. A row is written only when the `dht_torrents` row exists and the hash is not
-/// blocked (adult rows are probed too, D119); a re-probe replaces the stored one only when it is of a newer probe version or verifies at least as
-/// many files. One savepoint per row (D110).
-pub async fn store(
-    pool: &PgPool,
-    worker: &str,
-    items: Vec<Upload>,
-    now: i64,
-) -> sqlx::Result<StoreOutcome> {
-    let mut o = StoreOutcome::default();
-    if items.is_empty() {
-        return Ok(o);
-    }
-    let hashes: Vec<String> = items.iter().map(|u| u.infohash.clone()).collect();
-    let rows: Vec<(String, Json<Vec<TorrentFile>>)> = sqlx::query_as(
-        "SELECT d.infohash, d.files FROM dht_torrents d
-         WHERE d.infohash = ANY($1)
-           AND NOT EXISTS (SELECT 1 FROM blocked_infohashes b WHERE b.infohash = d.infohash)",
-    )
-    .bind(&hashes)
-    .fetch_all(pool)
-    .await?;
-    let files: std::collections::HashMap<String, Vec<TorrentFile>> =
-        rows.into_iter().map(|(h, f)| (h, f.0)).collect();
-    let mut tx = pool.begin().await?;
-    for u in items {
-        let Some(list) = files.get(&u.infohash) else {
-            o.rejected += 1;
-            continue;
-        };
-        if let Err(code) = validate(&u.report, list) {
-            o.rejected += 1;
-            tracing::warn!(worker = %worker, "worker probe refused: {code}");
-            continue;
-        }
-        sqlx::query("SAVEPOINT probe_row").execute(&mut *tx).await?;
-        match write_one(&mut tx, worker, &u, now).await {
-            Ok(written) => {
-                sqlx::query("RELEASE SAVEPOINT probe_row")
-                    .execute(&mut *tx)
-                    .await?;
-                if written {
-                    o.stored += 1;
-                } else {
-                    o.rejected += 1;
-                }
-            }
-            Err(e) if crate::dht::persist::row_level(&e) => {
-                sqlx::query("ROLLBACK TO SAVEPOINT probe_row")
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("RELEASE SAVEPOINT probe_row")
-                    .execute(&mut *tx)
-                    .await?;
-                o.rejected += 1;
-                tracing::warn!(
-                    "worker probe: row skipped: {}",
-                    crate::dht::persist::error_class(&e)
-                );
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    tx.commit().await?;
-    Ok(o)
-}
-
-async fn write_one(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    worker: &str,
-    u: &Upload,
-    now: i64,
-) -> sqlx::Result<bool> {
-    let r = &u.report;
-    // D129: the summary and tags carry the user's track corrections, so a re-probe (D127's
-    // included) keeps them in search. The probe row is locked before the corrections are read,
-    // as the correction write does (`probe_fix::correct`): no lost update, no deadlock.
-    sqlx::query("SELECT 1 FROM probe_attrs WHERE infohash = $1 FOR UPDATE")
-        .bind(&u.infohash)
-        .execute(&mut **tx)
-        .await?;
-    let fixes = crate::probe_fix::load(&mut **tx, &u.infohash).await?;
-    let s = summary_of(&crate::probe_fix::apply(&r.files, r.v, &fixes).0);
-    let bytes_in = i32::try_from(r.bytes_in).unwrap_or(i32::MAX);
-    // The guard again inside the transaction: the row may have gone since the read above.
-    let written: Option<i32> = sqlx::query_scalar(
-        "INSERT INTO probe_attrs AS p (infohash, probe_version, probed_at, supplied_by, status,
-             files_probed, files_verified, bytes_in, kind, platform, title_id, container, vcodec,
-             height, hdr, bit_depth, duration_ms, audio_codecs, audio_langs, sub_langs, flags, tags)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                $19, $20, $21, $22
-         WHERE EXISTS (SELECT 1 FROM dht_torrents d WHERE d.infohash = $1)
-           AND NOT EXISTS (SELECT 1 FROM blocked_infohashes b WHERE b.infohash = $1)
-         ON CONFLICT (infohash) DO UPDATE SET
-             probe_version = EXCLUDED.probe_version, probed_at = EXCLUDED.probed_at,
-             supplied_by = EXCLUDED.supplied_by, status = EXCLUDED.status,
-             files_probed = EXCLUDED.files_probed, files_verified = EXCLUDED.files_verified,
-             bytes_in = EXCLUDED.bytes_in, kind = EXCLUDED.kind, platform = EXCLUDED.platform,
-             title_id = EXCLUDED.title_id, container = EXCLUDED.container,
-             vcodec = EXCLUDED.vcodec, height = EXCLUDED.height, hdr = EXCLUDED.hdr,
-             bit_depth = EXCLUDED.bit_depth, duration_ms = EXCLUDED.duration_ms,
-             audio_codecs = EXCLUDED.audio_codecs, audio_langs = EXCLUDED.audio_langs,
-             sub_langs = EXCLUDED.sub_langs, flags = EXCLUDED.flags, tags = EXCLUDED.tags
-         WHERE EXCLUDED.probe_version > p.probe_version
-            OR (EXCLUDED.probe_version = p.probe_version
-                AND EXCLUDED.files_verified >= p.files_verified)
-         RETURNING 1",
-    )
-    .bind(&u.infohash)
-    .bind(r.v as i16)
-    .bind(now)
-    .bind(worker)
-    .bind(&r.status)
-    .bind(r.files.len() as i16)
-    .bind(s.files_verified)
-    .bind(bytes_in)
-    .bind(&s.kind)
-    .bind(&s.platform)
-    .bind(&s.title_id)
-    .bind(&s.container)
-    .bind(&s.vcodec)
-    .bind(s.height)
-    .bind(&s.hdr)
-    .bind(s.bit_depth)
-    .bind(s.duration_ms)
-    .bind(&s.audio_codecs)
-    .bind(&s.audio_langs)
-    .bind(&s.sub_langs)
-    .bind(&s.flags)
-    .bind(&s.tags)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if written.is_none() {
-        return Ok(false);
-    }
-    sqlx::query(
-        "INSERT INTO probe_files (infohash, files) VALUES ($1, $2)
-         ON CONFLICT (infohash) DO UPDATE SET files = EXCLUDED.files",
-    )
-    .bind(&u.infohash)
-    .bind(Json(&r.files))
-    .execute(&mut **tx)
-    .await?;
-    Ok(true)
-}
-
-/// `probe_attrs` version, time, status, files probed / verified, `probe_files.files`, and the
-/// DHT row's title and files.
-type StoredProbeRow = (
-    i16,
-    i64,
-    String,
-    i16,
-    i16,
-    Json<Vec<ProbeFile>>,
-    String,
-    Json<Vec<TorrentFile>>,
-);
-
 /// Where the DHT row's file `i` is in `shown` (the list the detail returns as `files`): the
 /// same position when the lists are the same, else the entry with the same path (the DHT
 /// path, or with the torrent's root folder `title/` on either side) and a compatible size.
@@ -1316,74 +1159,6 @@ pub fn shown_index(
     shown.iter().position(|s| {
         bare(&s.path) == want && (s.size.is_none() || f.size.is_none() || s.size == f.size)
     })
-}
-
-/// The stored probe of `infohash` for the detail API: indexes into `shown` (the file list the
-/// detail returns as `files`, a Nostr event's or the DHT row's; entries not in it are left
-/// out), paths from `shown`, descriptions from sniff's label registry. None for a torrent
-/// never probed (or whose DHT row is gone). Adult torrents show their probe too (D119).
-pub async fn probe_for(
-    pool: &PgPool,
-    infohash: &str,
-    shown: &[TorrentFile],
-) -> sqlx::Result<Option<ProbeInfo>> {
-    let row: Option<StoredProbeRow> = sqlx::query_as(
-        "SELECT p.probe_version, p.probed_at, p.status, p.files_probed, p.files_verified, f.files,
-                d.title, d.files
-         FROM probe_attrs p
-         JOIN probe_files f USING (infohash)
-         JOIN dht_torrents d USING (infohash)
-         WHERE p.infohash = $1",
-    )
-    .bind(infohash)
-    .fetch_optional(pool)
-    .await?;
-    let Some((version, probed_at, status, probed, verified, list, title, dht)) = row else {
-        return Ok(None);
-    };
-    let version = u16::try_from(version).unwrap_or(0);
-    // D129: the user's track corrections over the detection.
-    let fixes = crate::probe_fix::load(pool, infohash).await?;
-    let (effective, unplaced) = crate::probe_fix::apply(&list.0, version, &fixes);
-    let path_of = |i: u32| -> String {
-        shown_index(&title, &dht.0, shown, i as usize)
-            .and_then(|at| shown.get(at))
-            .or_else(|| dht.0.get(i as usize))
-            .map_or(String::new(), |f| f.path.clone())
-    };
-    let unplaced = unplaced
-        .into_iter()
-        .map(|u| u.info(path_of(u.fix.file_i)))
-        .collect();
-    let files = effective
-        .into_iter()
-        .filter_map(|f| {
-            let at = shown_index(&title, &dht.0, shown, f.i as usize)?;
-            let stored = &shown[at];
-            Some(ProbeFileInfo {
-                index: u32::try_from(at).ok()?,
-                dht_index: f.i,
-                path: stored.path.clone(),
-                size: f.size,
-                description: sniff::label::info(&f.label)
-                    .map_or(String::new(), |l| l.description.to_string()),
-                label: f.label,
-                confidence: f.confidence,
-                verified: f.verified,
-                flags: f.flags,
-                game: f.game,
-                video: f.video,
-            })
-        })
-        .collect();
-    Ok(Some(ProbeInfo {
-        version,
-        probed_at,
-        status,
-        verified: probed > 0 && verified == probed,
-        files,
-        unplaced,
-    }))
 }
 
 #[cfg(test)]
@@ -1917,7 +1692,7 @@ mod tests {
             "fix":{"id":1,"fields":["lang"],"at":0,"by":"x"}}]}"#;
         let v: ProbeVideo = serde_json::from_str(json).unwrap();
         assert_eq!(validate(&with(v), &files), Err("sub_track"));
-        // A track without them writes neither (worker reports and `probe_files` unchanged).
+        // A track without them writes neither (worker reports and `probes.files` unchanged).
         let s = serde_json::to_string(&kinds_video()).unwrap();
         assert!(!s.contains("\"pos\"") && !s.contains("\"fix\""), "{s}");
     }
@@ -2463,13 +2238,20 @@ mod tests {
             probe_file_kinds: (0..n).map(|i| format!("g.l{i}")).collect(),
             ..Default::default()
         };
-        assert!(check_query(&many(MAX_FILE_KIND_VALUES)).is_ok());
-        let e = check_query(&many(MAX_FILE_KIND_VALUES + 1)).unwrap_err();
+        assert!(check_query(&many(MAX_FILTER_VALUES)).is_ok());
+        let e = check_query(&many(MAX_FILTER_VALUES + 1)).unwrap_err();
         assert!(
             e.to_string()
                 .contains("probe_file_kind: at most 400 values"),
             "{e}"
         );
+        // Every other list too.
+        let q = SearchQuery {
+            genres: (0..=MAX_FILTER_VALUES).map(|i| i.to_string()).collect(),
+            ..Default::default()
+        };
+        let e = check_query(&q).unwrap_err().to_string();
+        assert!(e.contains("genre: at most 400 values"), "{e}");
         // Duplicates do not count towards the cap.
         let dup = SearchQuery {
             probe_file_kinds: vec!["video".into(); 1000],

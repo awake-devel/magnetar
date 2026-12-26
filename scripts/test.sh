@@ -29,6 +29,8 @@ while [ $# -gt 0 ]; do
 done
 
 step() { printf '\n==> %s\n' "$*"; }
+skipped=()
+skip() { echo "skipped: $*"; skipped+=("$*"); }
 started=$(date +%s)
 
 ensure_postgres() {
@@ -68,12 +70,18 @@ cargo fmt --all --check
 step "cargo clippy --workspace --all-targets --all-features -D warnings"
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+step "scripts/backup.sh against stub commands"
+sh "$root/scripts/backup_test.sh"
+
+step "scripts/release.sh against stub commands"
+sh "$root/scripts/release_test.sh"
+
 step "web UI: deno lint, check, test (crates/server/web, docs/WEB.md)"
 web="$root/crates/server/web"
 if ! command -v deno >/dev/null 2>&1; then
-  echo "skipped: deno is not installed (the web UI's checks need deno 2)"
+  skip "deno is not installed (the web UI's checks need deno 2)"
 elif [ ! -f "$web/deno.json" ]; then
-  echo "skipped: $web/deno.json does not exist"
+  skip "$web/deno.json does not exist"
 else
   (cd "$web" && export DENO_NO_UPDATE_CHECK=1 && deno lint && deno task check && deno task test)
 fi
@@ -94,8 +102,15 @@ if [ "$android" = 1 ]; then
   if [ -x "$root/scripts/build-android.sh" ] || [ -f "$root/scripts/build-android.sh" ]; then
     bash "$root/scripts/build-android.sh"
   else
-    echo "skipped: scripts/build-android.sh does not exist yet"
+    skip "scripts/build-android.sh does not exist yet"
   fi
+else
+  skip "Android build (--no-android)"
 fi
 
-printf '\nALL GREEN in %ss\n' "$(($(date +%s) - started))"
+if [ "${#skipped[@]}" -gt 0 ]; then
+  printf '\nPARTIAL in %ss: what ran passed; skipped:\n' "$(($(date +%s) - started))"
+  printf '  - %s\n' "${skipped[@]}"
+else
+  printf '\nALL GREEN in %ss\n' "$(($(date +%s) - started))"
+fi
